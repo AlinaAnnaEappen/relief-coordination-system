@@ -363,7 +363,7 @@
                             <code style="background: #f1f5f9; padding: 0.2rem 0.4rem; border-radius: 4px;">{{ m.reason }}</code>
                         </td>
                         <td style="padding: 0.65rem 0.75rem; color: #64748b;">
-                            {% if m.ref_id %}#{{ m.ref_id }}{% else %}—{% endif %}
+                            {% if m.donation_id %}Donation #{{ m.donation_id }}{% elif m.allocation_id %}Alloc #{{ m.allocation_id }}{% else %}—{% endif %}
                         </td>
                         <td style="padding: 0.65rem 0.75rem; color: #334155;">
                             {{ m.user_name }}
