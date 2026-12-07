@@ -1,18 +1,38 @@
--- schema.sql  (Owner: A)  Running this file DELETES and re-creates everything.
+-- schema.sql  (Owner: A)
+-- WARNING: Running this file DELETES and re-creates everything.
+-- NEVER run schema.sql on a database that already has data; use migrations/run_migration.py instead.
 CREATE EXTENSION IF NOT EXISTS postgis;
 
-DROP TABLE IF EXISTS stock_movements, allocations, allocation_runs,
+DROP TABLE IF EXISTS schema_migrations, stock_movements, allocations, allocation_runs,
   priority_scores, priority_runs, donation_items, donations, stock,
-  request_items, requests, items, users, hubs, camps CASCADE;
+  request_items, requests, camp_daily_updates, items, item_groups,
+  users, hubs, camps, districts CASCADE;
+
+CREATE TABLE districts (
+  district_id SERIAL PRIMARY KEY,
+  name        TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE item_groups (
+  group_code TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('core', 'extended'))
+);
 
 CREATE TABLE camps (
   camp_id            SERIAL PRIMARY KEY,
   name               TEXT NOT NULL,
-  district           TEXT NOT NULL,
+  district_id        INT NOT NULL REFERENCES districts(district_id),
+  lsg                TEXT,
+  village            TEXT,
+  camp_type          TEXT,
+  disabled_friendly  BOOLEAN,
   address            TEXT,
   latitude           NUMERIC(9,6) NOT NULL,
   longitude          NUMERIC(9,6) NOT NULL,
   capacity           INT CHECK (capacity >= 0),
+  -- Intentional denormalization: latest snapshot kept here for fast SAW priority scans;
+  -- full history is stored in camp_daily_updates and updated in the same transaction.
   occupancy          INT NOT NULL DEFAULT 0 CHECK (occupancy >= 0),
   children_count     INT NOT NULL DEFAULT 0 CHECK (children_count >= 0),
   elderly_count      INT NOT NULL DEFAULT 0 CHECK (elderly_count >= 0),
@@ -21,20 +41,37 @@ CREATE TABLE camps (
   damage_level       INT NOT NULL DEFAULT 1 CHECK (damage_level BETWEEN 1 AND 5),
   access_difficulty  INT NOT NULL DEFAULT 1 CHECK (access_difficulty BETWEEN 1 AND 5),
   status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','closed')),
+  -- Intentional denormalization: updated in the same transaction as allocation dispatch.
   last_supply_at     TIMESTAMPTZ,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE camp_daily_updates (
+  update_id          SERIAL PRIMARY KEY,
+  camp_id            INT NOT NULL REFERENCES camps(camp_id) ON DELETE CASCADE,
+  update_date        DATE NOT NULL DEFAULT CURRENT_DATE,
+  occupancy          INT NOT NULL CHECK (occupancy >= 0),
+  children_count     INT NOT NULL DEFAULT 0 CHECK (children_count >= 0),
+  elderly_count      INT NOT NULL DEFAULT 0 CHECK (elderly_count >= 0),
+  pregnant_count     INT NOT NULL DEFAULT 0 CHECK (pregnant_count >= 0),
+  disabled_count     INT NOT NULL DEFAULT 0 CHECK (disabled_count >= 0),
+  damage_level       INT NOT NULL DEFAULT 1 CHECK (damage_level BETWEEN 1 AND 5),
+  access_difficulty  INT NOT NULL DEFAULT 1 CHECK (access_difficulty BETWEEN 1 AND 5),
+  updated_by         INT,
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (camp_id, update_date)
+);
+
 CREATE TABLE hubs (
-  hub_id      SERIAL PRIMARY KEY,
-  name        TEXT NOT NULL,
-  district    TEXT NOT NULL,
-  address     TEXT,
-  latitude    NUMERIC(9,6) NOT NULL,
-  longitude   NUMERIC(9,6) NOT NULL,
-  active      BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  hub_id       SERIAL PRIMARY KEY,
+  name         TEXT NOT NULL,
+  district_id  INT NOT NULL REFERENCES districts(district_id),
+  address      TEXT,
+  latitude     NUMERIC(9,6) NOT NULL,
+  longitude    NUMERIC(9,6) NOT NULL,
+  active       BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE users (
@@ -45,17 +82,20 @@ CREATE TABLE users (
   role           TEXT NOT NULL CHECK (role IN ('admin','camp_officer','hub_coordinator','donor')),
   camp_id        INT REFERENCES camps(camp_id),
   hub_id         INT REFERENCES hubs(hub_id),
-  district       TEXT,                 -- used for donors (their district)
+  district_id    INT REFERENCES districts(district_id), -- used for donors (their district)
   active         BOOLEAN NOT NULL DEFAULT TRUE,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE camp_daily_updates
+  ADD CONSTRAINT fk_camp_daily_updates_user
+  FOREIGN KEY (updated_by) REFERENCES users(user_id);
 
 CREATE TABLE items (
   item_id            SERIAL PRIMARY KEY,
   item_code          TEXT NOT NULL UNIQUE,
   name               TEXT NOT NULL,
-  group_code         TEXT NOT NULL CHECK (group_code IN ('FW','CB','SH','MF','KU','SU','SG','CA','SS','WI','PR','LV','RC','TL')),
-  group_kind         TEXT NOT NULL CHECK (group_kind IN ('core','extended')),
+  group_code         TEXT NOT NULL REFERENCES item_groups(group_code),
   unit               TEXT NOT NULL,
   item_type          TEXT NOT NULL CHECK (item_type IN ('Consumable','Durable','Infrastructure','Service')),
   perishable         TEXT NOT NULL DEFAULT 'No' CHECK (perishable IN ('No','Yes','Semi')),
@@ -81,6 +121,7 @@ CREATE TABLE request_items (
   request_id       INT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
   item_id          INT NOT NULL REFERENCES items(item_id),
   qty_requested    INT NOT NULL CHECK (qty_requested > 0),
+  -- Intentional denormalization: updated atomically with allocations inside one transaction.
   qty_allocated    INT NOT NULL DEFAULT 0 CHECK (qty_allocated >= 0),
   UNIQUE (request_id, item_id)
 );
@@ -88,6 +129,8 @@ CREATE TABLE request_items (
 CREATE TABLE stock (
   hub_id         INT NOT NULL REFERENCES hubs(hub_id),
   item_id        INT NOT NULL REFERENCES items(item_id),
+  -- Intentional denormalization: materialized balance locked via FOR UPDATE and updated
+  -- atomically with stock_movements inside one transaction.
   qty_available  INT NOT NULL DEFAULT 0 CHECK (qty_available >= 0),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (hub_id, item_id)
@@ -137,6 +180,8 @@ CREATE TABLE allocation_runs (
 CREATE TABLE allocations (
   allocation_id    SERIAL PRIMARY KEY,
   run_id           INT NOT NULL REFERENCES allocation_runs(run_id) ON DELETE CASCADE,
+  -- Intentional denormalization: camp_id & item_id allow non-request dispatches
+  -- (request_item_id IS NULL) and fast camp consignment queries via idx_alloc_camp.
   camp_id          INT NOT NULL REFERENCES camps(camp_id),
   hub_id           INT NOT NULL REFERENCES hubs(hub_id),
   item_id          INT NOT NULL REFERENCES items(item_id),
@@ -148,17 +193,26 @@ CREATE TABLE allocations (
 );
 
 CREATE TABLE stock_movements (
-  movement_id  SERIAL PRIMARY KEY,
-  hub_id       INT NOT NULL REFERENCES hubs(hub_id),
-  item_id      INT NOT NULL REFERENCES items(item_id),
-  change_qty   INT NOT NULL,            -- + adds stock, - removes stock
-  reason       TEXT NOT NULL CHECK (reason IN ('donation_received','allocation','manual_adjustment')),
-  ref_id       INT,                     -- donation_id or allocation_id
-  created_by   INT REFERENCES users(user_id),
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+  movement_id    SERIAL PRIMARY KEY,
+  hub_id         INT NOT NULL REFERENCES hubs(hub_id),
+  item_id        INT NOT NULL REFERENCES items(item_id),
+  change_qty     INT NOT NULL,            -- + adds stock, - removes stock
+  reason         TEXT NOT NULL CHECK (reason IN ('donation_received','allocation','manual_adjustment')),
+  donation_id    INT REFERENCES donations(donation_id),
+  allocation_id  INT REFERENCES allocations(allocation_id),
+  created_by     INT REFERENCES users(user_id),
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (
+    (reason = 'donation_received' AND donation_id IS NOT NULL AND allocation_id IS NULL) OR
+    (reason = 'allocation' AND allocation_id IS NOT NULL AND donation_id IS NULL) OR
+    (reason = 'manual_adjustment' AND donation_id IS NULL AND allocation_id IS NULL)
+  )
 );
 
-CREATE INDEX idx_requests_camp   ON requests(camp_id, status);
-CREATE INDEX idx_alloc_camp      ON allocations(camp_id);
-CREATE INDEX idx_alloc_hub       ON allocations(hub_id);
-CREATE INDEX idx_scores_run      ON priority_scores(run_id, rank);
+CREATE INDEX idx_camps_district          ON camps(district_id);
+CREATE INDEX idx_hubs_district           ON hubs(district_id);
+CREATE INDEX idx_camp_daily_updates_date ON camp_daily_updates(camp_id, update_date DESC);
+CREATE INDEX idx_requests_camp           ON requests(camp_id, status);
+CREATE INDEX idx_alloc_camp              ON allocations(camp_id);
+CREATE INDEX idx_alloc_hub               ON allocations(hub_id);
+CREATE INDEX idx_scores_run              ON priority_scores(run_id, rank);

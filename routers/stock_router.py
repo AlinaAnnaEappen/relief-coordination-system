@@ -61,29 +61,45 @@ async def get_stock(
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             # Fetch all active hubs for selector
-            cur.execute("SELECT hub_id, name, district FROM hubs WHERE active = TRUE ORDER BY hub_id ASC;")
+            cur.execute(
+                """
+                SELECT h.hub_id, h.name, d.name AS district
+                FROM hubs h
+                JOIN districts d ON h.district_id = d.district_id
+                WHERE h.active = TRUE
+                ORDER BY h.hub_id ASC;
+                """
+            )
             all_hubs = cur.fetchall()
 
             if not effective_hub_id and all_hubs:
                 effective_hub_id = all_hubs[0]["hub_id"]
 
             # Fetch current hub metadata
-            cur.execute("SELECT * FROM hubs WHERE hub_id = %s;", (effective_hub_id,))
+            cur.execute(
+                """
+                SELECT h.*, d.name AS district
+                FROM hubs h
+                JOIN districts d ON h.district_id = d.district_id
+                WHERE h.hub_id = %s;
+                """,
+                (effective_hub_id,),
+            )
             current_hub = cur.fetchone()
             if not current_hub and effective_hub_id:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Hub #{effective_hub_id} not found.")
 
-            # Fetch stock inventory for this hub
-            # Supports both 14-group schema and fallback column names
+            # Fetch stock inventory for this hub (joining normalized item_groups)
             cur.execute(
                 """
                 SELECT s.hub_id, s.item_id, s.qty_available, s.updated_at,
                        i.item_code, i.name AS item_name, i.unit,
-                       COALESCE(i.group_code, i.category, 'General') AS category_code,
-                       COALESCE(i.group_kind, 'core') AS group_kind,
+                       i.group_code AS category_code,
+                       ig.kind AS group_kind,
                        COALESCE(i.emergency_eligible, FALSE) AS emergency_eligible
                 FROM stock s
                 JOIN items i ON s.item_id = i.item_id
+                JOIN item_groups ig ON i.group_code = ig.group_code
                 WHERE s.hub_id = %s
                 ORDER BY i.item_code ASC;
                 """,
@@ -106,7 +122,7 @@ async def get_stock(
             cur.execute(
                 """
                 SELECT d.donation_id, d.donor_id, d.status, d.created_at,
-                       u.full_name AS donor_name, u.district AS donor_district,
+                       u.full_name AS donor_name, du.name AS donor_district,
                        COALESCE(
                            json_agg(
                                json_build_object(
@@ -119,10 +135,11 @@ async def get_stock(
                        ) AS items
                 FROM donations d
                 JOIN users u ON d.donor_id = u.user_id
+                LEFT JOIN districts du ON u.district_id = du.district_id
                 LEFT JOIN donation_items di ON d.donation_id = di.donation_id
                 LEFT JOIN items i ON di.item_id = i.item_id
                 WHERE d.assigned_hub_id = %s AND d.status = 'hub_assigned'
-                GROUP BY d.donation_id, d.donor_id, d.status, d.created_at, u.full_name, u.district
+                GROUP BY d.donation_id, d.donor_id, d.status, d.created_at, u.full_name, du.name
                 ORDER BY d.created_at ASC;
                 """,
                 (effective_hub_id,)
@@ -134,10 +151,11 @@ async def get_stock(
                 """
                 SELECT a.allocation_id, a.run_id, a.camp_id, a.item_id, a.qty,
                        a.status, a.created_at,
-                       c.name AS camp_name, c.district AS camp_district,
+                       c.name AS camp_name, dc.name AS camp_district,
                        i.name AS item_name, i.item_code, i.unit
                 FROM allocations a
                 JOIN camps c ON a.camp_id = c.camp_id
+                JOIN districts dc ON c.district_id = dc.district_id
                 JOIN items i ON a.item_id = i.item_id
                 WHERE a.hub_id = %s AND a.status = 'planned'
                 ORDER BY a.created_at ASC, a.allocation_id ASC;
@@ -150,7 +168,7 @@ async def get_stock(
             cur.execute(
                 """
                 SELECT sm.movement_id, sm.hub_id, sm.item_id, sm.change_qty,
-                       sm.reason, sm.ref_id, sm.created_at,
+                       sm.reason, sm.donation_id, sm.allocation_id, sm.created_at,
                        i.name AS item_name, i.item_code, i.unit,
                        COALESCE(u.username, 'System') AS user_name
                 FROM stock_movements sm
@@ -266,11 +284,11 @@ async def adjust_stock(
                 (hub_id, item_id, new_qty, new_qty)
             )
 
-            # Record audit row in stock_movements
+            # Record audit row in stock_movements (manual adjustment: both FKs NULL)
             cur.execute(
                 """
-                INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, ref_id, created_by, created_at)
-                VALUES (%s, %s, %s, 'manual_adjustment', NULL, %s, now());
+                INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, created_by, created_at)
+                VALUES (%s, %s, %s, 'manual_adjustment', NULL, NULL, %s, now());
                 """,
                 (hub_id, item_id, change_qty, user_id)
             )
@@ -392,11 +410,11 @@ async def receive_donation(
                     (assigned_hub_id, item_id, qty, qty)
                 )
 
-                # 2. Add stock_movement audit row
+                # 2. Add stock_movement audit row (explicit donation_id FK)
                 cur.execute(
                     """
-                    INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, ref_id, created_by, created_at)
-                    VALUES (%s, %s, %s, 'donation_received', %s, %s, now());
+                    INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, created_by, created_at)
+                    VALUES (%s, %s, %s, 'donation_received', %s, NULL, %s, now());
                     """,
                     (assigned_hub_id, item_id, qty, donation_id, user_id)
                 )

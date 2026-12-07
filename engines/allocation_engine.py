@@ -278,16 +278,8 @@ def run_allocation(conn, priority_run_id: Optional[int] = None, user_id: Optiona
                     (alloc_qty, hid, iid)
                 )
 
-                # 2. Write stock movement ledger row
-                cur.execute(
-                    """
-                    INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, ref_id, created_by, created_at)
-                    VALUES (%s, %s, %s, 'allocation', %s, %s, now());
-                    """,
-                    (hid, iid, -alloc_qty, alloc_run_id, user_id)
-                )
-
-                # 3. Apportion allocated quantity across camp's open requests, oldest request first
+                # 2. Apportion allocated quantity across camp's open requests, oldest request first,
+                #    inserting each allocation row and linking stock_movements.allocation_id
                 cur.execute(
                     """
                     SELECT r.request_id, ri.request_item_id, ri.qty_requested, ri.qty_allocated
@@ -323,9 +315,19 @@ def run_allocation(conn, priority_run_id: Optional[int] = None, user_id: Optiona
                         cur.execute(
                             """
                             INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status, created_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, 'planned', now());
+                            VALUES (%s, %s, %s, %s, %s, %s, 'planned', now())
+                            RETURNING allocation_id;
                             """,
                             (alloc_run_id, cid, hid, iid, ri_id, assign_here)
+                        )
+                        alloc_id = cur.fetchone()["allocation_id"]
+
+                        cur.execute(
+                            """
+                            INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, created_by, created_at)
+                            VALUES (%s, %s, %s, 'allocation', NULL, %s, %s, now());
+                            """,
+                            (hid, iid, -assign_here, alloc_id, user_id)
                         )
 
                         affected_request_ids.add(req_id)

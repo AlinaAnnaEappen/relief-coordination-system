@@ -50,6 +50,12 @@ class TestEndToEndReliefFlow(unittest.TestCase):
         camp_names = [c["name"] for c in data["camps"]]
         self.assertTrue(any("CHENGANNUR" in n.upper() for n in camp_names))
         self.assertTrue(any("Kaithottukonam" in n for n in camp_names))
+        # Verify authentic capacities from Monsoon-Camp-Details-ALL-Kerala.xlsx
+        camp1 = next(c for c in data["camps"] if int(c["camp_id"]) == 1)
+        camp2 = next(c for c in data["camps"] if int(c["camp_id"]) == 2)
+        self.assertEqual(camp1["capacity"], "30")
+        self.assertEqual(camp2["capacity"], "50")
+        self.assertEqual(camp1["occupancy"], "0")
 
     def test_steps_2_to_9_full_operational_lifecycle(self):
         """

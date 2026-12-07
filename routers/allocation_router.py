@@ -111,13 +111,15 @@ async def get_latest_allocation(
                 """
                 SELECT a.allocation_id, a.run_id, a.camp_id, a.hub_id, a.item_id,
                        a.qty, a.status, a.created_at,
-                       c.name AS camp_name, c.district AS camp_district,
-                       h.name AS hub_name, h.district AS hub_district,
+                       c.name AS camp_name, dc.name AS camp_district,
+                       h.name AS hub_name, dh.name AS hub_district,
                        i.name AS item_name, i.item_code, i.unit,
-                       COALESCE(i.group_code, i.category, 'General') AS category_code
+                       i.group_code AS category_code
                 FROM allocations a
                 JOIN camps c ON a.camp_id = c.camp_id
+                JOIN districts dc ON c.district_id = dc.district_id
                 JOIN hubs h ON a.hub_id = h.hub_id
+                JOIN districts dh ON h.district_id = dh.district_id
                 JOIN items i ON a.item_id = i.item_id
                 WHERE a.run_id = %s
                 ORDER BY c.camp_id ASC, i.item_code ASC;
@@ -153,7 +155,7 @@ async def get_latest_allocation(
             # 4. Compute remaining shortages across all active camps
             cur.execute(
                 """
-                SELECT c.camp_id, c.name AS camp_name, c.district AS camp_district,
+                SELECT c.camp_id, c.name AS camp_name, dc.name AS camp_district,
                        i.item_id, i.name AS item_name, i.item_code, i.unit,
                        SUM(ri.qty_requested) AS total_requested,
                        SUM(ri.qty_allocated) AS total_allocated,
@@ -161,11 +163,12 @@ async def get_latest_allocation(
                 FROM requests r
                 JOIN request_items ri ON r.request_id = ri.request_id
                 JOIN camps c ON r.camp_id = c.camp_id
+                JOIN districts dc ON c.district_id = dc.district_id
                 JOIN items i ON ri.item_id = i.item_id
                 WHERE c.status = 'active'
                   AND r.status IN ('pending', 'partially_allocated')
                   AND (ri.qty_requested - ri.qty_allocated) > 0
-                GROUP BY c.camp_id, c.name, c.district, i.item_id, i.name, i.item_code, i.unit
+                GROUP BY c.camp_id, c.name, dc.name, i.item_id, i.name, i.item_code, i.unit
                 ORDER BY c.camp_id ASC, shortage_qty DESC;
                 """
             )
@@ -243,12 +246,14 @@ async def list_allocations(
                 f"""
                 SELECT a.allocation_id, a.run_id, a.camp_id, a.hub_id, a.item_id,
                        a.qty, a.status, a.created_at,
-                       c.name AS camp_name, c.district AS camp_district,
-                       h.name AS hub_name, h.district AS hub_district,
+                       c.name AS camp_name, dc.name AS camp_district,
+                       h.name AS hub_name, dh.name AS hub_district,
                        i.name AS item_name, i.item_code, i.unit
                 FROM allocations a
                 JOIN camps c ON a.camp_id = c.camp_id
+                JOIN districts dc ON c.district_id = dc.district_id
                 JOIN hubs h ON a.hub_id = h.hub_id
+                JOIN districts dh ON h.district_id = dh.district_id
                 JOIN items i ON a.item_id = i.item_id
                 {where_sql}
                 ORDER BY a.created_at DESC, a.allocation_id DESC;

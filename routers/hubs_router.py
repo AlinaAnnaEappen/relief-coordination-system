@@ -47,13 +47,14 @@ async def list_hubs(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT h.hub_id, h.name, h.district, h.address,
+                SELECT h.hub_id, h.name, d.name AS district, h.address,
                        h.latitude, h.longitude, h.active, h.created_at,
                        COALESCE(COUNT(DISTINCT s.item_id), 0) AS distinct_items_stocked,
                        COALESCE(SUM(s.qty_available), 0) AS total_units_available
                 FROM hubs h
+                JOIN districts d ON h.district_id = d.district_id
                 LEFT JOIN stock s ON h.hub_id = s.hub_id AND s.qty_available > 0
-                GROUP BY h.hub_id, h.name, h.district, h.address, h.latitude, h.longitude, h.active, h.created_at
+                GROUP BY h.hub_id, h.name, d.name, h.address, h.latitude, h.longitude, h.active, h.created_at
                 ORDER BY h.hub_id ASC;
                 """
             )
@@ -143,12 +144,41 @@ async def create_hub(
     try:
         with conn.cursor() as cur:
             cur.execute(
+                "SELECT district_id FROM districts WHERE LOWER(name) = LOWER(%s);",
+                (cleaned_district,),
+            )
+            dist_row = cur.fetchone()
+            if not dist_row:
+                conn.rollback()
+                return templates.TemplateResponse(
+                    request=request,
+                    name="hub_list.html",
+                    context={
+                        "request": request,
+                        "hubs": [],
+                        "user": user,
+                        "current_user": user,
+                        "is_admin": True,
+                        "errors": [f"Unknown district '{cleaned_district}'. Please select a valid Kerala district."],
+                        "form_data": {
+                            "name": name,
+                            "district": district,
+                            "address": address,
+                            "latitude": latitude,
+                            "longitude": longitude,
+                            "active": active,
+                        },
+                    },
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+
+            cur.execute(
                 """
-                INSERT INTO hubs (name, district, address, latitude, longitude, active, created_at)
+                INSERT INTO hubs (name, district_id, address, latitude, longitude, active, created_at)
                 VALUES (%s, %s, %s, %s, %s, %s, now())
                 RETURNING hub_id;
                 """,
-                (cleaned_name, cleaned_district, cleaned_address, latitude, longitude, active)
+                (cleaned_name, dist_row[0], cleaned_address, latitude, longitude, active)
             )
             hub_id = cur.fetchone()[0]
         conn.commit()
@@ -184,7 +214,15 @@ async def get_hub_details(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("SELECT * FROM hubs WHERE hub_id = %s;", (hub_id,))
+            cur.execute(
+                """
+                SELECT h.*, d.name AS district
+                FROM hubs h
+                JOIN districts d ON h.district_id = d.district_id
+                WHERE h.hub_id = %s;
+                """,
+                (hub_id,),
+            )
             hub = cur.fetchone()
     finally:
         conn.close()

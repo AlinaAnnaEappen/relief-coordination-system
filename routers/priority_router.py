@@ -101,7 +101,7 @@ def run_priority_calculation(
                 SELECT 
                     c.camp_id,
                     c.name,
-                    c.district,
+                    d.name AS district,
                     c.occupancy,
                     c.children_count,
                     c.elderly_count,
@@ -114,12 +114,13 @@ def run_priority_calculation(
                     COALESCE(BOOL_OR(r.escalated), FALSE) AS has_escalation,
                     MIN(r.created_at) AS oldest_open_request_at
                 FROM camps c
+                JOIN districts d ON c.district_id = d.district_id
                 LEFT JOIN requests r 
                     ON c.camp_id = r.camp_id 
                     AND r.status IN ('pending', 'partially_allocated')
                 WHERE c.status = 'active'
                 GROUP BY 
-                    c.camp_id, c.name, c.district, c.occupancy, c.children_count, c.elderly_count,
+                    c.camp_id, c.name, d.name, c.occupancy, c.children_count, c.elderly_count,
                     c.pregnant_count, c.disabled_count, c.damage_level, c.access_difficulty,
                     c.last_supply_at, c.created_at
                 ORDER BY c.camp_id;
@@ -245,16 +246,17 @@ def get_latest_priority(
                         ps.breakdown,
                         c.camp_id,
                         c.name,
-                        c.district,
+                        d.name AS district,
                         c.occupancy,
                         COALESCE(BOOL_OR(r.escalated), FALSE) AS has_escalation
                     FROM priority_scores ps
                     JOIN camps c ON ps.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
                     LEFT JOIN requests r 
                         ON c.camp_id = r.camp_id 
                         AND r.status IN ('pending', 'partially_allocated')
                     WHERE ps.run_id = %s
-                    GROUP BY ps.rank, ps.score, ps.breakdown, c.camp_id, c.name, c.district, c.occupancy
+                    GROUP BY ps.rank, ps.score, ps.breakdown, c.camp_id, c.name, d.name, c.occupancy
                     ORDER BY ps.rank ASC;
                 """, (run_meta["run_id"],))
                 

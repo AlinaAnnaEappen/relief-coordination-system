@@ -92,9 +92,41 @@ class TestCampUpdates(unittest.TestCase):
 
         self.assertEqual(errors, [])
         self.assertIsNotNone(updated_camp)
-        # Verify query was executed and committed
-        self.assertTrue(mock_cur.execute.called)
+        # Verify both camps update and camp_daily_updates history insert were executed
+        executed_queries = [c[0][0] for c in mock_cur.execute.call_args_list]
+        self.assertTrue(any("UPDATE camps" in q for q in executed_queries))
+        self.assertTrue(any("INSERT INTO camp_daily_updates" in q for q in executed_queries))
         self.assertTrue(mock_conn.commit.called)
+
+    @patch("routers.camps_router.get_conn")
+    def test_occupancy_exceeding_capacity_fails_validation(self, mock_get_conn):
+        """Occupancy strictly exceeding positive camp capacity must yield a validation error."""
+        sample_camp = self._get_sample_camp(1)  # capacity=500
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.return_value = sample_camp
+
+        officer_user = {"role": "camp_officer", "camp_id": 1, "username": "officer1"}
+        input_data = {
+            "occupancy": "600",
+            "children_count": "40",
+            "elderly_count": "30",
+            "pregnant_count": "5",
+            "disabled_count": "8",
+            "damage_level": "3",
+            "access_difficulty": "4",
+        }
+
+        updated_camp, form_state, errors = _validate_and_save_camp_update(
+            camp_id=1,
+            user=officer_user,
+            input_data=input_data,
+        )
+
+        self.assertIsNone(updated_camp)
+        self.assertTrue(any("cannot exceed camp capacity" in e for e in errors))
 
     @patch("routers.camps_router.get_conn")
     def test_officer_cannot_update_other_camp(self, mock_get_conn):
@@ -213,12 +245,13 @@ class TestCampUpdates(unittest.TestCase):
         )
 
         self.assertEqual(errors, [])
-        # Check SQL executed in cur.execute
-        executed_query = mock_cur.execute.call_args[0][0]
-        # Query for officer must NOT update name, district, or status
-        self.assertNotIn("name = %s", executed_query)
-        self.assertNotIn("district = %s", executed_query)
-        self.assertNotIn("status = %s", executed_query)
+        # Check SQL executed in cur.execute (UPDATE camps query)
+        executed_queries = [c[0][0] for c in mock_cur.execute.call_args_list]
+        update_query = next(q for q in executed_queries if "UPDATE camps" in q)
+        # Query for officer must NOT update name, district_id, or status
+        self.assertNotIn("name = %s", update_query)
+        self.assertNotIn("district_id = %s", update_query)
+        self.assertNotIn("status = %s", update_query)
 
 
 class TestCampAllocations(unittest.TestCase):
