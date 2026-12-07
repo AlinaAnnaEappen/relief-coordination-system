@@ -98,17 +98,9 @@ Camp officers answer 8 factual, observable questions instead of giving a subject
 7. **Offline / low-connectivity operation,** since disasters often hit low-connectivity regions.
 8. **Live pilot from January,** hosted on a free platform through May. Team members act as camp officers and district administrator, with 2–3 extra IDs acting as other camps, so the final demo has real daily records.
 
-## 9. Open items for DDMA
 
-- Final SAW weight values.
-- Cap for the Time factor.
-- Whether Part A should be weighted more than Part B in damage scoring.
-- Final list of emergency-eligible items.
-- Whether historical camp-level consumption data exists for training QRF.
 
-Until DDMA confirms, the project proceeds on assumed values that can be changed later.
-
-## 10. Running the project
+## 9. Running the project
 
 ```bash
 git clone https://github.com/AlinaAnnaEappen/relief-coordination-system.git
