@@ -62,18 +62,21 @@ def _validate_and_save_camp_update(
             detail="Forbidden: You do not have permission to update relief camps.",
         )
 
-    # Fetch current camp record from database
+    # Fetch current camp record from database (with normalized district name)
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT camp_id, name, district, address, latitude, longitude,
-                       capacity, occupancy, children_count, elderly_count,
-                       pregnant_count, disabled_count, damage_level,
-                       access_difficulty, status, last_supply_at, created_at, updated_at
-                FROM camps
-                WHERE camp_id = %s;
+                SELECT c.camp_id, c.name, c.district_id, d.name AS district,
+                       c.address, c.latitude, c.longitude,
+                       c.capacity, c.occupancy, c.children_count, c.elderly_count,
+                       c.pregnant_count, c.disabled_count, c.damage_level,
+                       c.access_difficulty, c.status, c.last_supply_at,
+                       c.created_at, c.updated_at
+                FROM camps c
+                JOIN districts d ON c.district_id = d.district_id
+                WHERE c.camp_id = %s;
                 """,
                 (camp_id,),
             )
@@ -173,6 +176,7 @@ def _validate_and_save_camp_update(
     # 2. Administrative fields (only admin can change; silently ignore if submitted by officer)
     name_val = current_camp["name"]
     district_val = current_camp["district"]
+    district_id_val = current_camp.get("district_id")
     address_val = current_camp["address"]
     lat_val = current_camp["latitude"]
     lon_val = current_camp["longitude"]
@@ -251,20 +255,36 @@ def _validate_and_save_camp_update(
             else:
                 status_val = clean_status
 
+    # Enforce occupancy <= capacity when positive capacity is defined
+    if occupancy_val is not None and cap_val is not None and cap_val > 0:
+        if occupancy_val > cap_val:
+            errors.append(f"Occupancy ({occupancy_val}) cannot exceed camp capacity ({cap_val}).")
+
     # If any validation errors occurred, abort save and return errors
     if errors:
         return None, merged_state, errors
 
-    # Save changes to database; sets updated_at = now() and leaves last_supply_at intact
+    # Resolve district_id if admin changed district, and save camps + camp_daily_updates in ONE transaction
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if role == "admin" and ("district" in input_data or district_id_val is None):
+                cur.execute(
+                    "SELECT district_id, name FROM districts WHERE LOWER(name) = LOWER(%s);",
+                    (district_val,),
+                )
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    return None, merged_state, [f"Unknown district '{district_val}'. Please select a valid Kerala district."]
+                district_id_val = dist_row["district_id"]
+                district_val = dist_row["name"]
+
             if role == "admin":
                 cur.execute(
                     """
                     UPDATE camps
                     SET name = %s,
-                        district = %s,
+                        district_id = %s,
                         address = %s,
                         latitude = %s,
                         longitude = %s,
@@ -283,7 +303,7 @@ def _validate_and_save_camp_update(
                     """,
                     (
                         name_val,
-                        district_val,
+                        district_id_val,
                         address_val,
                         lat_val,
                         lon_val,
@@ -327,6 +347,41 @@ def _validate_and_save_camp_update(
                     ),
                 )
             updated_camp = cur.fetchone()
+            if updated_camp:
+                updated_camp["district"] = district_val
+
+            # Keep historical daily snapshot in camp_daily_updates inside the same transaction
+            cur.execute(
+                """
+                INSERT INTO camp_daily_updates (
+                    camp_id, update_date, occupancy, children_count, elderly_count,
+                    pregnant_count, disabled_count, damage_level, access_difficulty,
+                    updated_by, updated_at
+                )
+                VALUES (%s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (camp_id, update_date) DO UPDATE SET
+                    occupancy = EXCLUDED.occupancy,
+                    children_count = EXCLUDED.children_count,
+                    elderly_count = EXCLUDED.elderly_count,
+                    pregnant_count = EXCLUDED.pregnant_count,
+                    disabled_count = EXCLUDED.disabled_count,
+                    damage_level = EXCLUDED.damage_level,
+                    access_difficulty = EXCLUDED.access_difficulty,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = now();
+                """,
+                (
+                    camp_id,
+                    occupancy_val,
+                    children_val or 0,
+                    elderly_val or 0,
+                    pregnant_val or 0,
+                    disabled_val or 0,
+                    damage_val,
+                    access_val,
+                    user.get("user_id"),
+                ),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -363,12 +418,13 @@ async def list_camps(
             if role == "admin":
                 cur.execute(
                     """
-                    SELECT camp_id, name, district, address, latitude, longitude,
-                       capacity, occupancy, children_count, elderly_count,
-                       pregnant_count, disabled_count, damage_level,
-                       access_difficulty, status, last_supply_at, created_at, updated_at
-                    FROM camps
-                    ORDER BY camp_id ASC;
+                    SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                           c.capacity, c.occupancy, c.children_count, c.elderly_count,
+                           c.pregnant_count, c.disabled_count, c.damage_level,
+                           c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    ORDER BY c.camp_id ASC;
                     """
                 )
                 camps = cur.fetchall()
@@ -379,13 +435,14 @@ async def list_camps(
                 else:
                     cur.execute(
                         """
-                        SELECT camp_id, name, district, address, latitude, longitude,
-                               capacity, occupancy, children_count, elderly_count,
-                               pregnant_count, disabled_count, damage_level,
-                               access_difficulty, status, last_supply_at, created_at, updated_at
-                        FROM camps
-                        WHERE camp_id = %s
-                        ORDER BY camp_id ASC;
+                        SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                               c.capacity, c.occupancy, c.children_count, c.elderly_count,
+                               c.pregnant_count, c.disabled_count, c.damage_level,
+                               c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
+                        FROM camps c
+                        JOIN districts d ON c.district_id = d.district_id
+                        WHERE c.camp_id = %s
+                        ORDER BY c.camp_id ASC;
                         """,
                         (user_camp_id,),
                     )
@@ -538,19 +595,39 @@ async def create_camp(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
-    # Insert into PostgreSQL; remaining columns use Section 6.2 defaults
+    # Resolve district_id and insert into PostgreSQL
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
+                "SELECT district_id FROM districts WHERE LOWER(name) = LOWER(%s);",
+                (clean_district,),
+            )
+            dist_row = cur.fetchone()
+            if not dist_row:
+                errors.append(f"Unknown district '{clean_district}'. Please select a valid Kerala district.")
+                return templates.TemplateResponse(
+                    request=request,
+                    name="camp_form.html",
+                    context={
+                        "request": request,
+                        "camp": form_data,
+                        "errors": errors,
+                        "user": user,
+                        "is_new": True,
+                    },
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+
+            cur.execute(
                 """
-                INSERT INTO camps (name, district, address, latitude, longitude, capacity, status)
+                INSERT INTO camps (name, district_id, address, latitude, longitude, capacity, status)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING camp_id;
                 """,
                 (
                     clean_name,
-                    clean_district,
+                    dist_row["district_id"],
                     address.strip() if address and address.strip() else None,
                     lat_val,
                     lon_val,
@@ -602,12 +679,13 @@ async def get_camp_update_page(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT camp_id, name, district, address, latitude, longitude,
-                       capacity, occupancy, children_count, elderly_count,
-                       pregnant_count, disabled_count, damage_level,
-                       access_difficulty, status, last_supply_at, created_at, updated_at
-                FROM camps
-                WHERE camp_id = %s;
+                SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                       c.capacity, c.occupancy, c.children_count, c.elderly_count,
+                       c.pregnant_count, c.disabled_count, c.damage_level,
+                       c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
+                FROM camps c
+                JOIN districts d ON c.district_id = d.district_id
+                WHERE c.camp_id = %s;
                 """,
                 (camp_id,),
             )
@@ -743,12 +821,13 @@ async def get_camp(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT camp_id, name, district, address, latitude, longitude,
-                       capacity, occupancy, children_count, elderly_count,
-                       pregnant_count, disabled_count, damage_level,
-                       access_difficulty, status, last_supply_at, created_at, updated_at
-                FROM camps
-                WHERE camp_id = %s;
+                SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                       c.capacity, c.occupancy, c.children_count, c.elderly_count,
+                       c.pregnant_count, c.disabled_count, c.damage_level,
+                       c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
+                FROM camps c
+                JOIN districts d ON c.district_id = d.district_id
+                WHERE c.camp_id = %s;
                 """,
                 (camp_id,),
             )
@@ -814,9 +893,10 @@ async def get_camp_allocations(
             # 1. Fetch camp info
             cur.execute(
                 """
-                SELECT camp_id, name, district, status, last_supply_at
-                FROM camps
-                WHERE camp_id = %s;
+                SELECT c.camp_id, c.name, d.name AS district, c.status, c.last_supply_at
+                FROM camps c
+                JOIN districts d ON c.district_id = d.district_id
+                WHERE c.camp_id = %s;
                 """,
                 (camp_id,),
             )
@@ -846,12 +926,13 @@ async def get_camp_allocations(
                     i.unit,
                     i.emergency_eligible,
                     h.name AS hub_name,
-                    h.district AS hub_district,
+                    dh.name AS hub_district,
                     r.request_id,
                     r.status AS request_status
                 FROM allocations a
                 JOIN items i ON a.item_id = i.item_id
                 JOIN hubs h ON a.hub_id = h.hub_id
+                JOIN districts dh ON h.district_id = dh.district_id
                 LEFT JOIN request_items ri ON a.request_item_id = ri.request_item_id
                 LEFT JOIN requests r ON ri.request_id = r.request_id
                 WHERE a.camp_id = %s

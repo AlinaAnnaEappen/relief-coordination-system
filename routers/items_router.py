@@ -56,13 +56,38 @@ def _parse_bool(value: str) -> bool:
 
 def get_items() -> list[dict]:
     """
-    Read the item catalog from the seed CSV.
-
-    Returns a list of dicts with keys matching the CSV columns.
-    `emergency_eligible` is normalised to a Python bool.
-
-    TODO: swap this to read from the database once Member A's models exist.
+    Read active items from PostgreSQL (items JOIN item_groups), falling back to
+    seed/seed_items.csv if the database is unavailable or unseeded.
     """
+    try:
+        from database import get_conn
+        import psycopg2.extras
+        conn = get_conn()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT i.item_id, i.item_code, i.name, i.group_code,
+                           ig.kind AS group_kind, ig.name AS group_name,
+                           i.unit, i.item_type, i.perishable,
+                           i.requires_approval, i.emergency_eligible,
+                           COALESCE(i.notes, '') AS notes
+                    FROM items i
+                    JOIN item_groups ig ON i.group_code = ig.group_code
+                    WHERE i.active = TRUE
+                    ORDER BY i.item_id ASC;
+                    """
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+                if rows:
+                    for r in rows:
+                        r["emergency_eligible"] = bool(r.get("emergency_eligible"))
+                    return rows
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
     items: list[dict] = []
     with open(_CSV_PATH, newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)

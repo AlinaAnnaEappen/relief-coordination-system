@@ -71,12 +71,14 @@ def get_catalog_items() -> list[dict]:
                 with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                     cur.execute(
                         """
-                        SELECT item_id, item_code, name, group_code, group_kind,
-                               unit, item_type, perishable, requires_approval,
-                               emergency_eligible, notes
-                        FROM items
-                        WHERE active = true
-                        ORDER BY item_id ASC;
+                        SELECT i.item_id, i.item_code, i.name, i.group_code,
+                               ig.kind AS group_kind,
+                               i.unit, i.item_type, i.perishable, i.requires_approval,
+                               i.emergency_eligible, i.notes
+                        FROM items i
+                        JOIN item_groups ig ON i.group_code = ig.group_code
+                        WHERE i.active = true
+                        ORDER BY i.item_id ASC;
                         """
                     )
                     items = cur.fetchall()
@@ -175,7 +177,12 @@ def _validate_and_save_request(
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT camp_id, name, district, status FROM camps WHERE camp_id = %s;",
+                    """
+                    SELECT c.camp_id, c.name, d.name AS district, c.status
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE c.camp_id = %s;
+                    """,
                     (target_camp_id,),
                 )
                 camp_record = cur.fetchone()
@@ -345,12 +352,23 @@ async def get_request_form_page(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             if role == "admin":
                 cur.execute(
-                    "SELECT camp_id, name, district, status FROM camps WHERE status = 'active' ORDER BY name ASC;"
+                    """
+                    SELECT c.camp_id, c.name, d.name AS district, c.status
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE c.status = 'active'
+                    ORDER BY c.name ASC;
+                    """
                 )
                 camps_list = cur.fetchall()
             if target_camp_id:
                 cur.execute(
-                    "SELECT camp_id, name, district, status FROM camps WHERE camp_id = %s;",
+                    """
+                    SELECT c.camp_id, c.name, d.name AS district, c.status
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE c.camp_id = %s;
+                    """,
                     (target_camp_id,),
                 )
                 selected_camp = cur.fetchone()
@@ -438,12 +456,23 @@ async def create_request(
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 if user.get("role") == "admin":
                     cur.execute(
-                        "SELECT camp_id, name, district, status FROM camps WHERE status = 'active' ORDER BY name ASC;"
+                        """
+                        SELECT c.camp_id, c.name, d.name AS district, c.status
+                        FROM camps c
+                        JOIN districts d ON c.district_id = d.district_id
+                        WHERE c.status = 'active'
+                        ORDER BY c.name ASC;
+                        """
                     )
                     camps_list = cur.fetchall()
                 if target_camp_id:
                     cur.execute(
-                        "SELECT camp_id, name, district, status FROM camps WHERE camp_id = %s;",
+                        """
+                        SELECT c.camp_id, c.name, d.name AS district, c.status
+                        FROM camps c
+                        JOIN districts d ON c.district_id = d.district_id
+                        WHERE c.camp_id = %s;
+                        """,
                         (target_camp_id,),
                     )
                     selected_camp = cur.fetchone()
@@ -520,7 +549,7 @@ async def list_requests(
     # Build SQL query with optional filters
     query_parts = [
         """
-        SELECT r.request_id, r.camp_id, c.name AS camp_name, c.district,
+        SELECT r.request_id, r.camp_id, c.name AS camp_name, d.name AS district,
                r.submitted_by, u.full_name AS submitted_by_name,
                r.status, r.escalated, r.comment, r.created_at,
                COUNT(ri.request_item_id) AS total_items,
@@ -528,6 +557,7 @@ async def list_requests(
                COALESCE(SUM(ri.qty_allocated), 0) AS total_qty_allocated
         FROM requests r
         JOIN camps c ON r.camp_id = c.camp_id
+        JOIN districts d ON c.district_id = d.district_id
         LEFT JOIN users u ON r.submitted_by = u.user_id
         LEFT JOIN request_items ri ON r.request_id = ri.request_id
         """
@@ -548,7 +578,7 @@ async def list_requests(
 
     query_parts.append(
         """
-        GROUP BY r.request_id, c.name, c.district, u.full_name
+        GROUP BY r.request_id, c.name, d.name, u.full_name
         ORDER BY r.created_at DESC;
         """
     )
@@ -599,11 +629,12 @@ async def get_request_detail(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT r.request_id, r.camp_id, c.name AS camp_name, c.district, c.status AS camp_status,
+                SELECT r.request_id, r.camp_id, c.name AS camp_name, d.name AS district, c.status AS camp_status,
                        r.submitted_by, u.full_name AS submitted_by_name,
                        r.status, r.escalated, r.comment, r.created_at
                 FROM requests r
                 JOIN camps c ON r.camp_id = c.camp_id
+                JOIN districts d ON c.district_id = d.district_id
                 LEFT JOIN users u ON r.submitted_by = u.user_id
                 WHERE r.request_id = %s;
                 """,
