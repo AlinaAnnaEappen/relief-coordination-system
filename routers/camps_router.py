@@ -69,6 +69,7 @@ def _validate_and_save_camp_update(
             cur.execute(
                 """
                 SELECT c.camp_id, c.name, c.district_id, d.name AS district,
+                       c.lsg, c.village, c.camp_type, c.disabled_friendly,
                        c.address, c.latitude, c.longitude,
                        c.capacity, c.occupancy, c.children_count, c.elderly_count,
                        c.pregnant_count, c.disabled_count, c.damage_level,
@@ -418,7 +419,9 @@ async def list_camps(
             if role == "admin":
                 cur.execute(
                     """
-                    SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                    SELECT c.camp_id, c.name, d.name AS district,
+                           c.lsg, c.village, c.camp_type, c.disabled_friendly,
+                           c.address, c.latitude, c.longitude,
                            c.capacity, c.occupancy, c.children_count, c.elderly_count,
                            c.pregnant_count, c.disabled_count, c.damage_level,
                            c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
@@ -435,7 +438,9 @@ async def list_camps(
                 else:
                     cur.execute(
                         """
-                        SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                        SELECT c.camp_id, c.name, d.name AS district,
+                               c.lsg, c.village, c.camp_type, c.disabled_friendly,
+                               c.address, c.latitude, c.longitude,
                                c.capacity, c.occupancy, c.children_count, c.elderly_count,
                                c.pregnant_count, c.disabled_count, c.damage_level,
                                c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
@@ -679,7 +684,9 @@ async def get_camp_update_page(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                SELECT c.camp_id, c.name, d.name AS district,
+                       c.lsg, c.village, c.camp_type, c.disabled_friendly,
+                       c.address, c.latitude, c.longitude,
                        c.capacity, c.occupancy, c.children_count, c.elderly_count,
                        c.pregnant_count, c.disabled_count, c.damage_level,
                        c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
@@ -821,7 +828,9 @@ async def get_camp(
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT c.camp_id, c.name, d.name AS district, c.address, c.latitude, c.longitude,
+                SELECT c.camp_id, c.name, d.name AS district,
+                       c.lsg, c.village, c.camp_type, c.disabled_friendly,
+                       c.address, c.latitude, c.longitude,
                        c.capacity, c.occupancy, c.children_count, c.elderly_count,
                        c.pregnant_count, c.disabled_count, c.damage_level,
                        c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at

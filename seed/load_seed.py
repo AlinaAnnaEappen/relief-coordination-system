@@ -241,17 +241,31 @@ def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[D
             dmg = int(r.get("damage_level", 1))
             acc = int(r.get("access_difficulty", 1))
 
+            raw_cap = str(r.get("capacity", "")).strip()
+            cap_val = int(raw_cap) if raw_cap else None
+            raw_df = str(r.get("disabled_friendly", "")).strip().lower()
+            disabled_friendly_val = True if raw_df == "true" else (False if raw_df == "false" else None)
+
             cur.execute(
                 """
                 INSERT INTO camps (
-                    camp_id, name, district_id, address, latitude, longitude,
+                    camp_id, name, district_id, lsg, village, camp_type, disabled_friendly,
+                    address, latitude, longitude,
                     capacity, occupancy, children_count, elderly_count,
                     pregnant_count, disabled_count, damage_level, access_difficulty,
                     status, last_supply_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (camp_id) DO UPDATE SET
                     name = EXCLUDED.name,
                     district_id = EXCLUDED.district_id,
+                    lsg = EXCLUDED.lsg,
+                    village = EXCLUDED.village,
+                    camp_type = EXCLUDED.camp_type,
+                    disabled_friendly = EXCLUDED.disabled_friendly,
+                    address = EXCLUDED.address,
+                    latitude = EXCLUDED.latitude,
+                    longitude = EXCLUDED.longitude,
+                    capacity = EXCLUDED.capacity,
                     occupancy = EXCLUDED.occupancy,
                     children_count = EXCLUDED.children_count,
                     elderly_count = EXCLUDED.elderly_count,
@@ -259,16 +273,21 @@ def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[D
                     disabled_count = EXCLUDED.disabled_count,
                     damage_level = EXCLUDED.damage_level,
                     access_difficulty = EXCLUDED.access_difficulty,
+                    status = EXCLUDED.status,
                     last_supply_at = EXCLUDED.last_supply_at;
                 """,
                 (
                     cid,
                     r["name"],
                     dist_id,
-                    r.get("address"),
+                    r.get("lsg") or None,
+                    r.get("village") or None,
+                    r.get("camp_type") or None,
+                    disabled_friendly_val,
+                    r.get("address") or None,
                     float(r["latitude"]),
                     float(r["longitude"]),
-                    int(r.get("capacity", 0)),
+                    cap_val,
                     occ,
                     children,
                     elderly,

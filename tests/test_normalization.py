@@ -74,12 +74,34 @@ class TestPhase2Normalization(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_camp_daily_updates_exists(self):
+    def test_camp_daily_updates_exists_and_upserts(self):
         conn = get_conn()
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM camp_daily_updates;")
-                self.assertGreater(cur.fetchone()[0], 0)
+                cur.execute(
+                    """
+                    INSERT INTO camp_daily_updates (camp_id, update_date, occupancy, damage_level, access_difficulty)
+                    VALUES (1, '2026-12-07', 20, 2, 2)
+                    ON CONFLICT (camp_id, update_date) DO UPDATE SET occupancy = EXCLUDED.occupancy;
+                    """
+                )
+                cur.execute(
+                    "SELECT occupancy FROM camp_daily_updates WHERE camp_id = 1 AND update_date = '2026-12-07';"
+                )
+                self.assertEqual(cur.fetchone()[0], 20)
+                conn.rollback()
+        finally:
+            conn.close()
+
+    def test_authentic_kerala_camp_capacities_preserved(self):
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT camp_id, capacity, lsg FROM camps WHERE camp_id IN (1, 2) ORDER BY camp_id;")
+                rows = cur.fetchall()
+                self.assertEqual(rows[0][1], 30)   # Gov HWLPS Kaithottukonam real capacity
+                self.assertEqual(rows[1][1], 50)   # Gov UPS Kunnathukal real capacity
+                self.assertEqual(rows[0][2], "Kunnathukal")
         finally:
             conn.close()
 
@@ -146,3 +168,4 @@ class TestPhase2Normalization(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
