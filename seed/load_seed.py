@@ -115,8 +115,73 @@ def validate_seed_data() -> Dict[str, Any]:
     }
 
 
+GROUP_NAMES = {
+    "FW": "Food & Water",
+    "CB": "Clothing & Bedding",
+    "SH": "Sanitation & Hygiene",
+    "MF": "Medical / First Aid",
+    "KU": "Kitchen & Utensils",
+    "SU": "Shelter & Utility",
+    "SG": "Special Groups",
+    "CA": "Communication & Administration",
+    "SS": "Safety & Security",
+    "WI": "Waste & WASH Infrastructure",
+    "PR": "Psychosocial & Recreation",
+    "LV": "Livestock & Pets",
+    "RC": "Recovery & Cleaning",
+    "TL": "Transport & Logistics",
+}
+
+
+def seed_item_groups_table(conn, items: List[Dict[str, str]]) -> int:
+    """Seeds canonical item_groups from catalog rows."""
+    seen_groups: Dict[str, str] = {}
+    for r in items:
+        code = r["group_code"].strip()
+        kind = r.get("group_kind", "core").strip().lower()
+        if code and code not in seen_groups:
+            seen_groups[code] = kind
+
+    with conn.cursor() as cur:
+        for code, kind in seen_groups.items():
+            name = GROUP_NAMES.get(code, code)
+            cur.execute(
+                """
+                INSERT INTO item_groups (group_code, name, kind)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (group_code) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    kind = EXCLUDED.kind;
+                """,
+                (code, name, kind),
+            )
+    return len(seen_groups)
+
+
+def seed_districts_table(conn, camps: List[Dict[str, str]], hubs: List[Dict[str, str]]) -> Dict[str, int]:
+    """Seeds canonical districts table and returns {district_name: district_id}."""
+    names = sorted({
+        *(r["district"].strip() for r in camps if r.get("district", "").strip()),
+        *(r["district"].strip() for r in hubs if r.get("district", "").strip()),
+        "Alappuzha",
+    })
+    with conn.cursor() as cur:
+        for name in names:
+            cur.execute(
+                """
+                INSERT INTO districts (name)
+                VALUES (%s)
+                ON CONFLICT (name) DO NOTHING;
+                """,
+                (name,),
+            )
+        cur.execute("SELECT name, district_id FROM districts;")
+        return {row[0]: row[1] for row in cur.fetchall()}
+
+
 def seed_items_table(conn, items: List[Dict[str, str]]) -> int:
-    """Inserts item records into the items table adhering to the official 14-group schema."""
+    """Inserts item records into the normalized items table (referencing item_groups)."""
+    seed_item_groups_table(conn, items)
     with conn.cursor() as cur:
         for r in items:
             perishable = r.get("perishable", "No").strip()
@@ -126,14 +191,13 @@ def seed_items_table(conn, items: List[Dict[str, str]]) -> int:
             cur.execute(
                 """
                 INSERT INTO items (
-                    item_code, name, group_code, group_kind, unit,
+                    item_code, name, group_code, unit,
                     item_type, perishable, requires_approval, emergency_eligible,
                     notes, active
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
                 ON CONFLICT (item_code) DO UPDATE SET
                     name = EXCLUDED.name,
                     group_code = EXCLUDED.group_code,
-                    group_kind = EXCLUDED.group_kind,
                     unit = EXCLUDED.unit,
                     item_type = EXCLUDED.item_type,
                     perishable = EXCLUDED.perishable,
@@ -145,7 +209,6 @@ def seed_items_table(conn, items: List[Dict[str, str]]) -> int:
                     r["item_code"],
                     r["name"],
                     r["group_code"],
-                    r["group_kind"],
                     r["unit"],
                     r.get("item_type", "Consumable"),
                     perishable,
@@ -158,21 +221,37 @@ def seed_items_table(conn, items: List[Dict[str, str]]) -> int:
 
 
 
-def seed_camps_table(conn, camps: List[Dict[str, str]]) -> int:
-    """Inserts camps into camps table and updates auto-increment sequence."""
+def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[Dict[str, int]] = None) -> int:
+    """Inserts camps with normalized district_id and seeds initial camp_daily_updates."""
     with conn.cursor() as cur:
+        if district_map is None:
+            cur.execute("SELECT name, district_id FROM districts;")
+            district_map = {row[0]: row[1] for row in cur.fetchall()}
+
         for r in camps:
             last_supply = r.get("last_supply_at") or None
+            dist_name = r["district"].strip()
+            dist_id = district_map[dist_name]
+            cid = int(r["camp_id"])
+            occ = int(r.get("occupancy", 0))
+            children = int(r.get("children_count", 0))
+            elderly = int(r.get("elderly_count", 0))
+            pregnant = int(r.get("pregnant_count", 0))
+            disabled = int(r.get("disabled_count", 0))
+            dmg = int(r.get("damage_level", 1))
+            acc = int(r.get("access_difficulty", 1))
+
             cur.execute(
                 """
                 INSERT INTO camps (
-                    camp_id, name, district, address, latitude, longitude,
+                    camp_id, name, district_id, address, latitude, longitude,
                     capacity, occupancy, children_count, elderly_count,
                     pregnant_count, disabled_count, damage_level, access_difficulty,
                     status, last_supply_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (camp_id) DO UPDATE SET
                     name = EXCLUDED.name,
+                    district_id = EXCLUDED.district_id,
                     occupancy = EXCLUDED.occupancy,
                     children_count = EXCLUDED.children_count,
                     elderly_count = EXCLUDED.elderly_count,
@@ -183,41 +262,57 @@ def seed_camps_table(conn, camps: List[Dict[str, str]]) -> int:
                     last_supply_at = EXCLUDED.last_supply_at;
                 """,
                 (
-                    int(r["camp_id"]),
+                    cid,
                     r["name"],
-                    r["district"],
+                    dist_id,
                     r.get("address"),
                     float(r["latitude"]),
                     float(r["longitude"]),
                     int(r.get("capacity", 0)),
-                    int(r.get("occupancy", 0)),
-                    int(r.get("children_count", 0)),
-                    int(r.get("elderly_count", 0)),
-                    int(r.get("pregnant_count", 0)),
-                    int(r.get("disabled_count", 0)),
-                    int(r.get("damage_level", 1)),
-                    int(r.get("access_difficulty", 1)),
+                    occ,
+                    children,
+                    elderly,
+                    pregnant,
+                    disabled,
+                    dmg,
+                    acc,
                     r.get("status", "active"),
                     last_supply,
                 ),
             )
+            if occ > 0 or dmg > 1 or acc > 1:
+                cur.execute(
+                    """
+                    INSERT INTO camp_daily_updates (
+                        camp_id, update_date, occupancy, children_count, elderly_count,
+                        pregnant_count, disabled_count, damage_level, access_difficulty
+                    ) VALUES (%s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (camp_id, update_date) DO NOTHING;
+                    """,
+                    (cid, occ, children, elderly, pregnant, disabled, dmg, acc),
+                )
         cur.execute("SELECT setval('camps_camp_id_seq', (SELECT COALESCE(MAX(camp_id), 1) FROM camps));")
     return len(camps)
 
 
-def seed_hubs_table(conn, hubs: List[Dict[str, str]]) -> int:
-    """Inserts hubs into hubs table and updates auto-increment sequence."""
+def seed_hubs_table(conn, hubs: List[Dict[str, str]], district_map: Optional[Dict[str, int]] = None) -> int:
+    """Inserts hubs into hubs table with normalized district_id and updates auto-increment sequence."""
     with conn.cursor() as cur:
+        if district_map is None:
+            cur.execute("SELECT name, district_id FROM districts;")
+            district_map = {row[0]: row[1] for row in cur.fetchall()}
+
         for r in hubs:
             active = r.get("active", "true").lower() in ("true", "1", "yes")
+            dist_id = district_map[r["district"].strip()]
             cur.execute(
                 """
                 INSERT INTO hubs (
-                    hub_id, name, district, address, latitude, longitude, active
+                    hub_id, name, district_id, address, latitude, longitude, active
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (hub_id) DO UPDATE SET
                     name = EXCLUDED.name,
-                    district = EXCLUDED.district,
+                    district_id = EXCLUDED.district_id,
                     latitude = EXCLUDED.latitude,
                     longitude = EXCLUDED.longitude,
                     active = EXCLUDED.active;
@@ -225,7 +320,7 @@ def seed_hubs_table(conn, hubs: List[Dict[str, str]]) -> int:
                 (
                     int(r["hub_id"]),
                     r["name"],
-                    r["district"],
+                    dist_id,
                     r.get("address"),
                     float(r["latitude"]),
                     float(r["longitude"]),
@@ -236,7 +331,7 @@ def seed_hubs_table(conn, hubs: List[Dict[str, str]]) -> int:
     return len(hubs)
 
 
-def seed_users_fallback(conn) -> int:
+def seed_users_fallback(conn, district_map: Optional[Dict[str, int]] = None) -> int:
     """
     Creates the 4 required test users (Guide Section 11 A2 & Section 7.1)
     if seed_users.py has not yet been implemented by Member A.
@@ -260,18 +355,23 @@ def seed_users_fallback(conn) -> int:
 
     count = 0
     with conn.cursor() as cur:
+        if district_map is None:
+            cur.execute("SELECT name, district_id FROM districts;")
+            district_map = {row[0]: row[1] for row in cur.fetchall()}
+
         for username, full_name, role, camp_id, hub_id, district in test_users:
+            dist_id = district_map.get(district) if district else None
             cur.execute(
                 """
-                INSERT INTO users (username, full_name, password_hash, role, camp_id, hub_id, district, active)
+                INSERT INTO users (username, full_name, password_hash, role, camp_id, hub_id, district_id, active)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
                 ON CONFLICT (username) DO UPDATE SET
                     role = EXCLUDED.role,
                     camp_id = EXCLUDED.camp_id,
                     hub_id = EXCLUDED.hub_id,
-                    district = EXCLUDED.district;
+                    district_id = EXCLUDED.district_id;
                 """,
-                (username, full_name, test_hash, role, camp_id, hub_id, district),
+                (username, full_name, test_hash, role, camp_id, hub_id, dist_id),
             )
             count += 1
     return count
@@ -424,14 +524,16 @@ def main():
                 item_count = seed_items_table(conn, data["items"])
                 print(f"[OK] Seeded items catalog: {item_count} items")
             else:
+                district_map = seed_districts_table(conn, data["camps"], data["hubs"])
                 item_count = seed_items_table(conn, data["items"])
-                camp_count = seed_camps_table(conn, data["camps"])
-                hub_count = seed_hubs_table(conn, data["hubs"])
-                user_count = seed_users_fallback(conn)
+                camp_count = seed_camps_table(conn, data["camps"], district_map)
+                hub_count = seed_hubs_table(conn, data["hubs"], district_map)
+                user_count = seed_users_fallback(conn, district_map)
                 stock_count = seed_stock_table(conn, data["stock"])
                 req_count, req_item_count = seed_requests_tables(conn, data["requests"])
 
                 print("[SUCCESS] All seed data loaded successfully into database:")
+                print(f" - districts:     {len(district_map)}")
                 print(f" - items:         {item_count}")
                 print(f" - camps:         {camp_count}")
                 print(f" - hubs:          {hub_count}")
