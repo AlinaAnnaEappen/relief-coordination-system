@@ -501,6 +501,112 @@ async def create_request(
     return RedirectResponse(url=f"/requests/{created_request['request_id']}", status_code=status.HTTP_303_SEE_OTHER)
 
 
+async def _read_unlisted_payload(request: Request) -> dict:
+    """Parse JSON object or form payload cleanly for unlisted item routes."""
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        try:
+            data = await request.json()
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload.")
+    form = await request.form()
+    return {k: v for k, v in form.items()}
+
+
+# Defined ABOVE /requests/{request_id} so "unlisted" is never matched as an ID
+@router.post("/requests/unlisted")
+async def create_unlisted_item_request(
+    request: Request,
+    user: dict = Depends(require_role("camp_officer", "admin")),
+):
+    """Submit a request for an item not in the standard 196-item catalog."""
+    payload = await _read_unlisted_payload(request)
+
+    # Validate item_name and unit (non-empty after trimming)
+    item_name = str(payload.get("item_name") or "").strip()
+    unit = str(payload.get("unit") or "").strip()
+    if not item_name:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Item name is required.")
+    if not unit:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unit is required.")
+
+    # Validate quantity bounds (1..100,000)
+    raw_qty = payload.get("qty")
+    try:
+        qty = int(raw_qty)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Quantity must be a positive whole number.")
+    if qty <= 0 or qty > 100000:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Quantity must be between 1 and 100,000.",
+        )
+
+    raw_reason = payload.get("reason")
+    reason = str(raw_reason).strip() if raw_reason is not None and str(raw_reason).strip() else None
+
+    role = user.get("role")
+    requested_by = user.get("user_id") or 1
+
+    # Determine target camp before opening transaction: officers always use DB-assigned camp
+    if role == "camp_officer":
+        if user.get("camp_id") is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Camp officer has no assigned open camp.")
+        target_camp_id = int(user["camp_id"])
+    else:
+        raw_camp_id = payload.get("camp_id")
+        if raw_camp_id is None or str(raw_camp_id).strip() == "":
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="camp_id is required for admin submissions.")
+        try:
+            target_camp_id = int(raw_camp_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid camp_id.")
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # Scope to the active disaster and confirm the camp is open
+            disaster_id = _resolve_disaster_id(user, cur)
+            cur.execute(
+                """
+                SELECT camp_id, status
+                FROM disaster_camps
+                WHERE disaster_id = %s AND camp_id = %s;
+                """,
+                (disaster_id, target_camp_id),
+            )
+            camp_row = cur.fetchone()
+            if not camp_row or camp_row.get("status") not in ("open", "active"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Camp #{target_camp_id} is not open in the active disaster.",
+                )
+
+            cur.execute(
+                """
+                INSERT INTO unlisted_item_requests (
+                    disaster_id, camp_id, requested_by, item_name, unit, qty, reason, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending')
+                RETURNING unlisted_id, disaster_id, camp_id, item_name, unit, qty, reason, status, created_at;
+                """,
+                (disaster_id, target_camp_id, requested_by, item_name, unit, qty, reason),
+            )
+            created = cur.fetchone()
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        content=jsonable_encoder({"id": created["unlisted_id"], **created}),
+    )
+
+
 @router.get("/requests", response_class=HTMLResponse)
 async def list_requests(
     request: Request,
@@ -768,3 +874,78 @@ async def approve_restricted_request_item(
         conn.close()
 
     return JSONResponse(content=jsonable_encoder(res))
+
+
+@router.post("/admin/requests/unlisted/{id}/decide")
+async def decide_unlisted_item_request(
+    id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin")),
+):
+    """Admin approves or rejects a pending unlisted item request atomically."""
+    payload = await _read_unlisted_payload(request)
+    raw_decision = str(payload.get("decision") or "").strip().lower()
+    if raw_decision in ("approve", "approved"):
+        new_status = "approved"
+    elif raw_decision in ("reject", "rejected"):
+        new_status = "rejected"
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Decision must be 'approve' or 'reject'.",
+        )
+
+    # Optional note is accepted from the caller but not written to DB because
+    # unlisted_item_requests in migration 003 has no admin review-note column
+    # (only the requester's `reason` column exists).
+    _optional_note = payload.get("note")
+    reviewer_id = user.get("user_id") or 1
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # Lock the row before checking status so two concurrent decisions cannot conflict
+            cur.execute(
+                """
+                SELECT unlisted_id, status
+                FROM unlisted_item_requests
+                WHERE unlisted_id = %s
+                FOR UPDATE;
+                """,
+                (id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unlisted item request #{id} not found.")
+
+            if row["status"] != "pending":
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Unlisted item request #{id} was already decided ('{row['status']}').",
+                )
+
+            cur.execute(
+                """
+                UPDATE unlisted_item_requests
+                SET status = %s, reviewed_by = %s, reviewed_at = now()
+                WHERE unlisted_id = %s
+                RETURNING unlisted_id, status, reviewed_by, reviewed_at;
+                """,
+                (new_status, reviewer_id, id),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return JSONResponse(
+        content=jsonable_encoder({
+            "id": updated["unlisted_id"],
+            **updated,
+        })
+    )
