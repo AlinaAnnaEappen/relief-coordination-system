@@ -7,6 +7,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 # Import all member routers
+from routers.auth_router import router as auth_router
 from routers.items_router import router as items_router
 from routers.camps_router import router as camps_router
 from routers.requests_router import router as requests_router
@@ -22,6 +23,7 @@ app = FastAPI(
 )
 
 # Mount all application routers
+app.include_router(auth_router)
 app.include_router(items_router)
 app.include_router(camps_router)
 app.include_router(requests_router)
