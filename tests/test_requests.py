@@ -30,14 +30,24 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# Mock database and deps if not available in environment
-if "database" not in sys.modules:
-    sys.modules["database"] = MagicMock()
-if "deps" not in sys.modules:
-    mock_deps = MagicMock()
-    mock_deps.get_current_user = lambda request: {"role": "camp_officer", "camp_id": 1, "user_id": 2}
-    mock_deps.require_role = lambda *roles: (lambda: {"role": "camp_officer", "camp_id": 1})
-    sys.modules["deps"] = mock_deps
+# Import real database and deps when available so RBAC TestClient tests use real require_role;
+# only fall back to mocks in isolated environments without dependencies.
+try:
+    import database  # noqa: F401
+    import deps  # noqa: F401
+except ImportError:
+    if "database" not in sys.modules:
+        sys.modules["database"] = MagicMock()
+    if "deps" not in sys.modules:
+        mock_deps = MagicMock()
+        mock_deps.get_current_user = lambda request: {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        mock_deps.require_role = lambda *roles: (lambda: {"role": "camp_officer", "camp_id": 1})
+        sys.modules["deps"] = mock_deps
+
+import config
+from fastapi.testclient import TestClient
+from main import app
+from deps import serializer, make_session_payload
 
 from routers.requests_router import (
     _validate_and_save_request,
@@ -313,6 +323,151 @@ class TestRequestsModule(unittest.TestCase):
         )
         self.assertEqual(errors, [])
         self.assertEqual(created_req["items"][0]["approval_status"], "pending_approval")
+
+
+class TestUnlistedItemRequests(unittest.TestCase):
+    """Tests for POST /requests/unlisted and POST /admin/requests/unlisted/{id}/decide."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+        self.admin_cookie = serializer.dumps(
+            make_session_payload({"user_id": 1, "username": "admin1", "role": "admin"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    @patch("routers.requests_router.get_conn")
+    def test_route_reaches_unlisted_handler_and_saves_pending(self, mock_get_conn):
+        """POST /requests/unlisted reaches the new handler, ignores officer body camp_id, and saves pending."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            {"camp_id": 1, "status": "open"},
+            {
+                "unlisted_id": 77,
+                "disaster_id": 1,
+                "camp_id": 1,
+                "item_name": "Tarpaulin Sheet",
+                "unit": "roll",
+                "qty": 25,
+                "reason": "Roof leak in Ward 2",
+                "status": "pending",
+                "created_at": "2026-12-10T09:00:00",
+            },
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests/unlisted",
+            json={
+                "camp_id": 999,  # spoofed camp_id in body must be ignored for officers
+                "item_name": "  Tarpaulin Sheet  ",
+                "unit": " roll ",
+                "qty": 25,
+                "reason": "Roof leak in Ward 2",
+            },
+        )
+
+        self.assertEqual(resp.status_code, 201)
+        body = resp.json()
+        self.assertEqual(body["unlisted_id"], 77)
+        self.assertEqual(body["status"], "pending")
+        self.assertEqual(body["camp_id"], 1)
+        self.assertTrue(mock_conn.commit.called)
+
+    @patch("routers.requests_router.get_conn")
+    def test_unlisted_validation_rejects_bad_inputs(self, mock_get_conn):
+        """Reject qty <= 0, qty > 100000, empty item_name, and empty unit."""
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+
+        bad_payloads = [
+            {"item_name": "Torch", "unit": "piece", "qty": 0},
+            {"item_name": "Torch", "unit": "piece", "qty": -5},
+            {"item_name": "Torch", "unit": "piece", "qty": 100001},
+            {"item_name": "   ", "unit": "piece", "qty": 10},
+            {"item_name": "Torch", "unit": "   ", "qty": 10},
+        ]
+        for payload in bad_payloads:
+            resp = client.post("/requests/unlisted", json=payload)
+            self.assertEqual(resp.status_code, 422, f"Expected 422 for payload {payload}")
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.requests_router.get_conn")
+    def test_officer_forbidden_from_deciding_unlisted_request(self, mock_get_conn):
+        """Real require_role rejects camp_officer with 403 on /admin/requests/unlisted/{id}/decide."""
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post("/admin/requests/unlisted/77/decide", json={"decision": "approve"})
+        self.assertEqual(resp.status_code, 403)
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.requests_router.get_conn")
+    def test_admin_can_approve_and_reject_and_blocks_double_decide(self, mock_get_conn):
+        """Admin approves/rejects pending unlisted requests; re-deciding returns 409."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        # 1. Approve pending request (accepts optional note cleanly without writing it)
+        mock_cur.fetchone.side_effect = [
+            {"unlisted_id": 77, "status": "pending"},
+            {"unlisted_id": 77, "status": "approved", "reviewed_by": 1, "reviewed_at": "2026-12-10T09:10:00"},
+        ]
+        r_approve = client.post(
+            "/admin/requests/unlisted/77/decide",
+            json={"decision": "approve", "note": "Verified with local depot"},
+        )
+        self.assertEqual(r_approve.status_code, 200)
+        self.assertEqual(r_approve.json()["status"], "approved")
+        self.assertEqual(r_approve.json()["reviewed_by"], 1)
+
+        # 2. Reject pending request
+        mock_cur.fetchone.side_effect = [
+            {"unlisted_id": 78, "status": "pending"},
+            {"unlisted_id": 78, "status": "rejected", "reviewed_by": 1, "reviewed_at": "2026-12-10T09:11:00"},
+        ]
+        r_reject = client.post(
+            "/admin/requests/unlisted/78/decide",
+            json={"decision": "reject"},
+        )
+        self.assertEqual(r_reject.status_code, 200)
+        self.assertEqual(r_reject.json()["status"], "rejected")
+
+        # 3. Deciding same request twice returns 409 Conflict
+        mock_cur.fetchone.side_effect = [
+            {"unlisted_id": 77, "status": "approved"},
+        ]
+        r_twice = client.post(
+            "/admin/requests/unlisted/77/decide",
+            json={"decision": "reject"},
+        )
+        self.assertEqual(r_twice.status_code, 409)
+
+    @patch("routers.requests_router.get_conn")
+    def test_decide_unknown_unlisted_request_returns_404(self, mock_get_conn):
+        """Unknown unlisted_id returns 404 Not Found."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = None
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+        resp = client.post("/admin/requests/unlisted/99999/decide", json={"decision": "approve"})
+        self.assertEqual(resp.status_code, 404)
 
 
 if __name__ == "__main__":
