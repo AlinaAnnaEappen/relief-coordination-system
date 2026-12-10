@@ -8,7 +8,7 @@ A government-operated, priority-based platform that collects relief camp require
 
 ## 1. Why this project
 
-During the 2018 floods, relief camps were opened in our own area and we saw how uncoordinated donations led to surplus in some camps and shortage in others. Existing NGO listing sites are voluntary and unverified. This platform is different in one key way: **routing is mandatory**. Donations flow through the system, so supply is matched to declared demand.
+During the 2018 floods, relief camps were opened in our own area and we saw how uncoordinated donations led to surplus in some camps and shortage in others. Existing NGO listing sites are voluntary and unverified. This platform coordinates supplies transparently so donors can support any **open relief camp** (with open needs) or **active distribution hub** (including surplus stock and perishables with safe expiry dates), while priority allocation protects each hub's assigned camps first.
 
 The platform is a **decision-support tool**. It ranks and recommends, and human authorities (camp officers, district administrators) keep the final say.
 
@@ -21,14 +21,13 @@ The platform is a **decision-support tool**. It ranks and recommends, and human 
 
 ## 3. What is built
 
-- **Item catalog:** 196 items across 14 groups, served read-only through `GET /items`.
-- **Camps:** 6,377 seeded camps with validated daily updates.
-- **Requests:** multi-item requests with escalate and cancel options, plus a "What is coming" page.
-- **Priority engine (SAW):** Simple Additive Weighting over six criteria (see section 4).
-- **Hubs and stock:** hub management, stock tracking and receive-donation flow.
-- **Allocation:** greedy nearest-hub allocation and dispatch.
-- **Database:** 14 tables on PostgreSQL.
-- **Tests:** 40 passing tests.
+- **Item catalog:** 196 items across 14 groups (`items` + `item_groups`), with admin DB create/update support.
+- **Camps & disasters:** 6,377 identified permanent Kerala shelters (`camps`) plus per-disaster activations (`disasters`, `disaster_camps`, `camp_daily_updates`).
+- **Offices & hubs:** Permanent government `offices` dynamically activated per disaster (`disaster_hubs`), with temporary per-disaster `camp_hub_assignments`, `camp_officer_assignments`, and `hub_coordinator_assignments`.
+- **Requests:** multi-item disaster-scoped requests with same-day duplicate prevention, restricted-item approval flags, emergency escalation, and admin emergency cross-hub override.
+- **Priority engine (SAW):** Simple Additive Weighting over six criteria across open disaster camps.
+- **Fair Allocation:** Emergencies-first, Rule-3 own-camp-protected, priority-weighted fair proportional split (`allocation_engine.py`) with `FOR UPDATE` stock locks and FEFO perishable batches.
+- **Database:** Normalized multi-disaster schema on PostgreSQL via non-destructive migrations `001`–`003`.
 
 ## 4. How priority is calculated
 
@@ -58,7 +57,8 @@ Camp officers answer 8 factual, observable questions instead of giving a subject
 ## 5. Design decisions
 
 - **Decision-support, not decision-maker.** The platform supports human authority.
-- **Mandatory routing** is the core difference from voluntary listing sites.
+- **Flexible verified routing.** Donors see camp priorities & open requirements and can pledge directly to any open camp or active hub (accepting surplus and dated perishables).
+- **Hub-to-hub rule:** Hubs serve their own assigned camps first; only surplus transfers across active hubs in the same disaster (or admin-approved emergency override).
 - **Manual escalation button** and a plain free-text comment field were chosen over NLP/sentiment scoring of urgency, to keep the design simple and trustworthy.
 - **Anomaly-aware triage.** Unusual entries are flagged and the officer is asked to explain them. Officers are not challenged or accused.
 - **Dropdown-only item selection.** Unlisted items go to an admin approval queue.
@@ -74,18 +74,12 @@ Camp officers answer 8 factual, observable questions instead of giving a subject
 
 ## 7. Not built yet
 
-- Login and role management (`auth_router` is an empty stub). `DEV_BYPASS_LOGIN` is currently `True` in the config for development.
-- Donor module (`donors_router` is an empty stub).
-- Front-end templates (`base.html` is a stub and the current UI is basic).
-- QRF demand forecasting.
-- Hub-to-hub redistribution using PuLP.
-- QR-based delivery confirmation.
-- Road-network routing.
-- Anomaly-aware triage.
-- Monitoring dashboards.
-- Offline / low-connectivity resilience.
-
-**Note on donations:** the code currently routes donors to hubs only (the `donations` table has no `camp_id`). Direct donor-to-camp donation within a set radius, and hub-to-hub surplus redistribution, are planned but not implemented.
+- **Login & OTP (`auth_router`):** bcrypt login, admin OTP invites (`camp_officer`/`hub_coordinator`), donor self-registration OTP (`DEV_BYPASS_LOGIN` defaults to `false`).
+- **Donor flows (`donors_router`):** donor UI for camp/hub pledges and stale pledge expiry.
+- **Daily automation & triage:** 6 AM Sphere-norm draft automation + non-blocking QRF anomaly triage.
+- **Rule-based transfers (`hub_transfers`):** `suggested -> approved (reserve) -> dispatched -> completed` UI/engine (`PuLP` remains STRETCH).
+- **QR delivery & monitoring:** `jsQR` phone scan verification over free HTTPS (`cloudflared`), Leaflet admin dashboard, and 1-command Demo Mode.
+- **Timeline:** See [TEAM_DAILY_GUIDE.md](docs/TEAM_DAILY_GUIDE.md) for the complete 10 Dec 2026 – 15 Jan 2027 schedule (Christmas leave 23–27 Dec).
 
 ## 8. Plan for the final semester
 

@@ -1,8 +1,9 @@
 """
-Camps Router – handles listing, viewing, creating, and updating relief camps.
-
-Implements Task B2a (Admin side: camp list and creation) and Task B2b (Camp updates).
-Follows contracts defined in DisasterRelief Team Guide Sections 6.2, 10, and 11.
+Camps Router (Owner: Member B)
+==============================
+Handles listing permanent Kerala shelters & per-disaster activations (disaster_camps),
+operational headcount updates, camp open/close with transactional cleanup,
+incoming supply tracking, and direct camp donation confirmation.
 """
 
 from decimal import Decimal
@@ -16,16 +17,19 @@ from fastapi.templating import Jinja2Templates
 import psycopg2.extras
 
 from database import get_conn
-from deps import get_current_user, require_role
+from deps import require_role, get_active_disaster_id
 
 router = APIRouter()
 
-# Resolve path to templates relative to the project root (same as items_router.py)
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(directory=str(_PROJECT_ROOT / "templates"))
 
 
-# ── Shared Validation and Save Helper for Updates ──────────────────────────
+def _resolve_disaster_id(user: dict, cur) -> int:
+    if isinstance(user, dict) and user.get("disaster_id"):
+        return int(user["disaster_id"])
+    return get_active_disaster_id(cur)
+
 
 def _validate_and_save_camp_update(
     camp_id: int,
@@ -33,23 +37,15 @@ def _validate_and_save_camp_update(
     input_data: dict,
 ) -> tuple[Optional[dict], dict, list[str]]:
     """
-    Validate and save updates to a relief camp.
-
-    Shared between POST /camps/{camp_id}/update (HTML form) and PUT /camps/{camp_id} (JSON).
-    - Checks role authorization: admins can update any camp; camp officers can update only their own camp.
-    - Officers may only update operational fields: occupancy, children_count, elderly_count,
-      pregnant_count, disabled_count, damage_level, access_difficulty.
-    - Admin-only fields sent by officers are silently ignored.
-    - Validates bounds and ensures no vulnerable subgroup count exceeds occupancy.
-    - Sets updated_at = now() and preserves last_supply_at.
-
-    Returns:
-        (updated_camp_or_none, merged_form_state, list_of_error_messages)
+    Validate and save updates to a camp and its disaster_camps operational snapshot.
+    - Officers update operational fields of their assigned camp only.
+    - Admins may also update camp master metadata (name, district, address, lat/lon, capacity)
+      and disaster_camps.status ('open' / 'closed', accepting 'active' as alias for 'open').
+    - Writes historical snapshot to camp_daily_updates(disaster_id, camp_id, update_date).
     """
     role = user.get("role")
     user_camp_id = user.get("camp_id")
 
-    # Permission check: officer can only update their own assigned camp
     if role == "camp_officer":
         if user_camp_id is None or int(user_camp_id) != camp_id:
             raise HTTPException(
@@ -62,41 +58,43 @@ def _validate_and_save_camp_update(
             detail="Forbidden: You do not have permission to update relief camps.",
         )
 
-    # Fetch current camp record from database (with normalized district name)
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = _resolve_disaster_id(user, cur)
             cur.execute(
                 """
                 SELECT c.camp_id, c.name, c.district_id, d.name AS district,
                        c.lsg, c.village, c.camp_type, c.disabled_friendly,
-                       c.address, c.latitude, c.longitude,
-                       c.capacity, c.occupancy, c.children_count, c.elderly_count,
-                       c.pregnant_count, c.disabled_count, c.damage_level,
-                       c.access_difficulty, c.status, c.last_supply_at,
-                       c.created_at, c.updated_at
+                       c.address, c.latitude, c.longitude, c.capacity,
+                       COALESCE(dc.occupancy, 0) AS occupancy,
+                       COALESCE(dc.children_count, 0) AS children_count,
+                       COALESCE(dc.elderly_count, 0) AS elderly_count,
+                       COALESCE(dc.pregnant_count, 0) AS pregnant_count,
+                       COALESCE(dc.disabled_count, 0) AS disabled_count,
+                       COALESCE(dc.damage_level, 1) AS damage_level,
+                       COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                       COALESCE(dc.status, 'closed') AS status,
+                       dc.last_supply_at, c.created_at,
+                       COALESCE(dc.updated_at, c.updated_at) AS updated_at
                 FROM camps c
                 JOIN districts d ON c.district_id = d.district_id
+                LEFT JOIN disaster_camps dc
+                  ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
                 WHERE c.camp_id = %s;
                 """,
-                (camp_id,),
+                (disaster_id, camp_id),
             )
             current_camp = cur.fetchone()
     finally:
         conn.close()
 
     if not current_camp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Camp {camp_id} not found.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Camp {camp_id} not found.")
 
     errors: list[str] = []
-
-    # Start with current camp data, overlaying incoming inputs for re-rendering form state
     merged_state = dict(current_camp)
 
-    # 1. Operational fields (both officer and admin can change)
     raw_occupancy = input_data.get("occupancy", current_camp["occupancy"])
     raw_children = input_data.get("children_count", current_camp["children_count"])
     raw_elderly = input_data.get("elderly_count", current_camp["elderly_count"])
@@ -105,16 +103,16 @@ def _validate_and_save_camp_update(
     raw_damage = input_data.get("damage_level", current_camp["damage_level"])
     raw_access = input_data.get("access_difficulty", current_camp["access_difficulty"])
 
-    # Keep typed values in merged_state for template re-display
-    merged_state["occupancy"] = raw_occupancy
-    merged_state["children_count"] = raw_children
-    merged_state["elderly_count"] = raw_elderly
-    merged_state["pregnant_count"] = raw_pregnant
-    merged_state["disabled_count"] = raw_disabled
-    merged_state["damage_level"] = raw_damage
-    merged_state["access_difficulty"] = raw_access
+    merged_state.update({
+        "occupancy": raw_occupancy,
+        "children_count": raw_children,
+        "elderly_count": raw_elderly,
+        "pregnant_count": raw_pregnant,
+        "disabled_count": raw_disabled,
+        "damage_level": raw_damage,
+        "access_difficulty": raw_access,
+    })
 
-    # Validate occupancy
     occupancy_val: Optional[int] = None
     try:
         if raw_occupancy is None or str(raw_occupancy).strip() == "":
@@ -126,8 +124,7 @@ def _validate_and_save_camp_update(
     except (ValueError, TypeError):
         errors.append("Occupancy must be a non-negative whole number.")
 
-    # Validate vulnerable subgroup counts
-    def parse_count(label: str, raw_val: any) -> Optional[int]:
+    def parse_count(label: str, raw_val) -> Optional[int]:
         if raw_val is None or str(raw_val).strip() == "":
             return 0
         try:
@@ -145,7 +142,6 @@ def _validate_and_save_camp_update(
     pregnant_val = parse_count("Pregnant women count", raw_pregnant)
     disabled_val = parse_count("Persons with disabilities count", raw_disabled)
 
-    # Validate subgroup counts do not exceed occupancy
     if occupancy_val is not None and occupancy_val >= 0:
         if children_val is not None and children_val > occupancy_val:
             errors.append("Children count cannot be greater than occupancy.")
@@ -156,7 +152,6 @@ def _validate_and_save_camp_update(
         if disabled_val is not None and disabled_val > occupancy_val:
             errors.append("Disabled count cannot be greater than occupancy.")
 
-    # Validate damage level (1 to 5)
     damage_val: Optional[int] = None
     try:
         damage_val = int(raw_damage)
@@ -165,7 +160,6 @@ def _validate_and_save_camp_update(
     except (ValueError, TypeError):
         errors.append("Damage level must be a whole number between 1 and 5.")
 
-    # Validate access difficulty (1 to 5)
     access_val: Optional[int] = None
     try:
         access_val = int(raw_access)
@@ -174,7 +168,6 @@ def _validate_and_save_camp_update(
     except (ValueError, TypeError):
         errors.append("Access difficulty must be a whole number between 1 and 5.")
 
-    # 2. Administrative fields (only admin can change; silently ignore if submitted by officer)
     name_val = current_camp["name"]
     district_val = current_camp["district"]
     district_id_val = current_camp.get("district_id")
@@ -182,7 +175,7 @@ def _validate_and_save_camp_update(
     lat_val = current_camp["latitude"]
     lon_val = current_camp["longitude"]
     cap_val = current_camp["capacity"]
-    status_val = current_camp["status"]
+    status_val = "open" if current_camp["status"] in ("open", "active") else "closed"
 
     if role == "admin":
         if "name" in input_data:
@@ -251,127 +244,111 @@ def _validate_and_save_camp_update(
             raw_status = input_data["status"]
             merged_state["status"] = raw_status
             clean_status = str(raw_status).strip().lower() if raw_status else ""
-            if clean_status not in ("active", "closed"):
-                errors.append("Status must be either 'active' or 'closed'.")
+            if clean_status in ("open", "active"):
+                status_val = "open"
+            elif clean_status == "closed":
+                status_val = "closed"
             else:
-                status_val = clean_status
+                errors.append("Status must be either 'open' (or 'active') or 'closed'.")
 
-    # Enforce occupancy <= capacity when positive capacity is defined
     if occupancy_val is not None and cap_val is not None and cap_val > 0:
         if occupancy_val > cap_val:
             errors.append(f"Occupancy ({occupancy_val}) cannot exceed camp capacity ({cap_val}).")
 
-    # If any validation errors occurred, abort save and return errors
     if errors:
         return None, merged_state, errors
 
-    # Resolve district_id if admin changed district, and save camps + camp_daily_updates in ONE transaction
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if role == "admin" and ("district" in input_data or district_id_val is None):
-                cur.execute(
-                    "SELECT district_id, name FROM districts WHERE LOWER(name) = LOWER(%s);",
-                    (district_val,),
-                )
-                dist_row = cur.fetchone()
-                if not dist_row:
-                    return None, merged_state, [f"Unknown district '{district_val}'. Please select a valid Kerala district."]
-                district_id_val = dist_row["district_id"]
-                district_val = dist_row["name"]
+            disaster_id = _resolve_disaster_id(user, cur)
 
             if role == "admin":
-                cur.execute(
-                    """
-                    UPDATE camps
-                    SET name = %s,
-                        district_id = %s,
-                        address = %s,
-                        latitude = %s,
-                        longitude = %s,
-                        capacity = %s,
-                        status = %s,
-                        occupancy = %s,
-                        children_count = %s,
-                        elderly_count = %s,
-                        pregnant_count = %s,
-                        disabled_count = %s,
-                        damage_level = %s,
-                        access_difficulty = %s,
-                        updated_at = now()
-                    WHERE camp_id = %s
-                    RETURNING *;
-                    """,
-                    (
-                        name_val,
-                        district_id_val,
-                        address_val,
-                        lat_val,
-                        lon_val,
-                        cap_val,
-                        status_val,
-                        occupancy_val,
-                        children_val or 0,
-                        elderly_val or 0,
-                        pregnant_val or 0,
-                        disabled_val or 0,
-                        damage_val,
-                        access_val,
-                        camp_id,
-                    ),
-                )
-            else:
-                # Camp officer update: only operational fields
-                cur.execute(
-                    """
-                    UPDATE camps
-                    SET occupancy = %s,
-                        children_count = %s,
-                        elderly_count = %s,
-                        pregnant_count = %s,
-                        disabled_count = %s,
-                        damage_level = %s,
-                        access_difficulty = %s,
-                        updated_at = now()
-                    WHERE camp_id = %s
-                    RETURNING *;
-                    """,
-                    (
-                        occupancy_val,
-                        children_val or 0,
-                        elderly_val or 0,
-                        pregnant_val or 0,
-                        disabled_val or 0,
-                        damage_val,
-                        access_val,
-                        camp_id,
-                    ),
-                )
-            updated_camp = cur.fetchone()
-            if updated_camp:
-                updated_camp["district"] = district_val
+                if "district" in input_data or district_id_val is None:
+                    cur.execute("SELECT district_id, name FROM districts WHERE LOWER(name) = LOWER(%s);", (district_val,))
+                    dist_row = cur.fetchone()
+                    if not dist_row:
+                        return None, merged_state, [f"Unknown district '{district_val}'. Please select a valid Kerala district."]
+                    district_id_val = dist_row["district_id"]
+                    district_val = dist_row["name"]
 
-            # Keep historical daily snapshot in camp_daily_updates inside the same transaction
+                cur.execute(
+                    """
+                    UPDATE camps
+                    SET name = %s, district_id = %s, address = %s,
+                        latitude = %s, longitude = %s, capacity = %s, updated_at = now()
+                    WHERE camp_id = %s;
+                    """,
+                    (name_val, district_id_val, address_val, lat_val, lon_val, cap_val, camp_id),
+                )
+
+            cur.execute(
+                """
+                INSERT INTO disaster_camps (
+                    disaster_id, camp_id, status, occupancy, children_count,
+                    elderly_count, pregnant_count, disabled_count,
+                    damage_level, access_difficulty, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (disaster_id, camp_id) DO UPDATE SET
+                    status            = CASE WHEN %s = 'admin' THEN EXCLUDED.status ELSE disaster_camps.status END,
+                    occupancy         = EXCLUDED.occupancy,
+                    children_count    = EXCLUDED.children_count,
+                    elderly_count     = EXCLUDED.elderly_count,
+                    pregnant_count    = EXCLUDED.pregnant_count,
+                    disabled_count    = EXCLUDED.disabled_count,
+                    damage_level      = EXCLUDED.damage_level,
+                    access_difficulty = EXCLUDED.access_difficulty,
+                    inactive_flagged  = FALSE,
+                    updated_at        = now()
+                RETURNING *;
+                """,
+                (
+                    disaster_id,
+                    camp_id,
+                    status_val,
+                    occupancy_val,
+                    children_val or 0,
+                    elderly_val or 0,
+                    pregnant_val or 0,
+                    disabled_val or 0,
+                    damage_val,
+                    access_val,
+                    role,
+                ),
+            )
+            updated_dc = cur.fetchone()
+            updated_camp = dict(current_camp)
+            if updated_dc:
+                updated_camp.update(updated_dc)
+            updated_camp["name"] = name_val
+            updated_camp["district"] = district_val
+            updated_camp["address"] = address_val
+            updated_camp["latitude"] = lat_val
+            updated_camp["longitude"] = lon_val
+            updated_camp["capacity"] = cap_val
+
             cur.execute(
                 """
                 INSERT INTO camp_daily_updates (
-                    camp_id, update_date, occupancy, children_count, elderly_count,
+                    disaster_id, camp_id, update_date, occupancy, children_count, elderly_count,
                     pregnant_count, disabled_count, damage_level, access_difficulty,
                     updated_by, updated_at
                 )
-                VALUES (%s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s, %s, now())
-                ON CONFLICT (camp_id, update_date) DO UPDATE SET
-                    occupancy = EXCLUDED.occupancy,
-                    children_count = EXCLUDED.children_count,
-                    elderly_count = EXCLUDED.elderly_count,
-                    pregnant_count = EXCLUDED.pregnant_count,
-                    disabled_count = EXCLUDED.disabled_count,
-                    damage_level = EXCLUDED.damage_level,
+                VALUES (%s, %s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (disaster_id, camp_id, update_date) DO UPDATE SET
+                    occupancy         = EXCLUDED.occupancy,
+                    children_count    = EXCLUDED.children_count,
+                    elderly_count     = EXCLUDED.elderly_count,
+                    pregnant_count    = EXCLUDED.pregnant_count,
+                    disabled_count    = EXCLUDED.disabled_count,
+                    damage_level      = EXCLUDED.damage_level,
                     access_difficulty = EXCLUDED.access_difficulty,
-                    updated_by = EXCLUDED.updated_by,
-                    updated_at = now();
+                    updated_by        = EXCLUDED.updated_by,
+                    updated_at        = now();
                 """,
                 (
+                    disaster_id,
                     camp_id,
                     occupancy_val,
                     children_val or 0,
@@ -390,98 +367,88 @@ def _validate_and_save_camp_update(
     return updated_camp, merged_state, []
 
 
-# ── Camp List ─────────────────────────────────────────────────────────────
-
 @router.get("/camps", response_class=HTMLResponse)
 async def list_camps(
     request: Request,
+    status_filter: Optional[str] = Query(None, alias="status"),
     format: Optional[str] = Query(None),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_role("admin", "camp_officer")),
 ):
     """
-    List relief camps.
-    - Admins see all camps.
-    - A camp officer sees only their own camp (matching user['camp_id']).
-    - Add ?format=json to get the list as JSON using Section 6.2 column names.
+    List permanent Kerala shelters alongside their active-disaster operational status.
+    - Admin sees all 6,377 master shelters (or filter ?status=open).
+    - Camp officer sees only their assigned camp in the active disaster.
     """
     role = user.get("role")
     user_camp_id = user.get("camp_id")
 
-    if role not in ("admin", "camp_officer"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: You do not have permission to view relief camps.",
-        )
-
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if role == "admin":
-                cur.execute(
-                    """
-                    SELECT c.camp_id, c.name, d.name AS district,
-                           c.lsg, c.village, c.camp_type, c.disabled_friendly,
-                           c.address, c.latitude, c.longitude,
-                           c.capacity, c.occupancy, c.children_count, c.elderly_count,
-                           c.pregnant_count, c.disabled_count, c.damage_level,
-                           c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
-                    FROM camps c
-                    JOIN districts d ON c.district_id = d.district_id
-                    ORDER BY c.camp_id ASC;
-                    """
-                )
-                camps = cur.fetchall()
-            else:
-                # Camp officer view: only their assigned camp
+            disaster_id = _resolve_disaster_id(user, cur)
+            params: list = [disaster_id]
+            where_parts = []
+
+            if role == "camp_officer":
                 if not user_camp_id:
                     camps = []
                 else:
-                    cur.execute(
-                        """
-                        SELECT c.camp_id, c.name, d.name AS district,
-                               c.lsg, c.village, c.camp_type, c.disabled_friendly,
-                               c.address, c.latitude, c.longitude,
-                               c.capacity, c.occupancy, c.children_count, c.elderly_count,
-                               c.pregnant_count, c.disabled_count, c.damage_level,
-                               c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
-                        FROM camps c
-                        JOIN districts d ON c.district_id = d.district_id
-                        WHERE c.camp_id = %s
-                        ORDER BY c.camp_id ASC;
-                        """,
-                        (user_camp_id,),
-                    )
-                    camps = cur.fetchall()
+                    where_parts.append("c.camp_id = %s")
+                    params.append(user_camp_id)
+            if status_filter and status_filter.strip().lower() in ("open", "active"):
+                where_parts.append("dc.status = 'open'")
+            elif status_filter and status_filter.strip().lower() == "closed":
+                where_parts.append("(dc.status = 'closed' OR dc.status IS NULL)")
+
+            if role == "camp_officer" and not user_camp_id:
+                camps = []
+            else:
+                where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+                cur.execute(
+                    f"""
+                    SELECT c.camp_id, c.name, d.name AS district,
+                           c.lsg, c.village, c.camp_type, c.disabled_friendly,
+                           c.address, c.latitude, c.longitude, c.capacity,
+                           COALESCE(dc.occupancy, 0) AS occupancy,
+                           COALESCE(dc.children_count, 0) AS children_count,
+                           COALESCE(dc.elderly_count, 0) AS elderly_count,
+                           COALESCE(dc.pregnant_count, 0) AS pregnant_count,
+                           COALESCE(dc.disabled_count, 0) AS disabled_count,
+                           COALESCE(dc.damage_level, 1) AS damage_level,
+                           COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                           COALESCE(dc.status, 'standby') AS disaster_status,
+                           CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
+                           dc.last_supply_at, c.created_at, COALESCE(dc.updated_at, c.updated_at) AS updated_at,
+                           cha.hub_id AS assigned_hub_id
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    LEFT JOIN disaster_camps dc ON c.camp_id = dc.camp_id AND dc.disaster_id = %s
+                    LEFT JOIN camp_hub_assignments cha
+                      ON c.camp_id = cha.camp_id AND cha.disaster_id = %s AND cha.assigned_to IS NULL
+                    {where_sql}
+                    ORDER BY c.camp_id ASC;
+                    """,
+                    tuple([disaster_id, disaster_id] + params[1:]),
+                )
+                camps = cur.fetchall()
     finally:
         conn.close()
 
-    # Return JSON when requested
     if format and format.lower() == "json":
         return JSONResponse(content=jsonable_encoder(camps))
 
-    # Default to rendering the HTML table
     return templates.TemplateResponse(
         request=request,
         name="camp_list.html",
-        context={
-            "request": request,
-            "camps": camps,
-            "user": user,
-        },
+        context={"request": request, "camps": camps, "user": user},
     )
 
-
-# ── Create Camp Form (Admin Only) ─────────────────────────────────────────
 
 @router.get("/camps/new", response_class=HTMLResponse)
 async def new_camp_form(
     request: Request,
     user: dict = Depends(require_role("admin")),
 ):
-    """
-    Display the empty camp creation form.
-    Placed BEFORE /camps/{camp_id} so 'new' is not treated as a camp ID.
-    """
     empty_form = {
         "name": "",
         "district": "",
@@ -489,22 +456,14 @@ async def new_camp_form(
         "latitude": "",
         "longitude": "",
         "capacity": "",
-        "status": "active",
+        "status": "open",
     }
     return templates.TemplateResponse(
         request=request,
         name="camp_form.html",
-        context={
-            "request": request,
-            "camp": empty_form,
-            "errors": [],
-            "user": user,
-            "is_new": True,
-        },
+        context={"request": request, "camp": empty_form, "errors": [], "user": user, "is_new": True},
     )
 
-
-# ── Create Camp Submission (Admin Only) ───────────────────────────────────
 
 @router.post("/camps", response_class=HTMLResponse)
 async def create_camp(
@@ -515,17 +474,11 @@ async def create_camp(
     latitude: str = Form(""),
     longitude: str = Form(""),
     capacity: Optional[str] = Form(None),
-    camp_status: str = Form("active", alias="status"),
+    camp_status: str = Form("open", alias="status"),
     user: dict = Depends(require_role("admin")),
 ):
-    """
-    Create a new camp from form inputs.
-    Validates required fields, coordinate boundaries, capacity, and status.
-    If validation fails, re-renders the form with typed values and clear messages.
-    """
+    """Create a permanent camp row and optionally activate it in disaster_camps for current disaster."""
     errors: list[str] = []
-
-    # Preserve typed values to re-fill form on error
     form_data = {
         "name": name,
         "district": district,
@@ -536,17 +489,13 @@ async def create_camp(
         "status": camp_status,
     }
 
-    # Validate name
     clean_name = name.strip()
     if not clean_name:
         errors.append("Camp name is required.")
-
-    # Validate district
     clean_district = district.strip()
     if not clean_district:
         errors.append("District is required.")
 
-    # Validate latitude (-90 to 90)
     lat_val: Optional[Decimal] = None
     if not latitude.strip():
         errors.append("Latitude is required.")
@@ -558,7 +507,6 @@ async def create_camp(
         except Exception:
             errors.append("Latitude must be a valid number.")
 
-    # Validate longitude (-180 to 180)
     lon_val: Optional[Decimal] = None
     if not longitude.strip():
         errors.append("Longitude is required.")
@@ -570,7 +518,6 @@ async def create_camp(
         except Exception:
             errors.append("Longitude must be a valid number.")
 
-    # Validate capacity (empty or >= 0)
     cap_val: Optional[int] = None
     if capacity is not None and capacity.strip():
         try:
@@ -580,275 +527,449 @@ async def create_camp(
         except ValueError:
             errors.append("Capacity must be a non-negative whole number (or left empty).")
 
-    # Validate status ('active' or 'closed')
-    clean_status = camp_status.strip().lower()
-    if clean_status not in ("active", "closed"):
-        errors.append("Status must be either 'active' or 'closed'.")
+    raw_s = camp_status.strip().lower()
+    if raw_s in ("open", "active"):
+        dc_status = "open"
+    elif raw_s == "closed":
+        dc_status = "closed"
+    else:
+        dc_status = "open"
+        errors.append("Status must be either 'open' (or 'active') or 'closed'.")
 
-    # If any validation errors occurred, re-display form with user inputs preserved
     if errors:
         return templates.TemplateResponse(
             request=request,
             name="camp_form.html",
-            context={
-                "request": request,
-                "camp": form_data,
-                "errors": errors,
-                "user": user,
-                "is_new": True,
-            },
+            context={"request": request, "camp": form_data, "errors": errors, "user": user, "is_new": True},
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
-    # Resolve district_id and insert into PostgreSQL
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(
-                "SELECT district_id FROM districts WHERE LOWER(name) = LOWER(%s);",
-                (clean_district,),
-            )
+            disaster_id = _resolve_disaster_id(user, cur)
+            cur.execute("SELECT district_id FROM districts WHERE LOWER(name) = LOWER(%s);", (clean_district,))
             dist_row = cur.fetchone()
             if not dist_row:
                 errors.append(f"Unknown district '{clean_district}'. Please select a valid Kerala district.")
                 return templates.TemplateResponse(
                     request=request,
                     name="camp_form.html",
-                    context={
-                        "request": request,
-                        "camp": form_data,
-                        "errors": errors,
-                        "user": user,
-                        "is_new": True,
-                    },
+                    context={"request": request, "camp": form_data, "errors": errors, "user": user, "is_new": True},
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
 
             cur.execute(
                 """
-                INSERT INTO camps (name, district_id, address, latitude, longitude, capacity, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO camps (name, district_id, address, latitude, longitude, capacity)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 RETURNING camp_id;
                 """,
-                (
-                    clean_name,
-                    dist_row["district_id"],
-                    address.strip() if address and address.strip() else None,
-                    lat_val,
-                    lon_val,
-                    cap_val,
-                    clean_status,
-                ),
+                (clean_name, dist_row["district_id"], address.strip() if address and address.strip() else None, lat_val, lon_val, cap_val),
             )
-            cur.fetchone()
+            new_cid = cur.fetchone()["camp_id"]
+
+            cur.execute(
+                """
+                INSERT INTO disaster_camps (disaster_id, camp_id, status)
+                VALUES (%s, %s, %s);
+                """,
+                (disaster_id, new_cid, dc_status),
+            )
         conn.commit()
     finally:
         conn.close()
 
-    # Redirect to camp list upon successful creation
     return RedirectResponse(url="/camps", status_code=status.HTTP_303_SEE_OTHER)
 
 
-# ── Camp Update Form Page (Officer own camp, or Admin) ────────────────────
-
-@router.get("/camps/{camp_id}/update", response_class=HTMLResponse)
-async def get_camp_update_page(
+@router.post("/camps/{camp_id}/open")
+async def open_camp_for_disaster(
     camp_id: int,
     request: Request,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_role("admin")),
+):
+    """Activate an identified shelter for the currently active disaster (admin only)."""
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = _resolve_disaster_id(user, cur)
+            cur.execute("SELECT camp_id FROM camps WHERE camp_id = %s;", (camp_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Camp #{camp_id} not found.")
+            cur.execute(
+                """
+                INSERT INTO disaster_camps (disaster_id, camp_id, status, updated_at)
+                VALUES (%s, %s, 'open', now())
+                ON CONFLICT (disaster_id, camp_id)
+                DO UPDATE SET status = 'open', updated_at = now();
+                """,
+                (disaster_id, camp_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    if "application/json" in request.headers.get("accept", ""):
+        return JSONResponse(content={"status": "open", "camp_id": camp_id, "disaster_id": disaster_id})
+    return RedirectResponse(url="/camps", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/camps/{camp_id}/close")
+async def close_camp_for_disaster(
+    camp_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin")),
 ):
     """
-    Display the camp update form.
-    - Admins can update any camp.
-    - Camp officers can only update their own assigned camp (403 otherwise).
-    - Unknown camp ID returns 404.
-    Declared before /camps/{camp_id} to avoid any route ambiguity.
+    Close a camp in the active disaster inside ONE atomic transaction:
+    1. Set disaster_camps.status = 'closed'
+    2. Cancel open ('pending', 'partially_allocated') requests for this camp & disaster
+    3. Cancel 'planned' allocations and refund reserved hub stock via stock_movements
+    4. Cancel open ('pledged') direct-to-camp donor pledges
     """
+    user_id = user.get("user_id")
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = _resolve_disaster_id(user, cur)
+            cur.execute(
+                """
+                SELECT camp_id, status
+                FROM disaster_camps
+                WHERE disaster_id = %s AND camp_id = %s
+                FOR UPDATE;
+                """,
+                (disaster_id, camp_id),
+            )
+            dc_row = cur.fetchone()
+            if not dc_row:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Camp #{camp_id} not open in current disaster.")
+
+            cur.execute(
+                """
+                UPDATE disaster_camps
+                SET status = 'closed', updated_at = now()
+                WHERE disaster_id = %s AND camp_id = %s;
+                """,
+                (disaster_id, camp_id),
+            )
+
+            # Cancel planned allocations belonging to this disaster + camp and restore hub stock
+            cur.execute(
+                """
+                SELECT a.allocation_id, a.hub_id, a.item_id, a.qty, a.request_item_id
+                FROM allocations a
+                JOIN allocation_runs ar ON a.run_id = ar.run_id
+                WHERE ar.disaster_id = %s
+                  AND a.camp_id = %s
+                  AND a.status = 'planned'
+                FOR UPDATE OF a;
+                """,
+                (disaster_id, camp_id),
+            )
+            planned_allocs = cur.fetchall() or []
+            for alloc in planned_allocs:
+                cur.execute(
+                    "UPDATE allocations SET status = 'cancelled' WHERE allocation_id = %s;",
+                    (alloc["allocation_id"],),
+                )
+                cur.execute(
+                    """
+                    UPDATE stock
+                    SET qty_available = qty_available + %s, updated_at = now()
+                    WHERE hub_id = %s AND item_id = %s;
+                    """,
+                    (alloc["qty"], alloc["hub_id"], alloc["item_id"]),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        hub_id, item_id, change_qty, reason, donation_id, allocation_id, transfer_id, created_by, created_at
+                    )
+                    VALUES (%s, %s, %s, 'allocation_cancel_refund', NULL, %s, NULL, %s, now());
+                    """,
+                    (alloc["hub_id"], alloc["item_id"], alloc["qty"], alloc["allocation_id"], user_id),
+                )
+                if alloc.get("request_item_id"):
+                    cur.execute(
+                        """
+                        UPDATE request_items
+                        SET qty_allocated = GREATEST(0, qty_allocated - %s)
+                        WHERE request_item_id = %s;
+                        """,
+                        (alloc["qty"], alloc["request_item_id"]),
+                    )
+
+            # Cancel all open requests
+            cur.execute(
+                """
+                UPDATE requests
+                SET status = 'cancelled'
+                WHERE disaster_id = %s
+                  AND camp_id = %s
+                  AND status IN ('pending', 'partially_allocated');
+                """,
+                (disaster_id, camp_id),
+            )
+
+            # Cancel unreceived direct-to-camp pledges
+            cur.execute(
+                """
+                UPDATE donations
+                SET status = 'cancelled'
+                WHERE disaster_id = %s
+                  AND destination_type = 'camp'
+                  AND assigned_camp_id = %s
+                  AND status = 'pledged';
+                """,
+                (disaster_id, camp_id),
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    if "application/json" in request.headers.get("accept", ""):
+        return JSONResponse(content={"status": "closed", "camp_id": camp_id, "refunded_allocations": len(planned_allocs)})
+    return RedirectResponse(url="/camps", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/camps/{camp_id}/donations/{donation_id}/receive")
+async def confirm_direct_camp_donation(
+    camp_id: int,
+    donation_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    """Camp officer confirms receipt of a direct-to-camp donor pledge."""
     role = user.get("role")
     user_camp_id = user.get("camp_id")
+    user_id = user.get("user_id")
 
-    if role == "camp_officer":
-        if user_camp_id is None or int(user_camp_id) != camp_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: You can only update your own assigned camp.",
-            )
-    elif role != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: You do not have permission to update relief camps.",
-        )
+    if role == "camp_officer" and (user_camp_id is None or int(user_camp_id) != camp_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You can only confirm donations for your own assigned camp.")
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
+                SELECT donation_id, disaster_id, destination_type, assigned_camp_id, status, expires_at
+                FROM donations
+                WHERE donation_id = %s
+                FOR UPDATE;
+                """,
+                (donation_id,),
+            )
+            don = cur.fetchone()
+            if not don:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Donation #{donation_id} not found.")
+            if don["destination_type"] != "camp" or don["assigned_camp_id"] != camp_id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Donation does not belong to this camp.")
+            if don["status"] == "received":
+                conn.rollback()
+                return RedirectResponse(url=f"/camps/{camp_id}/allocations", status_code=status.HTTP_303_SEE_OTHER)
+            if don["status"] != "pledged":
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot receive donation in status '{don['status']}'.")
+
+            cur.execute(
+                """
+                SELECT item_id, request_item_id, qty
+                FROM donation_items
+                WHERE donation_id = %s;
+                """,
+                (donation_id,),
+            )
+            items = cur.fetchall() or []
+            affected_reqs = set()
+
+            for it in items:
+                ri_id = it.get("request_item_id")
+                qty = int(it["qty"])
+                if ri_id:
+                    cur.execute(
+                        """
+                        UPDATE request_items
+                        SET qty_allocated = LEAST(qty_requested, qty_allocated + %s)
+                        WHERE request_item_id = %s
+                        RETURNING request_id;
+                        """,
+                        (qty, ri_id),
+                    )
+                    rrow = cur.fetchone()
+                    if rrow:
+                        affected_reqs.add(rrow["request_id"])
+
+            for req_id in affected_reqs:
+                cur.execute("SELECT qty_requested, qty_allocated FROM request_items WHERE request_id = %s;", (req_id,))
+                lines = cur.fetchall() or []
+                all_done = all(ln["qty_allocated"] >= ln["qty_requested"] for ln in lines)
+                any_done = any(ln["qty_allocated"] > 0 for ln in lines)
+                new_status = "fulfilled" if all_done else ("partially_allocated" if any_done else "pending")
+                cur.execute("UPDATE requests SET status = %s WHERE request_id = %s;", (new_status, req_id))
+
+            cur.execute(
+                "UPDATE donations SET status = 'received', received_at = now(), received_by = %s WHERE donation_id = %s;",
+                (user_id, donation_id),
+            )
+            cur.execute(
+                "UPDATE disaster_camps SET last_supply_at = now(), updated_at = now() WHERE disaster_id = %s AND camp_id = %s;",
+                (don["disaster_id"], camp_id),
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    if "application/json" in request.headers.get("accept", ""):
+        return JSONResponse(content={"status": "received", "donation_id": donation_id, "camp_id": camp_id})
+    return RedirectResponse(url=f"/camps/{camp_id}/allocations", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/camps/{camp_id}/update", response_class=HTMLResponse)
+async def get_camp_update_page(
+    camp_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    role = user.get("role")
+    user_camp_id = user.get("camp_id")
+
+    if role == "camp_officer" and (user_camp_id is None or int(user_camp_id) != camp_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You can only update your own assigned camp.")
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = _resolve_disaster_id(user, cur)
+            cur.execute(
+                """
                 SELECT c.camp_id, c.name, d.name AS district,
                        c.lsg, c.village, c.camp_type, c.disabled_friendly,
-                       c.address, c.latitude, c.longitude,
-                       c.capacity, c.occupancy, c.children_count, c.elderly_count,
-                       c.pregnant_count, c.disabled_count, c.damage_level,
-                       c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
+                       c.address, c.latitude, c.longitude, c.capacity,
+                       COALESCE(dc.occupancy, 0) AS occupancy,
+                       COALESCE(dc.children_count, 0) AS children_count,
+                       COALESCE(dc.elderly_count, 0) AS elderly_count,
+                       COALESCE(dc.pregnant_count, 0) AS pregnant_count,
+                       COALESCE(dc.disabled_count, 0) AS disabled_count,
+                       COALESCE(dc.damage_level, 1) AS damage_level,
+                       COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                       CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
+                       dc.last_supply_at, c.created_at, COALESCE(dc.updated_at, c.updated_at) AS updated_at
                 FROM camps c
                 JOIN districts d ON c.district_id = d.district_id
+                LEFT JOIN disaster_camps dc ON c.camp_id = dc.camp_id AND dc.disaster_id = %s
                 WHERE c.camp_id = %s;
                 """,
-                (camp_id,),
+                (disaster_id, camp_id),
             )
             camp = cur.fetchone()
     finally:
         conn.close()
 
     if not camp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Camp {camp_id} not found.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Camp {camp_id} not found.")
 
     return templates.TemplateResponse(
         request=request,
         name="camp_update.html",
-        context={
-            "request": request,
-            "camp": camp,
-            "errors": [],
-            "user": user,
-        },
+        context={"request": request, "camp": camp, "errors": [], "user": user},
     )
 
-
-# ── Camp Update Form Submission (HTML) ────────────────────────────────────
 
 @router.post("/camps/{camp_id}/update", response_class=HTMLResponse)
 async def post_camp_update(
     camp_id: int,
     request: Request,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_role("admin", "camp_officer")),
 ):
-    """
-    Process camp update form submission from camp_update.html.
-    Uses shared validation and save logic.
-    On success: redirects (303) to /camps.
-    On failure: re-renders camp_update.html with status 422 and friendly errors.
-    """
     form_data = await request.form()
-    input_dict = dict(form_data)
-
-    updated_camp, form_state, errors = _validate_and_save_camp_update(camp_id, user, input_dict)
+    _, form_state, errors = _validate_and_save_camp_update(camp_id, user, dict(form_data))
 
     if errors:
         return templates.TemplateResponse(
             request=request,
             name="camp_update.html",
-            context={
-                "request": request,
-                "camp": form_state,
-                "errors": errors,
-                "user": user,
-            },
+            context={"request": request, "camp": form_state, "errors": errors, "user": user},
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
     return RedirectResponse(url="/camps", status_code=status.HTTP_303_SEE_OTHER)
 
 
-# ── Camp Update API Endpoint (PUT JSON, Guide Section 10) ──────────────────
-
 @router.put("/camps/{camp_id}")
 async def put_camp(
     camp_id: int,
     request: Request,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_role("admin", "camp_officer")),
 ):
-    """
-    Update camp details via JSON (Guide Section 10).
-    Uses the exact same validation and save logic as POST /camps/{camp_id}/update.
-    On success: returns updated camp record as JSON.
-    On validation failure: returns status 422 with list of errors.
-    """
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
         try:
             input_dict = await request.json()
         except Exception:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid JSON payload.",
-            )
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload.")
     else:
-        # Fallback if form-encoded data is sent to PUT
         form_data = await request.form()
         input_dict = dict(form_data)
 
-    updated_camp, form_state, errors = _validate_and_save_camp_update(camp_id, user, input_dict)
+    updated_camp, _, errors = _validate_and_save_camp_update(camp_id, user, input_dict)
 
     if errors:
-        return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            content={"errors": errors, "detail": errors},
-        )
+        return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"errors": errors, "detail": errors})
 
     return JSONResponse(content=jsonable_encoder(updated_camp))
 
-
-# ── Single Camp Detail / View ─────────────────────────────────────────────
 
 @router.get("/camps/{camp_id}", response_class=HTMLResponse)
 async def get_camp(
     camp_id: int,
     request: Request,
     format: Optional[str] = Query(None),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_role("admin", "camp_officer")),
 ):
-    """
-    Retrieve one camp by ID.
-    - An officer asking for another camp gets 403.
-    - Unknown ID gives 404.
-    - Output can be HTML page or JSON (?format=json).
-    """
     role = user.get("role")
     user_camp_id = user.get("camp_id")
 
-    # Permission check: officer can only view their own camp
-    if role == "camp_officer":
-        if user_camp_id is None or int(user_camp_id) != camp_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: You can only view your own assigned camp.",
-            )
-    elif role != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: You do not have permission to view camp details.",
-        )
+    if role == "camp_officer" and (user_camp_id is None or int(user_camp_id) != camp_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You can only view your own assigned camp.")
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = _resolve_disaster_id(user, cur)
             cur.execute(
                 """
                 SELECT c.camp_id, c.name, d.name AS district,
                        c.lsg, c.village, c.camp_type, c.disabled_friendly,
-                       c.address, c.latitude, c.longitude,
-                       c.capacity, c.occupancy, c.children_count, c.elderly_count,
-                       c.pregnant_count, c.disabled_count, c.damage_level,
-                       c.access_difficulty, c.status, c.last_supply_at, c.created_at, c.updated_at
+                       c.address, c.latitude, c.longitude, c.capacity,
+                       COALESCE(dc.occupancy, 0) AS occupancy,
+                       COALESCE(dc.children_count, 0) AS children_count,
+                       COALESCE(dc.elderly_count, 0) AS elderly_count,
+                       COALESCE(dc.pregnant_count, 0) AS pregnant_count,
+                       COALESCE(dc.disabled_count, 0) AS disabled_count,
+                       COALESCE(dc.damage_level, 1) AS damage_level,
+                       COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                       CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
+                       dc.last_supply_at, c.created_at, COALESCE(dc.updated_at, c.updated_at) AS updated_at
                 FROM camps c
                 JOIN districts d ON c.district_id = d.district_id
+                LEFT JOIN disaster_camps dc ON c.camp_id = dc.camp_id AND dc.disaster_id = %s
                 WHERE c.camp_id = %s;
                 """,
-                (camp_id,),
+                (disaster_id, camp_id),
             )
             camp = cur.fetchone()
     finally:
         conn.close()
 
     if not camp:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Camp {camp_id} not found.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Camp {camp_id} not found.")
 
     if format and format.lower() == "json":
         return JSONResponse(content=jsonable_encoder(camp))
@@ -856,104 +977,90 @@ async def get_camp(
     return templates.TemplateResponse(
         request=request,
         name="camp_form.html",
-        context={
-            "request": request,
-            "camp": camp,
-            "errors": [],
-            "user": user,
-            "is_new": False,
-        },
+        context={"request": request, "camp": camp, "errors": [], "user": user, "is_new": False},
     )
 
-
-# ── Camp Allocations / "What is Coming" (Task B4) ──────────────────────────
 
 @router.get("/camps/{camp_id}/allocations", response_class=HTMLResponse)
 async def get_camp_allocations(
     camp_id: int,
     request: Request,
     format: Optional[str] = Query(None),
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_role("admin", "camp_officer", "hub_coordinator")),
 ):
-    """
-    Retrieve incoming supplies and allocations for a camp (Task B4).
-    - Admins can view allocations for any camp.
-    - Camp officers can view allocations only for their own camp (403 otherwise).
-    - Supports ?format=json to return allocations list as JSON.
-    """
     role = user.get("role")
     user_camp_id = user.get("camp_id")
 
     if role == "camp_officer":
         if user_camp_id is None or int(user_camp_id) != camp_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: You can only view allocations for your own assigned camp.",
-            )
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You can only view allocations for your own assigned camp.")
     elif role not in ("admin", "hub_coordinator"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: You do not have permission to view camp allocations.",
-        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You do not have permission to view camp allocations.")
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # 1. Fetch camp info
+            disaster_id = _resolve_disaster_id(user, cur)
             cur.execute(
                 """
-                SELECT c.camp_id, c.name, d.name AS district, c.status, c.last_supply_at
+                SELECT c.camp_id, c.name, d.name AS district,
+                       COALESCE(dc.status, 'closed') AS status, dc.last_supply_at
                 FROM camps c
                 JOIN districts d ON c.district_id = d.district_id
+                LEFT JOIN disaster_camps dc ON c.camp_id = dc.camp_id AND dc.disaster_id = %s
                 WHERE c.camp_id = %s;
                 """,
-                (camp_id,),
+                (disaster_id, camp_id),
             )
             camp = cur.fetchone()
             if not camp:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Camp {camp_id} not found.",
-                )
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Camp {camp_id} not found.")
 
-            # 2. Fetch allocations with item, hub, and request metadata
             cur.execute(
                 """
-                SELECT 
-                    a.allocation_id,
-                    a.run_id,
-                    a.camp_id,
-                    a.hub_id,
-                    a.item_id,
-                    a.request_item_id,
-                    a.qty,
-                    a.status AS allocation_status,
-                    a.created_at AS allocated_at,
-                    i.item_code,
-                    i.name AS item_name,
-                    i.group_code,
-                    i.unit,
-                    i.emergency_eligible,
-                    h.name AS hub_name,
-                    dh.name AS hub_district,
-                    r.request_id,
-                    r.status AS request_status
+                SELECT a.allocation_id, a.run_id, a.camp_id, a.hub_id, a.item_id,
+                       a.request_item_id, a.qty, a.status AS allocation_status,
+                       a.created_at AS allocated_at,
+                       i.item_code, i.name AS item_name, i.group_code, i.unit, i.emergency_eligible,
+                       o.name AS hub_name, dh_d.name AS hub_district,
+                       r.request_id, r.status AS request_status
                 FROM allocations a
+                JOIN allocation_runs ar ON a.run_id = ar.run_id
                 JOIN items i ON a.item_id = i.item_id
-                JOIN hubs h ON a.hub_id = h.hub_id
-                JOIN districts dh ON h.district_id = dh.district_id
+                JOIN disaster_hubs dh ON a.hub_id = dh.hub_id
+                JOIN offices o ON dh.office_id = o.office_id
+                JOIN districts dh_d ON o.district_id = dh_d.district_id
                 LEFT JOIN request_items ri ON a.request_item_id = ri.request_item_id
                 LEFT JOIN requests r ON ri.request_id = r.request_id
-                WHERE a.camp_id = %s
+                WHERE ar.disaster_id = %s AND a.camp_id = %s
                 ORDER BY a.created_at DESC, a.allocation_id DESC;
                 """,
-                (camp_id,),
+                (disaster_id, camp_id),
             )
             allocations = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT d.donation_id, d.status, d.created_at, d.expires_at,
+                       u.full_name AS donor_name, di.qty, di.expiry_date,
+                       i.item_code, i.name AS item_name, i.unit
+                FROM donations d
+                JOIN users u ON d.donor_id = u.user_id
+                JOIN donation_items di ON d.donation_id = di.donation_id
+                JOIN items i ON di.item_id = i.item_id
+                WHERE d.disaster_id = %s
+                  AND d.destination_type = 'camp'
+                  AND d.assigned_camp_id = %s
+                  AND d.status IN ('pledged', 'received')
+                ORDER BY d.created_at DESC;
+                """,
+                (disaster_id, camp_id),
+            )
+            direct_donations = cur.fetchall()
     finally:
         conn.close()
 
-    if format and format.lower() == "json":
+    if isinstance(format, str) and format.lower() == "json":
         return JSONResponse(content=jsonable_encoder(allocations))
 
     return templates.TemplateResponse(
@@ -963,7 +1070,7 @@ async def get_camp_allocations(
             "request": request,
             "camp": camp,
             "allocations": allocations,
+            "direct_donations": direct_donations,
             "user": user,
         },
     )
-

@@ -221,8 +221,23 @@ def seed_items_table(conn, items: List[Dict[str, str]]) -> int:
 
 
 
+def ensure_active_disaster(conn) -> int:
+    """Ensures disaster_id = 1 exists and is active cleanly."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO disasters (disaster_id, name, disaster_type, status)
+            VALUES (1, 'Kerala Flood Relief 2026', 'flood', 'active')
+            ON CONFLICT (disaster_id) DO NOTHING;
+            """
+        )
+        cur.execute("SELECT setval(pg_get_serial_sequence('disasters', 'disaster_id'), COALESCE((SELECT MAX(disaster_id) FROM disasters), 1));")
+    return 1
+
+
 def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[Dict[str, int]] = None) -> int:
-    """Inserts camps with normalized district_id and seeds initial camp_daily_updates."""
+    """Inserts permanent shelter locations into camps and activates initial disaster_camps."""
+    disaster_id = ensure_active_disaster(conn)
     with conn.cursor() as cur:
         if district_map is None:
             cur.execute("SELECT name, district_id FROM districts;")
@@ -250,11 +265,8 @@ def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[D
                 """
                 INSERT INTO camps (
                     camp_id, name, district_id, lsg, village, camp_type, disabled_friendly,
-                    address, latitude, longitude,
-                    capacity, occupancy, children_count, elderly_count,
-                    pregnant_count, disabled_count, damage_level, access_difficulty,
-                    status, last_supply_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    address, latitude, longitude, capacity
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (camp_id) DO UPDATE SET
                     name = EXCLUDED.name,
                     district_id = EXCLUDED.district_id,
@@ -265,16 +277,7 @@ def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[D
                     address = EXCLUDED.address,
                     latitude = EXCLUDED.latitude,
                     longitude = EXCLUDED.longitude,
-                    capacity = EXCLUDED.capacity,
-                    occupancy = EXCLUDED.occupancy,
-                    children_count = EXCLUDED.children_count,
-                    elderly_count = EXCLUDED.elderly_count,
-                    pregnant_count = EXCLUDED.pregnant_count,
-                    disabled_count = EXCLUDED.disabled_count,
-                    damage_level = EXCLUDED.damage_level,
-                    access_difficulty = EXCLUDED.access_difficulty,
-                    status = EXCLUDED.status,
-                    last_supply_at = EXCLUDED.last_supply_at;
+                    capacity = EXCLUDED.capacity;
                 """,
                 (
                     cid,
@@ -288,34 +291,50 @@ def seed_camps_table(conn, camps: List[Dict[str, str]], district_map: Optional[D
                     float(r["latitude"]),
                     float(r["longitude"]),
                     cap_val,
-                    occ,
-                    children,
-                    elderly,
-                    pregnant,
-                    disabled,
-                    dmg,
-                    acc,
-                    r.get("status", "active"),
-                    last_supply,
                 ),
             )
+
+            dc_status = "closed" if r.get("status", "active").strip().lower() == "closed" else "open"
+            if cid <= 6 or occ > 0 or dmg > 1 or acc > 1:
+                cur.execute(
+                    """
+                    INSERT INTO disaster_camps (
+                        disaster_id, camp_id, status, occupancy, children_count,
+                        elderly_count, pregnant_count, disabled_count, damage_level,
+                        access_difficulty, last_supply_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (disaster_id, camp_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        occupancy = EXCLUDED.occupancy,
+                        children_count = EXCLUDED.children_count,
+                        elderly_count = EXCLUDED.elderly_count,
+                        pregnant_count = EXCLUDED.pregnant_count,
+                        disabled_count = EXCLUDED.disabled_count,
+                        damage_level = EXCLUDED.damage_level,
+                        access_difficulty = EXCLUDED.access_difficulty,
+                        last_supply_at = EXCLUDED.last_supply_at;
+                    """,
+                    (disaster_id, cid, dc_status, occ, children, elderly, pregnant, disabled, dmg, acc, last_supply),
+                )
+
             if occ > 0 or dmg > 1 or acc > 1:
                 cur.execute(
                     """
                     INSERT INTO camp_daily_updates (
-                        camp_id, update_date, occupancy, children_count, elderly_count,
+                        disaster_id, camp_id, update_date, occupancy, children_count, elderly_count,
                         pregnant_count, disabled_count, damage_level, access_difficulty
-                    ) VALUES (%s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (camp_id, update_date) DO NOTHING;
+                    ) VALUES (%s, %s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (disaster_id, camp_id, update_date) DO NOTHING;
                     """,
-                    (cid, occ, children, elderly, pregnant, disabled, dmg, acc),
+                    (disaster_id, cid, occ, children, elderly, pregnant, disabled, dmg, acc),
                 )
         cur.execute("SELECT setval('camps_camp_id_seq', (SELECT COALESCE(MAX(camp_id), 1) FROM camps));")
     return len(camps)
 
 
 def seed_hubs_table(conn, hubs: List[Dict[str, str]], district_map: Optional[Dict[str, int]] = None) -> int:
-    """Inserts hubs into hubs table with normalized district_id and updates auto-increment sequence."""
+    """Seeds permanent offices and activates them in disaster_hubs for disaster_id = 1."""
+    disaster_id = ensure_active_disaster(conn)
     with conn.cursor() as cur:
         if district_map is None:
             cur.execute("SELECT name, district_id FROM districts;")
@@ -323,39 +342,69 @@ def seed_hubs_table(conn, hubs: List[Dict[str, str]], district_map: Optional[Dic
 
         for r in hubs:
             active = r.get("active", "true").lower() in ("true", "1", "yes")
+            hid = int(r["hub_id"])
             dist_id = district_map[r["district"].strip()]
+
             cur.execute(
                 """
-                INSERT INTO hubs (
-                    hub_id, name, district_id, address, latitude, longitude, active
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (hub_id) DO UPDATE SET
+                INSERT INTO offices (
+                    office_id, name, office_type, district_id, address, latitude, longitude, active
+                ) VALUES (%s, %s, 'Government Supply Depot', %s, %s, %s, %s, TRUE)
+                ON CONFLICT (office_id) DO UPDATE SET
                     name = EXCLUDED.name,
                     district_id = EXCLUDED.district_id,
                     latitude = EXCLUDED.latitude,
-                    longitude = EXCLUDED.longitude,
-                    active = EXCLUDED.active;
+                    longitude = EXCLUDED.longitude;
                 """,
-                (
-                    int(r["hub_id"]),
-                    r["name"],
-                    dist_id,
-                    r.get("address"),
-                    float(r["latitude"]),
-                    float(r["longitude"]),
-                    active,
-                ),
+                (hid, r["name"], dist_id, r.get("address"), float(r["latitude"]), float(r["longitude"])),
             )
-        cur.execute("SELECT setval('hubs_hub_id_seq', (SELECT COALESCE(MAX(hub_id), 1) FROM hubs));")
+
+            hub_status = "active" if active else "closed"
+            cur.execute(
+                """
+                INSERT INTO disaster_hubs (hub_id, disaster_id, office_id, status)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (hub_id) DO UPDATE SET
+                    disaster_id = EXCLUDED.disaster_id,
+                    office_id = EXCLUDED.office_id,
+                    status = EXCLUDED.status;
+                """,
+                (hid, disaster_id, hid, hub_status),
+            )
+
+        cur.execute("SELECT setval(pg_get_serial_sequence('offices', 'office_id'), COALESCE((SELECT MAX(office_id) FROM offices), 1));")
+        cur.execute("SELECT setval(pg_get_serial_sequence('disaster_hubs', 'hub_id'), COALESCE((SELECT MAX(hub_id) FROM disaster_hubs), 1));")
+
+        # Assign open camps to nearest active hub
+        cur.execute(
+            """
+            INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id)
+            SELECT
+                dc.disaster_id,
+                dc.camp_id,
+                (
+                    SELECT dh.hub_id
+                    FROM disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    WHERE dh.disaster_id = dc.disaster_id AND dh.status = 'active'
+                    ORDER BY ((c.latitude - o.latitude)^2 + (c.longitude - o.longitude)^2) ASC, dh.hub_id ASC
+                    LIMIT 1
+                )
+            FROM disaster_camps dc
+            JOIN camps c ON dc.camp_id = c.camp_id
+            WHERE dc.disaster_id = %s AND dc.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM camp_hub_assignments cha
+                  WHERE cha.disaster_id = dc.disaster_id AND cha.camp_id = dc.camp_id AND cha.assigned_to IS NULL
+              );
+            """,
+            (disaster_id,),
+        )
     return len(hubs)
 
 
 def seed_users_fallback(conn, district_map: Optional[Dict[str, int]] = None) -> int:
-    """
-    Creates the 4 required test users (Guide Section 11 A2 & Section 7.1)
-    if seed_users.py has not yet been implemented by Member A.
-    """
-    # Try calling Member A's seed_users module first if available
+    """Seeds users without permanent camp_id/hub_id and populates temporary assignment tables."""
     try:
         import seed.seed_users as su
         if hasattr(su, "seed_users"):
@@ -363,13 +412,13 @@ def seed_users_fallback(conn, district_map: Optional[Dict[str, int]] = None) -> 
     except Exception:
         pass
 
+    disaster_id = ensure_active_disaster(conn)
     test_users = [
         ("admin1", "District Admin Control Room", "admin", None, None, None),
         ("officer1", "Kaithottukonam Camp Officer", "camp_officer", 1, None, None),
         ("hub1", "Alappuzha Hub Coordinator", "hub_coordinator", None, 1, None),
         ("donor1", "Test Relief Donor", "donor", None, None, "Alappuzha"),
     ]
-    # Simple test hash placeholder for development
     test_hash = "$2b$12$e80MvQ0108u7c8FqTq8Q4eL3sB1Dk9P1A0X9M2W7F4G6H8J0K2L4"
 
     count = 0
@@ -382,16 +431,34 @@ def seed_users_fallback(conn, district_map: Optional[Dict[str, int]] = None) -> 
             dist_id = district_map.get(district) if district else None
             cur.execute(
                 """
-                INSERT INTO users (username, full_name, password_hash, role, camp_id, hub_id, district_id, active)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
+                INSERT INTO users (username, full_name, password_hash, role, district_id, active)
+                VALUES (%s, %s, %s, %s, %s, TRUE)
                 ON CONFLICT (username) DO UPDATE SET
                     role = EXCLUDED.role,
-                    camp_id = EXCLUDED.camp_id,
-                    hub_id = EXCLUDED.hub_id,
-                    district_id = EXCLUDED.district_id;
+                    district_id = EXCLUDED.district_id
+                RETURNING user_id;
                 """,
-                (username, full_name, test_hash, role, camp_id, hub_id, dist_id),
+                (username, full_name, test_hash, role, dist_id),
             )
+            uid = cur.fetchone()[0]
+            if camp_id is not None and role == "camp_officer":
+                cur.execute(
+                    """
+                    INSERT INTO camp_officer_assignments (disaster_id, user_id, camp_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT DO NOTHING;
+                    """,
+                    (disaster_id, uid, camp_id),
+                )
+            if hub_id is not None and role == "hub_coordinator":
+                cur.execute(
+                    """
+                    INSERT INTO hub_coordinator_assignments (disaster_id, user_id, hub_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT DO NOTHING;
+                    """,
+                    (disaster_id, uid, hub_id),
+                )
             count += 1
     return count
 
@@ -455,8 +522,8 @@ def seed_requests_tables(conn, request_rows: List[Dict[str, str]]) -> tuple[int,
         for rid, req in grouped.items():
             cur.execute(
                 """
-                INSERT INTO requests (request_id, camp_id, submitted_by, status, escalated, comment, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO requests (request_id, disaster_id, camp_id, submitted_by, status, escalated, comment, created_at)
+                VALUES (%s, 1, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (request_id) DO UPDATE SET
                     status = EXCLUDED.status,
                     escalated = EXCLUDED.escalated,

@@ -20,7 +20,7 @@ if PROJECT_ROOT not in sys.path:
 from database import get_conn
 from fastapi.testclient import TestClient
 from main import app
-from deps import serializer
+from deps import serializer, make_session_payload
 import config
 
 
@@ -64,13 +64,36 @@ class TestPhase2Normalization(unittest.TestCase):
                 cur.execute("SELECT count(*) FROM camps;")
                 self.assertEqual(cur.fetchone()[0], 6377)
 
-                # Redundant text district columns must be removed
-                for tbl in ("camps", "hubs", "users"):
+                # Redundant text district columns must be removed; users must not hold camp_id/hub_id
+                for tbl in ("camps", "offices", "users"):
                     cur.execute(
                         "SELECT count(*) FROM information_schema.columns WHERE table_name = %s AND column_name = 'district';",
                         (tbl,),
                     )
                     self.assertEqual(cur.fetchone()[0], 0, f"{tbl}.district should be normalized to district_id")
+
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'users';"
+                )
+                user_cols = {r[0] for r in cur.fetchall()}
+                self.assertNotIn("camp_id", user_cols)
+                self.assertNotIn("hub_id", user_cols)
+
+                # Multi-disaster, permanent offices, and temporary assignment tables must exist
+                for tbl in (
+                    "disasters",
+                    "disaster_camps",
+                    "offices",
+                    "disaster_hubs",
+                    "camp_hub_assignments",
+                    "camp_officer_assignments",
+                    "hub_coordinator_assignments",
+                    "hub_transfers",
+                    "stock_batches",
+                    "otp_tokens",
+                ):
+                    cur.execute("SELECT to_regclass(%s);", (f"public.{tbl}",))
+                    self.assertIsNotNone(cur.fetchone()[0], f"Table {tbl} must exist after migration 003")
         finally:
             conn.close()
 
@@ -80,13 +103,13 @@ class TestPhase2Normalization(unittest.TestCase):
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO camp_daily_updates (camp_id, update_date, occupancy, damage_level, access_difficulty)
-                    VALUES (1, '2026-12-07', 20, 2, 2)
-                    ON CONFLICT (camp_id, update_date) DO UPDATE SET occupancy = EXCLUDED.occupancy;
+                    INSERT INTO camp_daily_updates (disaster_id, camp_id, update_date, occupancy, damage_level, access_difficulty)
+                    VALUES (1, 1, '2026-12-07', 20, 2, 2)
+                    ON CONFLICT (disaster_id, camp_id, update_date) DO UPDATE SET occupancy = EXCLUDED.occupancy;
                     """
                 )
                 cur.execute(
-                    "SELECT occupancy FROM camp_daily_updates WHERE camp_id = 1 AND update_date = '2026-12-07';"
+                    "SELECT occupancy FROM camp_daily_updates WHERE disaster_id = 1 AND camp_id = 1 AND update_date = '2026-12-07';"
                 )
                 self.assertEqual(cur.fetchone()[0], 20)
                 conn.rollback()
@@ -109,7 +132,7 @@ class TestPhase2Normalization(unittest.TestCase):
         conn = get_conn()
         try:
             with conn.cursor() as cur:
-                # ref_id must be gone; donation_id and allocation_id must exist
+                # ref_id must be gone; donation_id, allocation_id, and transfer_id must exist
                 cur.execute(
                     """
                     SELECT column_name FROM information_schema.columns
@@ -120,13 +143,14 @@ class TestPhase2Normalization(unittest.TestCase):
                 self.assertNotIn("ref_id", cols)
                 self.assertIn("donation_id", cols)
                 self.assertIn("allocation_id", cols)
+                self.assertIn("transfer_id", cols)
 
                 # Attempting donation_received with NULL donation_id must fail CHECK constraint
                 with self.assertRaises(psycopg2.IntegrityError):
                     cur.execute(
                         """
-                        INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id)
-                        VALUES (1, 1, 10, 'donation_received', NULL, NULL);
+                        INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, transfer_id)
+                        VALUES (1, 1, 10, 'donation_received', NULL, NULL, NULL);
                         """
                     )
                 conn.rollback()
@@ -138,14 +162,11 @@ class TestPhase2Normalization(unittest.TestCase):
         config.DEV_BYPASS_LOGIN = False
         try:
             client = TestClient(app)
-            token = serializer.dumps({
+            token = serializer.dumps(make_session_payload({
                 "user_id": 1,
                 "username": "admin1",
                 "role": "admin",
-                "camp_id": None,
-                "hub_id": None,
-                "district": "Alappuzha",
-            })
+            }))
             client.cookies.set("session_user", token)
 
             r_items = client.get("/items?format=json")

@@ -68,24 +68,31 @@ class TestRequestsModule(unittest.TestCase):
         mock_get_conn.return_value = mock_conn
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
-        # 1. Check camp active query
+        # 1. Check camp active query -> 2. duplicate item check -> 3. requires_approval lookup -> 4. INSERT RETURNING
         mock_cur.fetchone.side_effect = [
             self._get_active_camp(1),
             {
                 "request_id": 101,
+                "disaster_id": 1,
                 "camp_id": 1,
                 "submitted_by": 2,
                 "status": "pending",
                 "escalated": True,
+                "emergency_override_approved": False,
                 "comment": "Urgent food and bedding required.",
                 "created_at": "2026-08-15 10:00:00",
             },
         ]
+        mock_cur.fetchall.side_effect = [
+            [],  # no same-day duplicate requests
+            [{"item_id": 2, "requires_approval": "No"}, {"item_id": 16, "requires_approval": "No"}],
+        ]
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2, "username": "officer1"}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2, "username": "officer1"}
         input_data = {
             "camp_id": "1",
             "escalated": "true",
+            "emergency_override_approved": "true",  # officer attempt must be stripped
             "comment": "Urgent food and bedding required.",
             "items": [
                 {"item_id": 2, "qty": 60},  # 60 kg Rice
@@ -97,6 +104,7 @@ class TestRequestsModule(unittest.TestCase):
 
         self.assertEqual(errors, [])
         self.assertIsNotNone(created_req)
+        self.assertFalse(created_req["emergency_override_approved"])
         self.assertEqual(created_req["request_id"], 101)
         self.assertEqual(created_req["status"], "pending")
         self.assertTrue(created_req["escalated"])
@@ -112,7 +120,7 @@ class TestRequestsModule(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = self._get_active_camp(1)
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         input_data = {
             "camp_id": 1,
             "items": [],
@@ -132,7 +140,7 @@ class TestRequestsModule(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = self._get_active_camp(1)
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         input_data = {
             "camp_id": 1,
             "items": [
@@ -155,7 +163,7 @@ class TestRequestsModule(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = self._get_active_camp(1)
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         input_data = {
             "camp_id": 1,
             "items": [
@@ -183,7 +191,7 @@ class TestRequestsModule(unittest.TestCase):
             "status": "closed",
         }
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         input_data = {
             "camp_id": 1,
             "items": [{"item_id": 1, "qty": 10}],
@@ -197,7 +205,7 @@ class TestRequestsModule(unittest.TestCase):
     @patch("routers.requests_router.get_conn")
     def test_officer_cannot_submit_for_different_camp(self, mock_get_conn):
         """Camp officer assigned to camp 1 cannot submit for camp 2 (403 Forbidden)."""
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         input_data = {
             "camp_id": 2,  # Different camp
             "items": [{"item_id": 1, "qty": 10}],
@@ -217,7 +225,7 @@ class TestRequestsModule(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = self._get_active_camp(1)
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         long_comment = "A" * 501
         input_data = {
             "camp_id": 1,
@@ -252,7 +260,7 @@ class TestRequestsModule(unittest.TestCase):
             {**mock_req, "status": "cancelled"}# UPDATE cancel RETURNING
         ]
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "user_id": 2}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
         dummy_req = MagicMock()
         dummy_req.headers = {"accept": "application/json"}
 
@@ -264,6 +272,47 @@ class TestRequestsModule(unittest.TestCase):
         # 2. Cancel
         cancelled_res = asyncio.run(cancel_request(10, dummy_req, officer_user))
         self.assertEqual(cancelled_res.status_code, 200)
+
+    @patch("routers.requests_router.get_conn")
+    def test_same_day_duplicate_request_rejected(self, mock_get_conn):
+        """Duplicate open request for the same camp & item on the same day must be rejected."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.return_value = self._get_active_camp(1)
+        mock_cur.fetchall.return_value = [{"item_id": 2, "name": "Rice"}]
+
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
+        created_req, _, errors = _validate_and_save_request(
+            officer_user,
+            {"camp_id": 1, "items": [{"item_id": 2, "qty": 30}]},
+        )
+        self.assertIsNone(created_req)
+        self.assertTrue(any("Duplicate open request today" in e for e in errors))
+
+    @patch("routers.requests_router.get_conn")
+    def test_restricted_item_marked_pending_approval(self, mock_get_conn):
+        """Items with requires_approval='Yes' are stored as pending_approval until admin approves."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.side_effect = [
+            self._get_active_camp(1),
+            {"request_id": 202, "disaster_id": 1, "camp_id": 1, "submitted_by": 2, "status": "pending", "escalated": False, "emergency_override_approved": False, "comment": None, "created_at": "2026-12-10"},
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 55, "requires_approval": "Yes"}],
+        ]
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
+        created_req, _, errors = _validate_and_save_request(
+            officer_user,
+            {"camp_id": 1, "items": [{"item_id": 55, "qty": 2}]},
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(created_req["items"][0]["approval_status"], "pending_approval")
 
 
 if __name__ == "__main__":

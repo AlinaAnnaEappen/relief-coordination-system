@@ -1,19 +1,12 @@
 """
 stock_router.py (Owner: Member D)
 =================================
-FastAPI router for Hub Inventory Management, Stock Adjustments, and Donation Receipt.
-
-Endpoints:
-  - GET  /stock                         : View stock for a hub (coordinator own hub, admin any)
-  - POST /stock/adjust                  : Manual stock correction with required reason (atomic ACID transaction)
-  - POST /hub/donations/{id}/receive    : Confirm arrival of assigned donation -> adds stock (Task D3)
-
-Contract Reference: DisasterRelief Team Guide - Sections 6.2, 6.4, 10, 11 (Tasks D1, D3)
+FastAPI router for Hub Inventory Management, Stock Adjustments, Batches, and Donation Receipt.
+Updated for disaster_hubs + offices, active-hub guards, stock_batches, and hub_req calculation.
 """
 
-from decimal import Decimal
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
@@ -22,7 +15,7 @@ from fastapi.templating import Jinja2Templates
 import psycopg2.extras
 
 from database import get_conn
-from deps import get_current_user, require_role
+from deps import require_role, get_active_disaster_id
 
 router = APIRouter(tags=["stock"])
 
@@ -37,77 +30,78 @@ async def get_stock(
     format: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("admin", "hub_coordinator")),
 ):
-    """
-    List inventory stock by hub.
-    - Hub coordinators are restricted to their own hub.
-    - Admins can select any hub or view the aggregate.
-    """
+    """List inventory stock, batches, calculated hub_req, incoming donations, and planned allocations."""
     role = user.get("role")
     user_hub_id = user.get("hub_id")
 
-    # Determine effective hub_id
     if role == "hub_coordinator":
         if not user_hub_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Hub coordinator account is not assigned to any distribution hub.",
+                detail="Hub coordinator account is not currently assigned to an active hub.",
             )
         effective_hub_id = user_hub_id
     else:
-        # Admin can view specified hub, or defaults to first active hub
         effective_hub_id = hub_id
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # Fetch all active hubs for selector
+            disaster_id = get_active_disaster_id(cur)
+
             cur.execute(
                 """
-                SELECT h.hub_id, h.name, d.name AS district
-                FROM hubs h
-                JOIN districts d ON h.district_id = d.district_id
-                WHERE h.active = TRUE
-                ORDER BY h.hub_id ASC;
-                """
+                SELECT dh.hub_id, o.name, d.name AS district, dh.status
+                FROM disaster_hubs dh
+                JOIN offices o ON dh.office_id = o.office_id
+                JOIN districts d ON o.district_id = d.district_id
+                WHERE dh.disaster_id = %s AND dh.status = 'active'
+                ORDER BY dh.hub_id ASC;
+                """,
+                (disaster_id,),
             )
             all_hubs = cur.fetchall()
 
             if not effective_hub_id and all_hubs:
                 effective_hub_id = all_hubs[0]["hub_id"]
 
-            # Fetch current hub metadata
-            cur.execute(
-                """
-                SELECT h.*, d.name AS district
-                FROM hubs h
-                JOIN districts d ON h.district_id = d.district_id
-                WHERE h.hub_id = %s;
-                """,
-                (effective_hub_id,),
-            )
-            current_hub = cur.fetchone()
-            if not current_hub and effective_hub_id:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Hub #{effective_hub_id} not found.")
+            current_hub = None
+            if effective_hub_id:
+                cur.execute(
+                    """
+                    SELECT dh.hub_id, dh.disaster_id, dh.office_id, dh.status,
+                           (dh.status = 'active') AS active,
+                           o.name, o.office_type, d.name AS district, o.address,
+                           o.latitude, o.longitude
+                    FROM disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    JOIN districts d ON o.district_id = d.district_id
+                    WHERE dh.hub_id = %s;
+                    """,
+                    (effective_hub_id,),
+                )
+                current_hub = cur.fetchone()
+                if not current_hub:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Hub #{effective_hub_id} not found.")
 
-            # Fetch stock inventory for this hub (joining normalized item_groups)
             cur.execute(
                 """
                 SELECT s.hub_id, s.item_id, s.qty_available, s.updated_at,
                        i.item_code, i.name AS item_name, i.unit,
                        i.group_code AS category_code,
                        ig.kind AS group_kind,
-                       COALESCE(i.emergency_eligible, FALSE) AS emergency_eligible
+                       COALESCE(i.emergency_eligible, FALSE) AS emergency_eligible,
+                       i.perishable
                 FROM stock s
                 JOIN items i ON s.item_id = i.item_id
                 JOIN item_groups ig ON i.group_code = ig.group_code
                 WHERE s.hub_id = %s
                 ORDER BY i.item_code ASC;
                 """,
-                (effective_hub_id,)
+                (effective_hub_id,),
             )
             stock_items = cur.fetchall()
 
-            # Fetch all catalog items (for the stock adjustment modal/form)
             cur.execute(
                 """
                 SELECT item_id, item_code, name, unit
@@ -118,10 +112,42 @@ async def get_stock(
             )
             all_items = cur.fetchall()
 
-            # Task D3: Fetch incoming donations assigned to this hub
+            # Calculated hub requirements from unmet open needs of assigned camps
             cur.execute(
                 """
-                SELECT d.donation_id, d.donor_id, d.status, d.created_at,
+                WITH camp_needs AS (
+                    SELECT ri.item_id,
+                           SUM(ri.qty_requested - ri.qty_allocated) AS assigned_need
+                    FROM camp_hub_assignments cha
+                    JOIN disaster_camps dc ON cha.disaster_id = dc.disaster_id AND cha.camp_id = dc.camp_id
+                    JOIN requests r ON r.disaster_id = cha.disaster_id AND r.camp_id = cha.camp_id
+                    JOIN request_items ri ON r.request_id = ri.request_id
+                    WHERE cha.disaster_id = %s
+                      AND cha.hub_id = %s
+                      AND cha.assigned_to IS NULL
+                      AND dc.status = 'open'
+                      AND r.is_draft = FALSE
+                      AND r.status IN ('pending', 'partially_allocated')
+                      AND ri.approval_status = 'approved'
+                    GROUP BY ri.item_id
+                )
+                SELECT cn.item_id, i.item_code, i.name AS item_name, i.unit,
+                       cn.assigned_need,
+                       COALESCE(s.qty_available, 0) AS qty_in_stock,
+                       GREATEST(0, cn.assigned_need - COALESCE(s.qty_available, 0)) AS hub_req
+                FROM camp_needs cn
+                JOIN items i ON cn.item_id = i.item_id
+                LEFT JOIN stock s ON s.hub_id = %s AND s.item_id = cn.item_id
+                WHERE GREATEST(0, cn.assigned_need - COALESCE(s.qty_available, 0)) > 0
+                ORDER BY hub_req DESC, i.item_code ASC;
+                """,
+                (disaster_id, effective_hub_id, effective_hub_id),
+            )
+            hub_requirements = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT d.donation_id, d.donor_id, d.status, d.created_at, d.expires_at,
                        u.full_name AS donor_name, du.name AS donor_district,
                        COALESCE(
                            json_agg(
@@ -129,7 +155,8 @@ async def get_stock(
                                    'item_name', i.name,
                                    'item_code', i.item_code,
                                    'unit', i.unit,
-                                   'qty', di.qty
+                                   'qty', di.qty,
+                                   'expiry_date', di.expiry_date
                                )
                            ) FILTER (WHERE di.donation_item_id IS NOT NULL), '[]'::json
                        ) AS items
@@ -138,15 +165,16 @@ async def get_stock(
                 LEFT JOIN districts du ON u.district_id = du.district_id
                 LEFT JOIN donation_items di ON d.donation_id = di.donation_id
                 LEFT JOIN items i ON di.item_id = i.item_id
-                WHERE d.assigned_hub_id = %s AND d.status = 'hub_assigned'
-                GROUP BY d.donation_id, d.donor_id, d.status, d.created_at, u.full_name, du.name
+                WHERE d.assigned_hub_id = %s
+                  AND d.destination_type = 'hub'
+                  AND d.status IN ('pledged', 'hub_assigned')
+                GROUP BY d.donation_id, d.donor_id, d.status, d.created_at, d.expires_at, u.full_name, du.name
                 ORDER BY d.created_at ASC;
                 """,
-                (effective_hub_id,)
+                (effective_hub_id,),
             )
             incoming_donations = cur.fetchall()
 
-            # Task D4: Fetch planned outgoing allocations from this hub awaiting dispatch
             cur.execute(
                 """
                 SELECT a.allocation_id, a.run_id, a.camp_id, a.item_id, a.qty,
@@ -160,15 +188,14 @@ async def get_stock(
                 WHERE a.hub_id = %s AND a.status = 'planned'
                 ORDER BY a.created_at ASC, a.allocation_id ASC;
                 """,
-                (effective_hub_id,)
+                (effective_hub_id,),
             )
             planned_allocations = cur.fetchall()
 
-            # Fetch recent stock movements logbook (audit trail)
             cur.execute(
                 """
                 SELECT sm.movement_id, sm.hub_id, sm.item_id, sm.change_qty,
-                       sm.reason, sm.donation_id, sm.allocation_id, sm.created_at,
+                       sm.reason, sm.donation_id, sm.allocation_id, sm.transfer_id, sm.created_at,
                        i.name AS item_name, i.item_code, i.unit,
                        COALESCE(u.username, 'System') AS user_name
                 FROM stock_movements sm
@@ -178,10 +205,9 @@ async def get_stock(
                 ORDER BY sm.created_at DESC
                 LIMIT 20;
                 """,
-                (effective_hub_id,)
+                (effective_hub_id,),
             )
             recent_movements = cur.fetchall()
-
     finally:
         conn.close()
 
@@ -197,6 +223,7 @@ async def get_stock(
             "all_hubs": all_hubs,
             "stock_items": stock_items,
             "all_items": all_items,
+            "hub_requirements": hub_requirements,
             "incoming_donations": incoming_donations,
             "planned_allocations": planned_allocations,
             "recent_movements": recent_movements,
@@ -217,11 +244,7 @@ async def adjust_stock(
     reason: str = Form(...),
     user: Dict[str, Any] = Depends(require_role("admin", "hub_coordinator")),
 ):
-    """
-    Manually adjust stock quantity with a mandatory explanation reason.
-    ACID rule: Updates stock table and logs stock_movements entry within ONE transaction.
-    Stock can never go negative.
-    """
+    """Manually adjust stock on an active disaster hub with audit entry."""
     role = user.get("role")
     user_hub_id = user.get("hub_id")
     user_id = user.get("user_id")
@@ -234,32 +257,25 @@ async def adjust_stock(
 
     cleaned_reason = reason.strip()
     if not cleaned_reason:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="A descriptive reason is mandatory for manual stock adjustments.",
-        )
-
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A descriptive reason is mandatory.")
     if change_qty == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="change_qty cannot be zero.",
-        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="change_qty cannot be zero.")
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # Lock the stock row to prevent race conditions
+            cur.execute("SELECT hub_id, status FROM disaster_hubs WHERE hub_id = %s;", (hub_id,))
+            hub_row = cur.fetchone()
+            if not hub_row:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Hub #{hub_id} not found.")
+            if hub_row["status"] != "active":
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Hub #{hub_id} is closed and cannot accept stock adjustments.")
+
             cur.execute(
-                """
-                SELECT qty_available
-                FROM stock
-                WHERE hub_id = %s AND item_id = %s
-                FOR UPDATE;
-                """,
-                (hub_id, item_id)
+                "SELECT qty_available FROM stock WHERE hub_id = %s AND item_id = %s FOR UPDATE;",
+                (hub_id, item_id),
             )
             row = cur.fetchone()
-
             current_qty = row["qty_available"] if row else 0
             new_qty = current_qty + change_qty
 
@@ -267,13 +283,9 @@ async def adjust_stock(
                 conn.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        f"Adjustment refused: stock cannot become negative. "
-                        f"Current available: {current_qty}, requested change: {change_qty}."
-                    ),
+                    detail=f"Adjustment refused: stock cannot become negative (available {current_qty}, change {change_qty}).",
                 )
 
-            # Update or insert into stock table
             cur.execute(
                 """
                 INSERT INTO stock (hub_id, item_id, qty_available, updated_at)
@@ -281,36 +293,27 @@ async def adjust_stock(
                 ON CONFLICT (hub_id, item_id)
                 DO UPDATE SET qty_available = %s, updated_at = now();
                 """,
-                (hub_id, item_id, new_qty, new_qty)
+                (hub_id, item_id, new_qty, new_qty),
             )
 
-            # Record audit row in stock_movements (manual adjustment: both FKs NULL)
             cur.execute(
                 """
-                INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, created_by, created_at)
-                VALUES (%s, %s, %s, 'manual_adjustment', NULL, NULL, %s, now());
+                INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, transfer_id, created_by, created_at)
+                VALUES (%s, %s, %s, 'manual_adjustment', NULL, NULL, NULL, %s, now());
                 """,
-                (hub_id, item_id, change_qty, user_id)
+                (hub_id, item_id, change_qty, user_id),
             )
-
         conn.commit()
     except HTTPException:
         raise
     except Exception as exc:
         conn.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record stock adjustment: {exc}",
-        )
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to adjust stock: {exc}")
     finally:
         conn.close()
 
     if "application/json" in request.headers.get("accept", ""):
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={"status": "ok", "hub_id": hub_id, "item_id": item_id, "new_qty": new_qty},
-        )
-
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ok", "hub_id": hub_id, "item_id": item_id, "new_qty": new_qty})
     return RedirectResponse(url=f"/stock?hub_id={hub_id}", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -321,14 +324,8 @@ async def receive_donation(
     user: Dict[str, Any] = Depends(require_role("admin", "hub_coordinator")),
 ):
     """
-    Task D3: Hub Coordinator confirms arrival of a donation.
-    - Only the coordinator of the assigned hub (or admin) can receive.
-    - Donation status must be 'hub_assigned'.
-    - In ONE transaction:
-        1. Add item quantities to hub stock.
-        2. Write stock_movements audit records (reason 'donation_received').
-        3. Set donation status to 'received' and received_at = now().
-    - Idempotent: A second click on an already received donation does not double-add.
+    Confirm arrival of a hub-targeted donation (urgent or surplus).
+    Rejects inactive hubs, expired pledges, and expired perishables; records stock_batches.
     """
     donation_id = id
     role = user.get("role")
@@ -338,68 +335,67 @@ async def receive_donation(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # Lock donation row
             cur.execute(
                 """
-                SELECT donation_id, status, assigned_hub_id
-                FROM donations
-                WHERE donation_id = %s
-                FOR UPDATE;
+                SELECT d.donation_id, d.status, d.destination_type, d.assigned_hub_id, d.expires_at,
+                       dh.status AS hub_status
+                FROM donations d
+                LEFT JOIN disaster_hubs dh ON d.assigned_hub_id = dh.hub_id
+                WHERE d.donation_id = %s
+                FOR UPDATE OF d;
                 """,
-                (donation_id,)
+                (donation_id,),
             )
             donation = cur.fetchone()
-
             if not donation:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Donation #{donation_id} not found.",
-                )
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Donation #{donation_id} not found.")
 
             assigned_hub_id = donation["assigned_hub_id"]
+            if donation["destination_type"] != "hub" or not assigned_hub_id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Donation is not assigned to a hub.")
 
-            # Role verification
             if role == "hub_coordinator" and user_hub_id != assigned_hub_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Forbidden: You can only receive donations assigned to Hub #{user_hub_id}.",
-                )
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Forbidden: You can only receive donations for Hub #{user_hub_id}.")
 
-            # Idempotency check: if already received, return gracefully without adding stock
+            if donation["hub_status"] != "active":
+                conn.rollback()
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Hub #{assigned_hub_id} is closed and cannot receive stock.")
+
             if donation["status"] == "received":
                 conn.rollback()
-                return RedirectResponse(
-                    url=f"/stock?hub_id={assigned_hub_id}",
-                    status_code=status.HTTP_303_SEE_OTHER,
-                )
+                return RedirectResponse(url=f"/stock?hub_id={assigned_hub_id}", status_code=status.HTTP_303_SEE_OTHER)
 
-            if donation["status"] != "hub_assigned":
+            if donation["status"] not in ("pledged", "hub_assigned"):
                 conn.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        f"Donation #{donation_id} cannot be received: "
-                        f"status must be 'hub_assigned', but current status is '{donation['status']}'."
-                    ),
+                    detail=f"Donation #{donation_id} cannot be received in status '{donation['status']}'.",
                 )
 
-            # Fetch donation item lines
             cur.execute(
                 """
-                SELECT item_id, qty
-                FROM donation_items
-                WHERE donation_id = %s;
+                SELECT di.item_id, di.qty, di.expiry_date, i.name, i.perishable,
+                       (di.expiry_date IS NOT NULL AND di.expiry_date < CURRENT_DATE) AS is_expired
+                FROM donation_items di
+                JOIN items i ON di.item_id = i.item_id
+                WHERE di.donation_id = %s;
                 """,
-                (donation_id,)
+                (donation_id,),
             )
             items = cur.fetchall()
 
-            # Atomic updates for all items
+            for it in items:
+                if it["perishable"] in ("Yes", "Semi") and it["is_expired"]:
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Cannot receive expired perishable item '{it['name']}' (expiry {it['expiry_date']}).",
+                    )
+
             for it in items:
                 item_id = it["item_id"]
                 qty = it["qty"]
 
-                # 1. Increment hub stock
                 cur.execute(
                     """
                     INSERT INTO stock (hub_id, item_id, qty_available, updated_at)
@@ -407,47 +403,43 @@ async def receive_donation(
                     ON CONFLICT (hub_id, item_id)
                     DO UPDATE SET qty_available = stock.qty_available + %s, updated_at = now();
                     """,
-                    (assigned_hub_id, item_id, qty, qty)
+                    (assigned_hub_id, item_id, qty, qty),
                 )
 
-                # 2. Add stock_movement audit row (explicit donation_id FK)
                 cur.execute(
                     """
-                    INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, created_by, created_at)
-                    VALUES (%s, %s, %s, 'donation_received', %s, NULL, %s, now());
+                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date, received_at)
+                    VALUES (%s, %s, %s, %s, %s, now());
                     """,
-                    (assigned_hub_id, item_id, qty, donation_id, user_id)
+                    (assigned_hub_id, item_id, donation_id, qty, it["expiry_date"]),
                 )
 
-            # 3. Mark donation received
+                cur.execute(
+                    """
+                    INSERT INTO stock_movements (hub_id, item_id, change_qty, reason, donation_id, allocation_id, transfer_id, created_by, created_at)
+                    VALUES (%s, %s, %s, 'donation_received', %s, NULL, NULL, %s, now());
+                    """,
+                    (assigned_hub_id, item_id, qty, donation_id, user_id),
+                )
+
             cur.execute(
                 """
                 UPDATE donations
-                SET status = 'received', received_at = now()
+                SET status = 'received', received_at = now(), received_by = %s
                 WHERE donation_id = %s;
                 """,
-                (donation_id,)
+                (user_id, donation_id),
             )
-
         conn.commit()
     except HTTPException:
         raise
     except Exception as exc:
         conn.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error receiving donation #{donation_id}: {exc}",
-        )
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Error receiving donation #{donation_id}: {exc}")
     finally:
         conn.close()
 
     if "application/json" in request.headers.get("accept", ""):
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={"status": "received", "donation_id": donation_id, "hub_id": assigned_hub_id},
-        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "received", "donation_id": donation_id, "hub_id": assigned_hub_id})
 
-    return RedirectResponse(
-        url=f"/stock?hub_id={assigned_hub_id}",
-        status_code=status.HTTP_303_SEE_OTHER,
-    )
+    return RedirectResponse(url=f"/stock?hub_id={assigned_hub_id}&received={donation_id}", status_code=status.HTTP_303_SEE_OTHER)

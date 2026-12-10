@@ -11,9 +11,10 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from deps import require_role
 
 router = APIRouter()
 
@@ -192,3 +193,83 @@ async def list_items(
             "sel_emergency": emergency_only or "",
         },
     )
+
+
+@router.post("/items")
+async def create_item(
+    request: Request,
+    item_code: str = Form(...),
+    name: str = Form(...),
+    group_code: str = Form(...),
+    unit: str = Form(...),
+    item_type: str = Form("Consumable"),
+    perishable: str = Form("No"),
+    requires_approval: str = Form("No"),
+    emergency_eligible: bool = Form(False),
+    notes: Optional[str] = Form(None),
+    user: dict = Depends(require_role("admin")),
+):
+    """Create a catalog item in PostgreSQL (admin only)."""
+    from database import get_conn
+    clean_code = item_code.strip().upper()
+    clean_name = name.strip()
+    clean_group = group_code.strip().upper()
+    clean_unit = unit.strip()
+    if not clean_code or not clean_name or not clean_unit:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="item_code, name, and unit are required.")
+    if clean_group not in ALL_GROUP_CODES:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Invalid group_code '{clean_group}'.")
+
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO items (
+                    item_code, name, group_code, unit, item_type,
+                    perishable, requires_approval, emergency_eligible, notes, active
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
+                RETURNING item_id;
+                """,
+                (clean_code, clean_name, clean_group, clean_unit, item_type, perishable, requires_approval, emergency_eligible, notes),
+            )
+            item_id = cur.fetchone()[0]
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Failed to create item: {exc}")
+    finally:
+        conn.close()
+
+    if "application/json" in request.headers.get("accept", ""):
+        return JSONResponse(status_code=status.HTTP_201_CREATED, content={"item_id": item_id, "item_code": clean_code})
+    return RedirectResponse(url="/items", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.put("/items/{item_id}")
+async def update_item(
+    item_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin")),
+):
+    """Update catalog item attributes (admin only)."""
+    from database import get_conn
+    payload = await request.json()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT item_id FROM items WHERE item_id = %s;", (item_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Item #{item_id} not found.")
+            allowed = {"name", "unit", "item_type", "perishable", "requires_approval", "emergency_eligible", "notes", "active"}
+            updates = [(k, v) for k, v in payload.items() if k in allowed]
+            if not updates:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No valid fields supplied.")
+            set_clause = ", ".join(f"{k} = %s" for k, _ in updates)
+            vals = [v for _, v in updates] + [item_id]
+            cur.execute(f"UPDATE items SET {set_clause} WHERE item_id = %s;", tuple(vals))
+        conn.commit()
+    finally:
+        conn.close()
+
+    return JSONResponse(content={"status": "updated", "item_id": item_id})

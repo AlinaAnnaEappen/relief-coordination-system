@@ -35,6 +35,8 @@ import asyncio
 from routers.camps_router import (
     _validate_and_save_camp_update,
     get_camp_allocations,
+    close_camp_for_disaster,
+    confirm_direct_camp_donation,
 )
 
 
@@ -73,7 +75,7 @@ class TestCampUpdates(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.side_effect = [sample_camp, {**sample_camp, "occupancy": 250}]
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "username": "officer1"}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "username": "officer1"}
         input_data = {
             "occupancy": "250",
             "children_count": "50",
@@ -92,9 +94,9 @@ class TestCampUpdates(unittest.TestCase):
 
         self.assertEqual(errors, [])
         self.assertIsNotNone(updated_camp)
-        # Verify both camps update and camp_daily_updates history insert were executed
+        # Verify disaster_camps upsert and disaster-scoped camp_daily_updates insert were executed
         executed_queries = [c[0][0] for c in mock_cur.execute.call_args_list]
-        self.assertTrue(any("UPDATE camps" in q for q in executed_queries))
+        self.assertTrue(any("INSERT INTO disaster_camps" in q for q in executed_queries))
         self.assertTrue(any("INSERT INTO camp_daily_updates" in q for q in executed_queries))
         self.assertTrue(mock_conn.commit.called)
 
@@ -108,7 +110,7 @@ class TestCampUpdates(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = sample_camp
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "username": "officer1"}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "username": "officer1"}
         input_data = {
             "occupancy": "600",
             "children_count": "40",
@@ -163,7 +165,7 @@ class TestCampUpdates(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = sample_camp
 
-        admin_user = {"role": "admin", "username": "admin1"}
+        admin_user = {"role": "admin", "disaster_id": 1, "username": "admin1"}
         input_data = {
             "occupancy": "50",
             "children_count": "60",  # Greater than occupancy (50)
@@ -193,7 +195,7 @@ class TestCampUpdates(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = sample_camp
 
-        admin_user = {"role": "admin", "username": "admin1"}
+        admin_user = {"role": "admin", "disaster_id": 1, "username": "admin1"}
         input_data = {
             "occupancy": "100",
             "children_count": "20",
@@ -224,7 +226,7 @@ class TestCampUpdates(unittest.TestCase):
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.side_effect = [sample_camp, sample_camp]
 
-        officer_user = {"role": "camp_officer", "camp_id": 1, "username": "officer1"}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "username": "officer1"}
         input_data = {
             "name": "Tampered Name",
             "status": "closed",
@@ -245,13 +247,55 @@ class TestCampUpdates(unittest.TestCase):
         )
 
         self.assertEqual(errors, [])
-        # Check SQL executed in cur.execute (UPDATE camps query)
+        # Officer update must NOT execute UPDATE camps (admin metadata is ignored)
         executed_queries = [c[0][0] for c in mock_cur.execute.call_args_list]
-        update_query = next(q for q in executed_queries if "UPDATE camps" in q)
-        # Query for officer must NOT update name, district_id, or status
-        self.assertNotIn("name = %s", update_query)
-        self.assertNotIn("district_id = %s", update_query)
-        self.assertNotIn("status = %s", update_query)
+        self.assertFalse(any("UPDATE camps" in q for q in executed_queries))
+        self.assertTrue(any("INSERT INTO disaster_camps" in q for q in executed_queries))
+
+    @patch("routers.camps_router.get_conn")
+    def test_close_camp_cancels_requests_pledges_and_refunds_planned_allocations(self, mock_get_conn):
+        """Closing a camp cancels open requests/pledges and refunds planned allocations to hub stock."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.return_value = {"camp_id": 1, "status": "open"}
+        mock_cur.fetchall.return_value = [
+            {"allocation_id": 7, "hub_id": 1, "item_id": 2, "qty": 25, "request_item_id": 9}
+        ]
+
+        admin_user = {"role": "admin", "user_id": 1, "disaster_id": 1}
+        dummy_req = MagicMock()
+        dummy_req.headers = {"accept": "application/json"}
+        res = asyncio.run(close_camp_for_disaster(camp_id=1, request=dummy_req, user=admin_user))
+        self.assertEqual(res.status_code, 200)
+        queries = [c[0][0] for c in mock_cur.execute.call_args_list]
+        self.assertTrue(any("allocation_cancel_refund" in q for q in queries))
+        self.assertTrue(any("UPDATE requests" in q and "cancelled" in q for q in queries))
+        self.assertTrue(any("UPDATE donations" in q and "cancelled" in q for q in queries))
+        self.assertTrue(mock_conn.commit.called)
+
+    @patch("routers.camps_router.get_conn")
+    def test_officer_confirms_direct_camp_donation(self, mock_get_conn):
+        """Camp officer confirms receipt of pledged direct-to-camp donation atomically."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.side_effect = [
+            {"donation_id": 5, "disaster_id": 1, "destination_type": "camp", "assigned_camp_id": 1, "status": "pledged", "expires_at": None},
+            {"request_id": 12},
+        ]
+        mock_cur.fetchall.side_effect = [
+            [{"item_id": 2, "request_item_id": 10, "qty": 15}],
+            [{"qty_requested": 15, "qty_allocated": 15}],
+        ]
+        officer_user = {"role": "camp_officer", "user_id": 2, "camp_id": 1, "disaster_id": 1}
+        dummy_req = MagicMock()
+        dummy_req.headers = {"accept": "application/json"}
+        res = asyncio.run(confirm_direct_camp_donation(camp_id=1, donation_id=5, request=dummy_req, user=officer_user))
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(mock_conn.commit.called)
 
 
 class TestCampAllocations(unittest.TestCase):
@@ -300,7 +344,7 @@ class TestCampAllocations(unittest.TestCase):
         mock_cur.fetchone.return_value = self._get_sample_camp(1)
         mock_cur.fetchall.return_value = self._get_sample_allocations()
 
-        officer_user = {"role": "camp_officer", "camp_id": 1}
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1}
         dummy_req = MagicMock()
 
         res = asyncio.run(
@@ -331,7 +375,7 @@ class TestCampAllocations(unittest.TestCase):
         mock_cur.fetchone.return_value = self._get_sample_camp(2)
         mock_cur.fetchall.return_value = []
 
-        admin_user = {"role": "admin", "camp_id": None}
+        admin_user = {"role": "admin", "camp_id": None, "disaster_id": 1}
         dummy_req = MagicMock()
 
         res = asyncio.run(
