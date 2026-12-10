@@ -2,14 +2,23 @@
 
 > **Project Goal:** Turn our normalized Phase 1 database into a working, disaster-scoped decision-support platform that predicts camp demand, automates 6 AM draft requisitions, fairly allocates & transfers relief supplies across temporary government-office hubs, allows donors to pledge to any open camp or active hub (including surplus & perishables with safe expiry), and verifies physical deliveries via phone QR scanning over HTTPS.
 >
-> **Baseline Completed (10 Dec 2026 Audit & Schema Sync):**
-> The Day 1 prerequisite/audit fixes across **all 4 members** (`migrations/003_multi_disaster_and_rules.sql`, updated `schema.sql`, `deps.py`, `config.py`, `allocation_engine.py`, `hubs_router.py`, `stock_router.py`, `allocation_router.py`, `camps_router.py`, `requests_router.py`, `items_router.py`, `priority_router.py`, `seed/load_seed.py`, and **54 passing unit tests**) are **already implemented**.
-> - **After `git pull`, every member MUST run once:** `python migrations/run_migration.py` (non-destructive; keeps all 6,377 camps & 222 stock rows).
-> - **`DEV_BYPASS_LOGIN` stays `true` by default in `config.py` until Member A merges `auth_router.py` (`/auth/login`) on Day 4** so teammates are not locked out with HTTP `401` while developing.
-> - **Timeline Summary:**
-> - **10 Dec – 22 Dec 2026 (13 working days):** Multi-disaster schema migration, temporary assignments, auth/OTP, phone-first UI, donor/perishable flows, rule-based transfers, and fair priority-weighted allocation.
+> ### Already Completed Baseline (Commit `77ff76e` — 10 Dec 2026 Audit & Schema Sync)
+> All prerequisite audit fixes across all 4 members are **already implemented, tested (`54 tests — OK`), and pushed to `origin/main` (`77ff76e`)**. Do **NOT** re-do them:
+> - **Member A done:** Non-destructive `migrations/003_multi_disaster_and_rules.sql`, updated `schema.sql`, `config.py`, `deps.py` (cookie holds `{user_id, username, role}` only; temporary camp/hub resolved from DB), and `tests/test_normalization.py`.
+> - **Member B done:** `disaster_camps` & `camp_daily_updates(disaster_id, ...)` in `camps_router.py` / `requests_router.py`, `/camps/{id}/open` & `/camps/{id}/close` (transactional cleanup), `/camps/{camp_id}/donations/{donation_id}/receive`, admin `POST/PUT /items`, same-day duplicate guard, `pending_approval` flags, and admin `emergency_override_approved`.
+> - **Member C done:** `priority_router.py` disaster-scoped + `require_role("admin")`, `seed/load_seed.py` updated for `003` tables, `README.md` aligned.
+> - **Member D done:** `offices` & `disaster_hubs` (`/offices`, `/hubs/activate`, `/hubs/{id}/deactivate`), active-hub stock/receipt guards, perishable `stock_batches` + FEFO deduction, calculated `hub_req`, `allocation_engine.py` emergencies-first capped fair proportional split + Rules 3/4/5 + `FOR UPDATE` row locks, and updated `test_allocation.py`.
+>
+> **Mandatory 5-Minute Teammate Setup After Pulling `origin/main`:**
+> 1. `git -c http.sslBackend=openssl pull origin main`
+> 2. `python migrations/run_migration.py` *(applies `003` non-destructively; keeps all 6,377 camps & 222 stock rows)*
+> 3. `python -m unittest discover -s tests` *(confirm **54 passing tests** before branching)*
+> *(Note: `DEV_BYPASS_LOGIN` temporarily stays `true` in `config.py` until Member A merges `auth_router.py` `/auth/login` on Day 3 so no teammate is locked out with `401` while coding.)*
+>
+> **Timeline Summary:**
+> - **10 Dec – 22 Dec 2026 (13 working days):** Auth/OTP, Phone-first UI (`base.html` + template restyling), Donor/Perishable flows, Rule-based Hub Transfers, 6 AM Sphere Automation, QRF Demand Forecasting (`quantile-forest`), Anomaly Triage, QR Delivery API & Scanner UI, Admin Dashboard + Leaflet Map, and live phone HTTPS verification.
 > - **23 Dec – 27 Dec 2026 (5 days):** **CHRISTMAS LEAVE — NO TASKS SCHEDULED.**
-> - **28 Dec 2026 – 8 Jan 2027 (12 working days):** 6 AM Sphere automation, QRF demand forecasting (`quantile-forest`), anomaly triage, `jsQR` phone delivery + HTTPS tunnel, admin dashboard + Leaflet map, and 1-command Disaster Demo Mode. **All features freeze on 8 Jan 2027.**
+> - **28 Dec 2026 – 8 Jan 2027 (12 working days):** Multi-disaster switching, reachability blocks UI, Disaster Demo Mode (`--reset`), expanded E2E testing, PuLP stretch decision gate (Day 21), edge-case sweeps, and **Feature Freeze on 8 Jan 2027**.
 > - **9 Jan – 12 Jan 2027 (4 working days):** Full integration testing, edge-case hardening, concurrency/QR/HTTPS phone bug fixing.
 > - **13 Jan – 14 Jan 2027 (2 working days):** Final documentation, viva/demo script, and end-to-end laptop + phone rehearsals.
 > - **15 Jan 2027:** **Final Submission.**
@@ -19,7 +28,7 @@
 ## 0. Feasibility & Scope Check
 
 * **Can all requested features fit in 10 Dec 2026 – 15 Jan 2027?**
-  **Yes — 25 feature days + 4 test/fix days + 2 doc/rehearsal days (32 working days total) is realistic**, because Task 1 normalization (`001`, `002`), the 6,377 authentic Kerala shelters, the 196-item catalog, and 47 passing unit tests are already done.
+  **Yes — 25 feature days + 4 test/fix days + 2 doc/rehearsal days (32 working days total) is realistic**, because normalization (`001`–`003`), the 6,377 authentic Kerala shelters, the 196-item catalog, and **54 passing unit tests** are already done.
 * **Hard conditions for this to fit:**
   1. **Rule-based hub-to-hub transfers are built now; PuLP LP optimization stays strictly a STRETCH goal** (only attempted if all 8 Jan features finish early).
   2. **Offline PWA sync remains out of scope** (already removed).
@@ -41,678 +50,576 @@
 
 ---
 
-### DAY 1 — Thursday, 10 Dec 2026 (Audit Fixes & Multi-Disaster Migration Design)
-
-#### Member A — `a-p2-migration`
-* **Tasks:** Draft and verify non-destructive `migrations/003_multi_disaster_and_rules.sql` covering `disasters`, `disaster_camps`, `offices`, `disaster_hubs`, 3 temporary assignment tables, `otp_tokens`, `hub_transfers`, `donations` camp/hub/expiry columns, and `stock_batches`.
-* **Exact Files:** `migrations/003_multi_disaster_and_rules.sql`, `schema.sql`
-* **Step-by-step:**
-  1. Checkout `a-p2-migration` from `main`.
-  2. Create `disasters` (`disaster_id`, `name`, `disaster_type`, `status`, `started_at`, `ended_at`).
-  3. Create `disaster_camps` (`disaster_id`, `camp_id`, `status`, operational snapshot fields moved/mirrored from `camps`, `last_supply_at`, `UNIQUE(disaster_id, camp_id)`).
-  4. Create `offices` and populate from existing `hubs`; rename `hubs` -> `disaster_hubs` preserving `hub_id` 1..3 so all 222 `stock` rows stay intact.
-  5. Create `camp_hub_assignments`, `camp_officer_assignments`, `hub_coordinator_assignments` with `assigned_from`, `assigned_to` (`UNIQUE ... WHERE assigned_to IS NULL`).
-  6. Backfill `disaster_id = 1` for existing `requests`, `donations`, `priority_runs`, `allocation_runs`, and `camp_daily_updates`, and backfill `officer1`/`hub1` assignments before dropping `users.camp_id` and `users.hub_id`.
-  7. Add `donations` (`destination_type`, `assigned_camp_id`, `expires_at`, `received_by`, single-destination `CHECK`), `donation_items.request_item_id`, `donation_items.expiry_date`, `stock_batches`, `hub_transfers`, `stock_movements.transfer_id`, and `otp_tokens`.
-* **Dependencies:** None (unblocks everyone).
-* **Branch & Commit:** `git checkout -b a-p2-migration` -> `git commit -m "A: add 003 multi-disaster and temporary assignment migration"`
-* **Tests & Edge Cases:** Run `python migrations/run_migration.py` twice (idempotency); verify `camps = 6377`, `stock = 222`, `requests = 6`, `allocations = 3`.
-* **Done When:** Migration runs twice with zero errors and zero lost rows; `schema.sql` matches `003`.
-
-#### Member B — `b-p2-disaster-camps`
-* **Tasks:** Audit and prepare `camps_router.py` and `requests_router.py` updates for `disaster_camps` and temporary `camp_officer_assignments`.
-* **Exact Files:** `routers/camps_router.py`, `routers/requests_router.py`
-* **Step-by-step:**
-  1. Checkout `b-p2-disaster-camps` from `main`.
-  2. List every query reading `camps.status`, `camps.occupancy`, and `camps.last_supply_at` and map it to `disaster_camps` for the active `disaster_id`.
-  3. Design `POST /camps/{id}/open` and `POST /camps/{id}/close` (admin opens/closes a permanent shelter for the active disaster; closing cancels open requests cleanly).
-* **Dependencies:** Waits for A's `003` table names.
-* **Branch & Commit:** `git checkout -b b-p2-disaster-camps` -> `git commit -m "B: prepare disaster_camps and camp close helper design"`
-* **Tests & Edge Cases:** Draft test cases for closing a camp with open requests in `tests/test_camps.py`.
-* **Done When:** Query map and helper signatures align 100% with A's `003` schema.
-
-#### Member C — `c-p2-priority-disaster`
-* **Tasks:** Update `priority_router.py` and `seed/load_seed.py` design for `disaster_id` and `disaster_camps`.
-* **Exact Files:** `routers/priority_router.py`, `seed/load_seed.py`
-* **Step-by-step:**
-  1. Checkout `c-p2-priority-disaster` from `main`.
-  2. Update `priority_router.py` SQL draft to pull operational snapshot fields (`occupancy`, `children_count`, ..., `last_supply_at`) from `disaster_camps` joined to `camps` where `dc.status = 'open'` and `d.status = 'active'`.
-  3. Update `load_seed.py` to seed `disaster_id = 1`, `offices`, `disaster_hubs`, and `disaster_camps` (Camps 1–6 open).
-* **Dependencies:** Waits for A's `003` migration.
-* **Branch & Commit:** `git checkout -b c-p2-priority-disaster` -> `git commit -m "C: align priority SQL and seed loader plan with disaster_camps"`
-* **Tests & Edge Cases:** Ensure `engines/priority_engine.py` pure math remains unchanged and all 5 tests in `test_priority.py` pass.
-* **Done When:** `python -m unittest tests/test_priority.py` passes and SQL queries match `003`.
-
-#### Member D — `d-p2-offices-hubs`
-* **Tasks:** Prepare `hubs_router.py` and `stock_router.py` updates for `offices` + `disaster_hubs` + `stock_batches`.
-* **Exact Files:** `routers/hubs_router.py`, `routers/stock_router.py`
-* **Step-by-step:**
-  1. Checkout `d-p2-offices-hubs` from `main`.
-  2. Map `GET /hubs` to query `disaster_hubs JOIN offices JOIN districts` for the active disaster.
-  3. Design `POST /offices` (create any government office) and `POST /hubs/activate` (activate an office as a hub for a disaster).
-  4. Design `POST /stock/adjust` and `POST /hub/donations/{id}/receive` checks requiring `disaster_hubs.status = 'active'`.
-* **Dependencies:** Waits for A's `003` migration.
-* **Branch & Commit:** `git checkout -b d-p2-offices-hubs` -> `git commit -m "D: prepare offices and disaster_hubs router refactor"`
-* **Tests & Edge Cases:** Inactive hub stock/donation receipt rejection cases listed for `test_allocation.py`.
-* **Done When:** Draft routes and SQL match `003` with zero conflict with A/B/C.
-
----
-
-### DAY 2 — Friday, 11 Dec 2026 (Complete Migration `003` & Merge Schema Foundation)
-
-#### Member A — `a-p2-migration`
-* **Tasks:** Refactor `deps.py` to remove `camp_id`/`hub_id` from cookies and resolve active disaster assignments from PostgreSQL; add `tests/test_normalization.py` checks for `003`; merge `a-p2-migration` -> `main`.
-* **Exact Files:** `deps.py`, `config.py`, `tests/test_normalization.py`
-* **Step-by-step:**
-  1. Update `deps.py` so `session_user` stores only `{user_id, username, role}` via `URLSafeTimedSerializer` (expiry `max_age=28800`).
-  2. In `get_current_user()`, query `users.active`, active `disaster_id`, `camp_officer_assignments`, and `hub_coordinator_assignments` (`assigned_to IS NULL` and within `[assigned_from, assigned_to]`).
-  3. Add `SAW_WEIGHTS`, `TIME_CAP_HOURS`, `PLEDGE_EXPIRY_HOURS = 24`, `INACTIVITY_THRESHOLD_DAYS = 2`, `SAFE_PERISHABLE_MIN_DAYS = 2` to `config.py`.
-  4. Update `tests/test_normalization.py` for `disasters`, `offices`, `disaster_hubs`, `disaster_camps`, and `users` without `camp_id`/`hub_id`.
-* **Dependencies:** Unblocks B, C, D immediately upon merge to `main`.
-* **Branch & Commit:** `git commit -m "A: resolve disaster assignments from DB in deps and update test_normalization"` -> merge `a-p2-migration` into `main` -> `python -m unittest discover -s tests`.
-* **Tests & Edge Cases:** Session expiry (`BadSignature`/`SignatureExpired`), deactivated user rejected (`401`), ended temporary assignment yields `camp_id=None`.
-* **Done When:** All tests pass on `main` and live DB has `003` applied with 6,377 camps + 222 stock rows intact.
-
-#### Member B — `b-p2-disaster-camps`
-* **Tasks:** Pull `main` (`003` + `deps.py`) and update `camps_router.py` and `requests_router.py` to use `disaster_camps`, `camp_hub_assignments` visibility, and `disaster_id`.
-* **Exact Files:** `routers/camps_router.py`, `routers/requests_router.py`, `tests/test_camps.py`
-* **Step-by-step:**
-  1. `git merge main` into `b-p2-disaster-camps`.
-  2. Update `camps_router.py` so `GET /camps`, `GET /camps/{id}`, `GET/POST /camps/{id}/update`, and `PUT /camps/{id}` read/write `disaster_camps` for the active disaster and write `camp_daily_updates(disaster_id, camp_id, update_date, ...)`.
-  3. Require authenticated user (`Depends(require_role("admin", "camp_officer"))`) instead of bare `get_current_user` so unauthenticated calls return `401` instead of `500`.
-  4. Update `requests_router.py` (`_validate_and_save_request`) to check `disaster_camps.status = 'open'` and store `requests.disaster_id`.
-* **Dependencies:** Needs A's merge on `main`.
-* **Branch & Commit:** `git commit -m "B: wire camps and requests routers to disaster_camps and active disaster"`
-* **Tests & Edge Cases:** Unauthenticated request returns `401`; closed/unopened camp in current disaster rejects requests; `occupancy > capacity` rejected.
-* **Done When:** `test_camps.py` and `test_requests.py` pass with mocked/live DB.
-
-#### Member C — `c-p2-priority-disaster`
-* **Tasks:** Pull `main`, update `priority_router.py` and `seed/load_seed.py` for `003` tables, remove dev bypass fallback from `priority_router.py`.
-* **Exact Files:** `routers/priority_router.py`, `seed/load_seed.py`, `tests/test_flow.py`
-* **Step-by-step:**
-  1. `git merge main` into `c-p2-priority-disaster`.
-  2. Update `priority_router.py` to import `require_role("admin")` directly from `deps` and save `priority_runs.disaster_id`.
-  3. Update `priority_router.py` SQL to join `disaster_camps` (`WHERE dc.disaster_id = %s AND dc.status = 'open'`).
-  4. Update `seed/load_seed.py` to seed `disasters`, `offices`, `disaster_hubs`, `disaster_camps`, and `camp_hub_assignments` (Camps 1–6 assigned cleanly).
-* **Dependencies:** Needs A's merge on `main`.
-* **Branch & Commit:** `git commit -m "C: update priority_router and load_seed for multi-disaster schema"`
-* **Tests & Edge Cases:** `POST /priority/run` returns 404 cleanly if zero camps are open in a disaster; `test_flow.py` passes.
-* **Done When:** `python seed/load_seed.py --validate` and `test_priority.py` + `test_flow.py` pass.
-
-#### Member D — `d-p2-offices-hubs`
-* **Tasks:** Pull `main`, implement `offices` + `disaster_hubs` endpoints in `hubs_router.py`, and enforce active hub checks in `stock_router.py`.
-* **Exact Files:** `routers/hubs_router.py`, `routers/stock_router.py`, `templates/office_list.html`, `templates/hub_list.html`
-* **Step-by-step:**
-  1. `git merge main` into `d-p2-offices-hubs`.
-  2. Add `GET /offices` and `POST /offices` (register any government office with `office_type`, `district`, `lat`, `lon`).
-  3. Update `GET /hubs` to show `disaster_hubs JOIN offices JOIN districts` for active disaster, plus `POST /hubs/activate` (activate office as hub for disaster) and `POST /hubs/{hub_id}/deactivate`.
-  4. Update `stock_router.py` to reject adjustments or donation receipts on `'closed'`/`inactive` hubs (`400 Bad Request`).
-* **Dependencies:** Needs A's merge on `main`.
-* **Branch & Commit:** `git commit -m "D: implement offices registry, disaster_hubs activation, and active-hub stock guards"`
-* **Tests & Edge Cases:** Activating the same office twice in one disaster is prevented (`UNIQUE(disaster_id, office_id)`); adjusting stock on a closed hub returns `400`.
-* **Done When:** Admin can create an office, activate it as a hub, and `test_allocation.py` passes.
-
----
-
-### DAY 3 — Saturday, 12 Dec 2026 (Part 1 Schema Integration & Disasters/Assignments Admin)
+### DAY 1 — Thursday, 10 Dec 2026 (Pull Sync, Disasters/Users Admin, Unlisted Queue, Sphere Norms & Transfer Engine Core)
 
 #### Member A — `a-p2-auth-otp`
-* **Tasks:** Build `POST/GET /disasters` + `/disasters/{id}/activate` and camp-to-hub / officer / coordinator assignment endpoints; create `seed/seed_users.py` with real `bcrypt` hashes.
-* **Exact Files:** `routers/auth_router.py`, `seed/seed_users.py`, `templates/admin_disasters.html`, `main.py`
+* **Tasks:** Pull `77ff76e` (`003` migration already done!), create `seed/seed_users.py` (`bcrypt` password hashes), and build admin `/admin/disasters` create/activate + temporary assignment endpoints (`/admin/camp-hub-assign`, `/admin/assign-officer`, `/admin/assign-hub-coordinator`).
+* **Exact Files:** `seed/seed_users.py`, `routers/auth_router.py`, `templates/admin_disasters.html`, `main.py`
 * **Step-by-step:**
-  1. Merge B, C, D Day-2 PRs into `main`; create `a-p2-auth-otp`.
-  2. Build `seed/seed_users.py` creating `admin1` (with real `passlib`/`bcrypt` password hash) and sample test accounts (`officer1`, `hub1`, `donor1`) + active assignments for `disaster_id = 1`.
-  3. Build admin disaster management endpoints (`GET /admin/disasters`, `POST /admin/disasters`, `POST /admin/disasters/{id}/activate`) ensuring at most one `'active'` disaster (or selectable active disaster).
-  4. Build admin assignment endpoints (`POST /admin/camp-hub-assign`, `POST /admin/assign-officer`, `POST /admin/assign-hub-coordinator`) closing previous active assignments (`assigned_to = now()`) before inserting the new one inside one transaction.
-* **Dependencies:** Integrates with B's `disaster_camps` and D's `disaster_hubs`.
-* **Branch & Commit:** `git commit -m "A: add seed_users bcrypt hashes, disaster management, and temporary assignment endpoints"`
-* **Tests & Edge Cases:** Reassigning a camp from Hub 1 to Hub 2 closes the old `camp_hub_assignments` row (`assigned_to = now()`) without deleting history.
-* **Done When:** Admin can create a disaster, assign camps to hubs, and assign/rotate officers cleanly.
+  1. `git -c http.sslBackend=openssl pull origin main` -> run `python migrations/run_migration.py` -> run `python -m unittest discover -s tests` (54 ok).
+  2. Checkout `a-p2-auth-otp` from `main`.
+  3. Build `seed/seed_users.py` creating `admin1`, `officer1`, `hub1`, `donor1` with real `bcrypt`/`passlib` hashes and seeding active temporary assignments (`camp_officer_assignments`, `hub_coordinator_assignments`) for `disaster_id = 1`.
+  4. Build `/admin/disasters` create/activate routes and assignment rotation routes closing previous active rows (`assigned_to = now()`) before inserting the new one inside one transaction.
+* **Dependencies:** Schema `003` already merged on `main`.
+* **Branch & Commit:** `git checkout -b a-p2-auth-otp` -> `git commit -m "A: add seed_users bcrypt hashes, disaster management, and temporary assignment endpoints"`
+* **Tests & Edge Cases:** Rotating an officer closes old assignment (`assigned_to = now()`) without deleting history; at most one active disaster exists (`uq_disasters_single_active`).
+* **Done When:** Admin can create/switch disasters and assign camps to hubs or rotate officers/coordinators cleanly.
 
-#### Member B — `b-p2-disaster-camps`
-* **Tasks:** Implement `POST /camps/{id}/open` & `POST /camps/{id}/close` (cancelling open requests + planned allocations cleanly on close), plus `POST /items` & `PUT /items/{id}` (admin only) and camp `occupancy <= capacity` / `subgroup <= occupancy` checks.
-* **Exact Files:** `routers/camps_router.py`, `routers/items_router.py`, `tests/test_camps.py`
-* **Step-by-step:**
-  1. In `camps_router.py`, add `POST /camps/{id}/close`: inside **one transaction**, set `disaster_camps.status = 'closed'`, cancel `'pending'`/`'partially_allocated'` requests, and cancel `'planned'` allocations (returning reserved hub stock via `stock_movements`).
-  2. Add `POST /items` and `PUT /items/{id}` in `items_router.py` guarded by `require_role("admin")` (persisting to PostgreSQL `items` referencing `item_groups`).
-  3. Add unit tests for closing a camp with open requests and admin-only item creation.
-* **Dependencies:** Coordinated with D for planned-allocation stock return on camp close.
-* **Branch & Commit:** `git commit -m "B: add camp open/close cleanup and admin DB item endpoints"`
-* **Tests & Edge Cases:** Closing a camp cancels open requests and returns planned stock; non-admin `POST /items` returns `403`.
-* **Done When:** All `test_camps.py` and `items_router` tests pass.
-
-#### Member C — `c-p2-priority-disaster`
-* **Tasks:** Audit and collect authentic published per-person quantities (Sphere Handbook 2018 / NDMA India) with exact source citations, plus synthetic history generator spec for QRF.
-* **Exact Files:** `tests/test_priority.py`, `tests/test_flow.py`
-* **Step-by-step:**
-  1. Add unit tests to `test_priority.py` verifying closed/unopened camps in a disaster are excluded, and tie-breaking (`-score, oldest_open_request_at, camp_id`) works identically.
-  2. Verify `seed/load_seed.py` populates `seed/seed_users.py` cleanly on a fresh run.
-  3. Compile verified Sphere Handbook 2018 WASH/Food standards table (drinking water 2.5–3 L/person/day, basic hygiene 2–6 L, cooking 3–6 L, 1 toilet per 50 persons short-term, etc.) and mark items without published per-person norms as `PLACEHOLDER_PENDING_DDMA` or `officer_requested`.
-* **Dependencies:** Coordinates norms table with Member B.
-* **Branch & Commit:** `git commit -m "C: add disaster-scoped priority tests and verify load_seed with seed_users"`
-* **Tests & Edge Cases:** Zero open camps in disaster; tied priority scores.
-* **Done When:** `test_priority.py` and `test_flow.py` pass; cited Sphere norms ready for Member B.
-
-#### Member D — `d-p2-offices-hubs`
-* **Tasks:** Update `engines/allocation_engine.py` (`run_allocation`) to use `disaster_camps`, `disaster_hubs`, `camp_hub_assignments`, deterministic `SELECT ... FOR UPDATE` row locks, and exclude expired/non-expired camp donor pledges.
-* **Exact Files:** `engines/allocation_engine.py`, `tests/test_allocation.py`
-* **Step-by-step:**
-  1. Read `camp_hub_assignments` (`assigned_to IS NULL`) for the active disaster.
-  2. Compute `net_needed = max(0, qty_requested - qty_allocated - active_pledged)` (where `active_pledged` comes from unexpired `'pledged'` camp donations).
-  3. Add deterministic row locks (`ORDER BY hub_id, item_id FOR UPDATE` on `stock`, and `FOR UPDATE` on `request_items`) inside `run_allocation()`.
-* **Dependencies:** Uses `camp_hub_assignments` and `donations` columns from A's `003`.
-* **Branch & Commit:** `git commit -m "D: add disaster scope, assigned-hub preference, and row locks in allocation_engine"`
-* **Tests & Edge Cases:** Simultaneous allocation test (no negative stock, no double allocation); pledged quantities skipped.
-* **Done When:** `test_allocation.py` passes with concurrency & pledge-exclusion tests.
-
----
-
-### DAY 4 — Sunday, 13 Dec 2026 (Auth, OTP Invite & Donor Self-Registration)
-
-#### Member A — `a-p2-auth-otp`
-* **Tasks:** Implement `routers/auth_router.py`: `/auth/login`, `/auth/logout`, `/auth/me`, admin invite with OTP (`/admin/users/invite`, `/auth/accept-invite`), donor self-registration with OTP (`/auth/register-donor`, `/auth/verify-otp`). Turn `DEV_BYPASS_LOGIN=false` in `.env.example` and `config.py` default.
-* **Exact Files:** `routers/auth_router.py`, `config.py`, `templates/login.html`, `templates/accept_invite.html`, `templates/register_donor.html`, `templates/admin_users.html`, `tests/test_auth.py`
-* **Step-by-step:**
-  1. Generate 6-digit OTP using `secrets.randbelow(900000) + 100000`; store `bcrypt`/SHA-256 hash in `otp_tokens` (15-min expiry, max 5 attempts).
-  2. Deliver OTP via free `smtplib` if `SMTP_HOST` is set in `.env`, **and** display it on the admin invite confirmation card / verification banner when `SMTP_HOST` is unset (zero-cost demo guarantee).
-  3. On `POST /auth/login`: verify `bcrypt` hash, check `users.active = TRUE`, set `HttpOnly`, `SameSite=Lax` signed cookie (`{user_id, username, role}`).
-  4. On `401` for HTML browsers, redirect to `/login?next=<path>&expired=1`; for JSON/API, return `HTTP 401`.
-  5. Write `tests/test_auth.py` covering wrong password, expired OTP, max OTP attempts, donor registration OTP, officer invite OTP, RBAC `403`, and deactivated/unassigned user rejection.
-* **Dependencies:** Unblocks real-login testing for B, C, D.
-* **Branch & Commit:** `git commit -m "A: implement real bcrypt login, OTP invites, donor OTP registration, and test_auth"` -> merge to `main`.
-* **Tests & Edge Cases:** Session expiry mid-form redirect; wrong OTP >5 times locked; user opens forbidden role page (`403`).
-* **Done When:** All 4 roles log in via real passwords/OTP; `test_auth.py` passes with `DEV_BYPASS_LOGIN=false`.
-
-#### Member B — `b-p2-camps-reqs`
-* **Tasks:** Pull `main`; enforce same-day duplicate request prevention, `requires_approval` item status (`awaiting_approval`), unlisted item queue table/form, and `qty > 0` / absurd-quantity sanity caps.
-* **Exact Files:** `routers/requests_router.py`, `migrations/004_approval_unlisted.sql` (coordinate with A to place in `migrations/`), `tests/test_requests.py`
-* **Step-by-step:**
-  1. Check open/same-day requests for `(disaster_id, camp_id, item_id, CURRENT_DATE)` in `_validate_and_save_request`; reject duplicates with a link to edit/view the existing request.
-  2. Split items with `requires_approval = 'Yes'` into `request_items.approval_status = 'pending_approval'` (excluded from allocation until admin approves).
-  3. Add unlisted item submission (`unlisted_item_requests`) routed to the admin approval queue.
-  4. Reject negative, zero, and absurd quantities (e.g., `> max(10000, occupancy * 50)`).
-* **Dependencies:** Coordinates `004` migration columns with A; hands approval-filter contract to D.
-* **Branch & Commit:** `git commit -m "B: add same-day duplicate guard, approval flags, and unlisted item requests"`
-* **Tests & Edge Cases:** Duplicate same-day request rejected; negative/zero/absurd qty rejected; approval item stays unallocated until approved.
-* **Done When:** `test_requests.py` passes all new edge-case tests.
-
-#### Member C — `c-p2-fair-tests`
-* **Tasks:** Prepare synthetic training dataset generator script for `quantile-forest` (labeled `is_synthetic=True`), verify `load_seed.py` works cleanly with `DEV_BYPASS_LOGIN=false` and `seed_users.py`.
-* **Exact Files:** `engines/forecast_engine.py` (data generator module), `seed/load_seed.py`
-* **Step-by-step:**
-  1. Generate realistic multi-day synthetic camp consumption history (`14+` days x `50+` camps x core items) from Sphere norms + occupancy + vulnerable share + damage + access + Gaussian noise, explicitly tagged `is_synthetic=True`.
-  2. Verify `load_seed.py` seeds real bcrypt users via `seed_users.py`.
-* **Dependencies:** None (uses Sphere norms compiled on Day 3).
-* **Branch & Commit:** `git commit -m "C: add labeled synthetic demand dataset generator for QRF training"`
-* **Tests & Edge Cases:** Verify zero negative demands generated and synthetic label flag present.
-* **Done When:** Synthetic dataset generates reproducibly in `< 1s`.
-
-#### Member D — `d-p2-fair-alloc`
-* **Tasks:** Replace greedy `plan_allocation` with **emergencies-first, rule-3-respecting, capped fair priority-weighted proportional split** + admin emergency cross-hub override.
-* **Exact Files:** `engines/allocation_engine.py`, `routers/allocation_router.py`, `tests/test_allocation.py`
-* **Step-by-step:**
-  1. Implement two-tier split per item: **Tier 1 (emergency/escalated requests)** first, then **Tier 2 (standard requests)**.
-  2. Within each tier, respect **Rule 3**: a hub serves its own `camp_hub_assignments` camps first; other hubs' camps can only draw from its **surplus** unless `emergency_override_approved = TRUE` by admin (**Rule 4**).
-  3. Prefer nearest **reachable** hub (respecting `is_reachable` / blocked-hub flags); when total stock across allowed hubs < demand, split via capped Hamilton largest-remainder weighted by SAW `score` (**Rule 5**).
-  4. Rewrite/expand `tests/test_allocation.py` for: (a) own-camp priority over outside camp, (b) emergency override with vs without admin approval, (c) fair priority-weighted split on shortage, (d) unreachable hub skipped, (e) zero stock across all hubs.
-* **Dependencies:** Coordinates `emergency_override_approved` flag on `requests` with B/A.
-* **Branch & Commit:** `git commit -m "D: implement emergencies-first fair proportional allocation and own-camp protection"`
-* **Tests & Edge Cases:** All 5 scenarios above + immutability + concurrency tests pass.
-* **Done When:** `python -m unittest tests/test_allocation.py` is 100% green.
-
----
-
-### DAY 5 — Monday, 14 Dec 2026 (Rule-Based Transfers & Phone-First Base UI)
-
-#### Member A — `a-p2-base-ui`
-* **Tasks:** Build unified phone-first Tailwind CDN `templates/base.html` with role-based navbar, clear status badges, and visible emergency button; merge `auth` + `004` migrations cleanly.
-* **Exact Files:** `templates/base.html`, `static/style.css`, `migrations/004_phase2_workflow_cols.sql`, `main.py`
-* **Step-by-step:**
-  1. Build `templates/base.html` using Tailwind CSS CDN (`https://cdn.tailwindcss.com`), responsive mobile hamburger drawer, active disaster badge in header, role-specific nav links (`admin`, `camp_officer`, `hub_coordinator`, `donor`), user/assignment pill, and sticky red **Emergency Request** button for camp officers.
-  2. Define reusable status badge utility classes in `static/style.css` (`pending`, `partially_allocated`, `fulfilled`, `cancelled`, `planned`, `dispatched`, `delivered`, `pledged`, `expired`, `suggested`, `approved`).
-  3. Include `004_phase2_workflow_cols.sql` (`approval_status`, `emergency_override_approved`, `is_draft`, `auto_generated`, `draft_date`, `is_anomaly`, `anomaly_reason`, `unlisted_item_requests`, `qr_token`, `delivered_at`, `delivered_by`, `is_reachable` / `camp_hub_blocks`) so B/C/D have every column ready on `main`.
-* **Dependencies:** Merge `a-p2-base-ui` -> `main` by end of Day 5 so B/C/D can restyle templates cleanly on Day 6.
-* **Branch & Commit:** `git commit -m "A: build phone-first Tailwind base.html and workflow columns migration 004"` -> merge to `main`.
-* **Tests & Edge Cases:** All 4 roles see only their permitted navbar links; mobile viewport (`375px`) has no horizontal overflow.
-* **Done When:** `base.html` and `004` are merged into `main` and all existing tests pass.
-
-#### Member B — `b-p2-camps-reqs`
-* **Tasks:** Integrate `requests_router.py` with `004` approval/emergency-override fields and add `POST /requests/unlisted` + admin approval endpoints (`POST /admin/requests/approve-item/{id}`, `POST /admin/requests/{id}/approve-override`).
+#### Member B — `b-p2-requests-extra`
+* **Tasks:** Pull `77ff76e`, apply `003`, add `POST /requests/unlisted` (unlisted item submission into `unlisted_item_requests`) and admin queue review endpoints (`POST /admin/requests/unlisted/{id}/decide`), and verify all request tests.
 * **Exact Files:** `routers/requests_router.py`, `tests/test_requests.py`
 * **Step-by-step:**
-  1. Ensure `emergency_override_approved` can only be set by `admin`, never by `camp_officer`.
-  2. Add admin queue endpoints to approve/reject `requires_approval` request items and `unlisted_item_requests`.
-  3. Test with `TestClient` under `DEV_BYPASS_LOGIN=false`.
-* **Dependencies:** Pulls A's `004` migration once merged.
-* **Branch & Commit:** `git commit -m "B: add admin approval and emergency override request endpoints"`
-* **Tests & Edge Cases:** Officer attempting to approve own `requires_approval` item or emergency override receives `403`.
-* **Done When:** `test_requests.py` passes completely.
+  1. `git -c http.sslBackend=openssl pull origin main` -> run `python migrations/run_migration.py` -> checkout `b-p2-requests-extra`.
+  2. Build `POST /requests/unlisted` (`camp_officer` / `admin`) validating non-empty `item_name`, `unit`, `qty > 0`, saving into `unlisted_item_requests`.
+  3. Build admin approval/rejection handler for `unlisted_item_requests` (table already exists from `003`).
+* **Dependencies:** Uses `unlisted_item_requests` from `003` on `main`.
+* **Branch & Commit:** `git checkout -b b-p2-requests-extra` -> `git commit -m "B: add unlisted_item_requests endpoints and admin queue handlers"`
+* **Tests & Edge Cases:** Unlisted qty `<= 0` rejected; non-admin trying to approve unlisted request returns `403`.
+* **Done When:** `tests/test_requests.py` passes with unlisted item & approval queue tests.
 
-#### Member C — `c-p2-qrf-forecast`
-* **Tasks:** Implement `engines/forecast_engine.py` using `quantile-forest` (`RandomForestQuantileRegressor`) returning `{low, median, high, source}` (`q=[0.1, 0.5, 0.9]`), plus Sphere rule-based baseline fallback for cold-start camps.
+#### Member C — `c-p2-norms-synthetic`
+* **Tasks:** Pull `77ff76e`, compile verified Sphere Handbook 2018 / NDMA India per-person daily quantities for Member B, and build the labeled synthetic consumption dataset generator (`is_synthetic=True`) in `engines/forecast_engine.py`.
 * **Exact Files:** `engines/forecast_engine.py`, `tests/test_forecast.py`
 * **Step-by-step:**
-  1. Train QRF on features: `occupancy`, `vulnerable_share`, `damage_level`, `access_difficulty`, `item_group`, `day_index` on synthetic + pilot `camp_daily_updates`/`requests` data.
-  2. When a camp has `< 3` historical updates (`cold_start`), return the Sphere rule-based baseline range (`[0.8*base, base, 1.3*base]`) labeled `source="baseline_fallback"`.
-  3. Compute evaluation report: MAE, Pinball Loss (`0.1`, `0.5`, `0.9`), and 80% Interval Coverage (`%` of actuals inside `[low, high]`) vs baseline.
-* **Dependencies:** None (pure Python + `quantile-forest`).
-* **Branch & Commit:** `git commit -m "C: implement QRF forecast engine with baseline fallback and evaluation metrics"`
-* **Tests & Edge Cases:** `low <= median <= high` always holds; zero-occupancy returns `0`; unknown camp triggers baseline fallback cleanly.
-* **Done When:** `tests/test_forecast.py` passes and evaluation script prints MAE & interval coverage.
+  1. `git -c http.sslBackend=openssl pull origin main` -> run `python migrations/run_migration.py` -> checkout `c-p2-norms-synthetic`.
+  2. Document published Sphere Handbook 2018 WASH/Food standards (drinking water 2.5–3 L/person/day, basic hygiene 2–6 L, cooking 3–6 L, etc.) and mark items without published per-person norms as `PLACEHOLDER_PENDING_DDMA` or `officer_requested`; share table with Member B.
+  3. Build reproducible synthetic history generator (`14+` days x `50+` camps x core items) using occupancy, vulnerable share, damage, access, and noise, explicitly tagged `is_synthetic=True`.
+* **Dependencies:** Unblocks B's `norms_engine.py`.
+* **Branch & Commit:** `git checkout -b c-p2-norms-synthetic` -> `git commit -m "C: add labeled synthetic demand data generator for QRF training"`
+* **Tests & Edge Cases:** Zero negative demand values; `is_synthetic=True` tag preserved on all generated rows.
+* **Done When:** Synthetic dataset generates reproducibly in `< 1s`.
 
 #### Member D — `d-p2-transfers`
-* **Tasks:** Build rule-based hub-to-hub transfer engine (`engines/transfer_engine.py`) and endpoints (`POST /transfers/suggest`, `POST /transfers/{id}/approve`, `POST /transfers/{id}/dispatch`, `POST /transfers/{id}/confirm`, `POST /transfers/{id}/cancel`).
-* **Exact Files:** `engines/transfer_engine.py`, `routers/hubs_router.py` (or `routers/transfers_router.py` registered by A), `tests/test_transfers.py`
+* **Tasks:** Pull `77ff76e`, run `run_migration.py`, verify live PostgreSQL `stock_batches` FEFO behavior, and build `engines/transfer_engine.py` rule-based transfer state machine (Rules 3, 6, 7).
+* **Exact Files:** `engines/transfer_engine.py`, `tests/test_transfers.py`
 * **Step-by-step:**
-  1. In `suggest_transfers(disaster_id)`: compute each active hub's surplus (strictly above own assigned camps' unmet needs) and deficit (`hub_req`), match nearest active surplus hubs in the **same disaster**, and create `hub_transfers(..., status='suggested')`.
-  2. `approve` (admin): lock `stock` `FOR UPDATE`, verify `from_hub` & `to_hub` are active in same disaster and stock >= qty, deduct `stock.qty_available` immediately (**reserving stock**), log `stock_movements(reason='transfer_reserve', transfer_id=...)`, set status `'approved'`.
-  3. `dispatch` (source coordinator): `'approved'` -> `'dispatched'`.
-  4. `confirm` (dest coordinator): `'dispatched'` -> `'completed'`, add `stock.qty_available` at `to_hub_id`, log `stock_movements(reason='transfer_in', transfer_id=...)`.
-  5. `cancel` (admin): if `'approved'`, return stock to `from_hub_id` (`transfer_cancel_refund`).
-* **Dependencies:** Uses `hub_transfers` from A's `003`; ask A to mount router in `main.py`.
-* **Branch & Commit:** `git commit -m "D: implement rule-based hub-to-hub transfers with stock reservation"`
-* **Tests & Edge Cases:** Transfer between inactive hubs rejected; transfer across different disasters rejected; double-confirm idempotent; cancelling approved transfer restores stock.
-* **Done When:** `tests/test_transfers.py` passes all state-transition and lock tests.
+  1. `git -c http.sslBackend=openssl pull origin main` -> run `python migrations/run_migration.py` -> checkout `d-p2-transfers`.
+  2. Implement `suggest_transfers(conn, disaster_id)`: compute each active hub's surplus strictly above its own assigned camps' open unmet demand and match nearest deficit active hubs (`hub_req`) in the **same disaster**, inserting `hub_transfers(..., status='suggested')`.
+  3. Implement transactional state helpers: `approve_transfer` (`FOR UPDATE` stock lock, check both hubs active & same disaster & `qty_available >= qty`, deduct stock immediately via `stock_movements(reason='transfer_reserve', transfer_id=...)`), `dispatch_transfer` (`approved -> dispatched`), `confirm_transfer` (`dispatched -> completed`, credit destination stock via `transfer_in`), and `cancel_transfer` (`approved -> cancelled`, refund source via `transfer_cancel_refund`).
+* **Dependencies:** Uses `hub_transfers` and `stock_movements` CHECK constraint already applied in `003`.
+* **Branch & Commit:** `git checkout -b d-p2-transfers` -> `git commit -m "D: implement rule-based hub transfer engine with stock reservation"`
+* **Tests & Edge Cases:** Inactive/closed hub transfer rejected; cross-disaster transfer rejected; cancelling approved transfer restores source stock.
+* **Done When:** Unit tests for `transfer_engine.py` pass 100%.
 
 ---
 
-### DAY 6 — Tuesday, 15 Dec 2026 (Donor Flows, Perishables & Template Restyling Part 1)
+### DAY 2 — Friday, 11 Dec 2026 (Real Login & OTP Flows, Sphere Norms Mapping, QRF Training & Transfer API Routes)
+
+#### Member A — `a-p2-auth-otp`
+* **Tasks:** Build `routers/auth_router.py`: `/auth/login`, `/auth/logout`, `/auth/me`, `/admin/users/invite` + OTP, `/auth/accept-invite`, `/auth/register-donor` + OTP, `/auth/verify-otp`, auth HTML templates, and `tests/test_auth.py`. Keep `DEV_BYPASS_LOGIN` default `"true"` until Day 3 smoke check.
+* **Exact Files:** `routers/auth_router.py`, `templates/login.html`, `templates/accept_invite.html`, `templates/register_donor.html`, `templates/admin_users.html`, `tests/test_auth.py`
+* **Step-by-step:**
+  1. Generate 6-digit OTP via `secrets.randbelow(900000) + 100000`; store hash in `otp_tokens` (15-min expiry, max 5 attempts).
+  2. Deliver via free `smtplib` when `SMTP_HOST` is set, **and** display OTP on admin invite confirmation card / donor verification banner when `SMTP_HOST` is unset (zero-cost demo guarantee).
+  3. `POST /auth/login` verifies `bcrypt` hash & `users.active`, sets `HttpOnly`, `SameSite=Lax` cookie (`make_session_payload(user)` -> `{user_id, username, role}` only).
+  4. Write `tests/test_auth.py` testing wrong password, expired OTP, >5 attempts lockout, donor OTP, officer invite OTP, deactivated user `401`, and RBAC `403`.
+* **Dependencies:** Mount `auth_router` in `main.py` cleanly.
+* **Branch & Commit:** `git commit -m "A: implement auth_router bcrypt login, OTP invites, and donor registration"`
+* **Tests & Edge Cases:** Wrong OTP >5 tries locked; ended assignment yields `camp_id=None`.
+* **Done When:** `test_auth.py` passes with `DEV_BYPASS_LOGIN=False`.
+
+#### Member B — `b-p2-requests-extra`
+* **Tasks:** Coordinate Sphere Handbook 2018 mapping with C for `seed_items.csv` consumables, add negative RBAC `TestClient` tests confirming officers cannot approve their own `requires_approval` items or `emergency_override_approved` (`403`), and merge `b-p2-requests-extra` -> `main`.
+* **Exact Files:** `routers/requests_router.py`, `tests/test_requests.py`, `tests/test_camps.py`
+* **Step-by-step:**
+  1. Map core daily consumables (`FW01` drinking water, `FW02` rice/staples, hygiene consumables) vs durable/reusable items excluded from auto-drafts.
+  2. Add `TestClient` RBAC negative tests for `POST /admin/requests/{id}/approve-override` and `POST /admin/requests/approve-item/{id}` (`camp_officer` gets `403`).
+  3. Pull `main` and merge `b-p2-requests-extra` -> `main`.
+* **Dependencies:** Coordinates norms table with C.
+* **Branch & Commit:** `git commit -m "B: verify admin approval RBAC and unlisted item tests"` -> merge to `main`.
+* **Tests & Edge Cases:** Officer self-approval rejected (`403`); absurd qty `> 100000` rejected.
+* **Done When:** All B suites pass on `main` and Sphere table ready for `norms_engine.py`.
+
+#### Member C — `c-p2-qrf-forecast`
+* **Tasks:** Implement `engines/forecast_engine.py` using `quantile-forest` (`RandomForestQuantileRegressor`, `q=[0.1, 0.5, 0.9]`) returning `{low, median, high, source}`, plus Sphere baseline fallback (`source="baseline_fallback"`) when camp history `< 3` updates.
+* **Exact Files:** `engines/forecast_engine.py`, `tests/test_forecast.py`
+* **Step-by-step:**
+  1. Checkout `c-p2-qrf-forecast`; merge `c-p2-norms-synthetic`.
+  2. Train QRF on features: `occupancy`, `vulnerable_share`, `damage_level`, `access_difficulty`, `item_group`, `day_index` using labeled synthetic + pilot `camp_daily_updates`/`requests`.
+  3. Compute evaluation report: MAE, Pinball Loss (`0.1, 0.5, 0.9`), and 80% Interval Coverage (`%` inside `[low, high]`) vs Sphere baseline.
+* **Dependencies:** Uses Day 1 synthetic data generator.
+* **Branch & Commit:** `git commit -m "C: implement QRF forecast engine with baseline fallback and evaluation metrics"`
+* **Tests & Edge Cases:** `low <= median <= high` invariant; zero occupancy -> `0`; cold-start camp -> baseline fallback cleanly.
+* **Done When:** `tests/test_forecast.py` passes and evaluation script prints MAE & coverage.
+
+#### Member D — `d-p2-transfers`
+* **Tasks:** Build rule-based transfer routes (`/transfers`, `POST /transfers/suggest`, `/{id}/approve`, `/{id}/dispatch`, `/{id}/confirm`, `/{id}/cancel`) and full `tests/test_transfers.py`; verify role boundaries cleanly.
+* **Exact Files:** `routers/hubs_router.py` (or `routers/transfers_router.py`), `tests/test_transfers.py`
+* **Step-by-step:**
+  1. Wire transfer routes guarded strictly by role (`admin` suggests/approves/cancels; `source hub_coordinator` dispatches; `dest hub_coordinator` confirms).
+  2. Write `tests/test_transfers.py` covering concurrent approval locks, double-confirm rejection, wrong hub coordinator `403`, cross-disaster rejection, and stock refund on cancel.
+* **Dependencies:** Built on Day 1 `transfer_engine.py`.
+* **Branch & Commit:** `git commit -m "D: add rule-based transfer endpoints and test_transfers suite"`
+* **Tests & Edge Cases:** Source coordinator cannot click Confirm Receipt for destination hub (`403`); cancelling approved transfer restores stock.
+* **Done When:** `tests/test_transfers.py` is 100% green.
+
+---
+
+### DAY 3 — Saturday, 12 Dec 2026 (Flip Real Login ON, Unified Phone Base UI, Forecast Endpoint & Transfer Merge)
+
+#### Member A — `a-p2-base-ui`
+* **Tasks:** Test all 4 roles via `/auth/login` live, flip `DEV_BYPASS_LOGIN` default to `"false"` in `config.py`, merge `a-p2-auth-otp` -> `main`; build unified phone-first Tailwind CDN `templates/base.html` + `static/style.css` status badges + sticky **Emergency Request** button.
+* **Exact Files:** `config.py`, `templates/base.html`, `static/style.css`, `main.py`, `requirements.txt`
+* **Step-by-step:**
+  1. Add HTML `401` redirect to `/login?next=<path>&expired=1` (preserving JSON `401` for API calls).
+  2. Flip `DEV_BYPASS_LOGIN` default to `"false"` in `config.py` and merge `a-p2-auth-otp` -> `main` (unblocking real login across team!).
+  3. Build Tailwind CDN `templates/base.html` (mobile drawer, role-based navbar, active disaster badge, user/assignment pill, sticky red Emergency button for camp officers) + status badges in `static/style.css`.
+  4. Add free `requirements.txt` deps (`quantile-forest`, `scikit-learn`, `apscheduler`, `qrcode`/`segno`, `passlib`/`bcrypt`) and mount `auth_router`, `transfers_router` (if separate), `donors_router`, `automation_router`, `dashboard_router` cleanly in `main.py`.
+* **Dependencies:** Merge `a-p2-base-ui` -> `main` by EOD to unblock Day 4–5 UI restyling.
+* **Branch & Commit:** `git commit -m "A: enable real login, build phone-first Tailwind base.html, and mount Phase 2 routers"` -> merge to `main`.
+* **Tests & Edge Cases:** Mobile `375px` has no horizontal overflow; session expiry redirects cleanly to `/login?next=...`.
+* **Done When:** All 4 roles log in cleanly with `DEV_BYPASS_LOGIN=false`, `base.html` merged to `main`, and full suite passes.
+
+#### Member B — `b-p2-automation`
+* **Tasks:** Build `engines/norms_engine.py` (Sphere Handbook 2018 daily draft calculation for consumables only, excluding durable/reusable items) and idempotent `(disaster_id, camp_id, draft_date)` draft logic.
+* **Exact Files:** `engines/norms_engine.py`, `tests/test_automation.py`
+* **Step-by-step:**
+  1. Pull `main`, checkout `b-p2-automation`.
+  2. Implement `compute_daily_draft_items(camp_snapshot, catalog_items)` excluding `item_type != 'Consumable'`.
+  3. Add unit tests for zero-occupancy camps, reusable-item exclusion, and duplicate-run idempotency.
+* **Dependencies:** Uses Sphere table from C + `draft_date` columns already in `003`.
+* **Branch & Commit:** `git commit -m "B: implement Sphere-norm daily draft generator in norms_engine.py"`
+* **Tests & Edge Cases:** Running twice for the same date creates 0 duplicate drafts.
+* **Done When:** `tests/test_automation.py` unit tests pass.
+
+#### Member C — `c-p2-qrf-forecast`
+* **Tasks:** Expose `/forecast/camp/{camp_id}` JSON endpoint + `forecast_camp_item(conn, disaster_id, camp_id, item_id)` helper (returning `{low, median, high, source, is_synthetic}`) and blend synthetic + real pilot `camp_daily_updates`/`requests`; merge -> `main`.
+* **Exact Files:** `routers/priority_router.py` (or `routers/forecast_router.py`), `engines/forecast_engine.py`, `tests/test_forecast.py`
+* **Step-by-step:**
+  1. Add `load_training_data(conn)` combining labeled `is_synthetic=True` rows with real pilot rows.
+  2. Expose `forecast_camp_item()` and `/forecast/camp/{camp_id}` JSON endpoint.
+  3. Pull `main`, run tests, merge `c-p2-qrf-forecast` -> `main`.
+* **Dependencies:** Unlocks B's anomaly-aware triage integration.
+* **Branch & Commit:** `git commit -m "C: expose forecast_camp_item API and synthetic+pilot blending"` -> merge to `main`.
+* **Tests & Edge Cases:** Missing history falls back to baseline cleanly even with 0 real rows.
+* **Done When:** JSON endpoint returns valid `[low, median, high]` and `test_forecast.py` passes on `main`.
+
+#### Member D — `d-p2-transfers`
+* **Tasks:** Verify live PostgreSQL `run_allocation()` + `stock_batches` + `hub_transfers` integration under real auth (`DEV_BYPASS_LOGIN=false`), merge `d-p2-transfers` -> `main`.
+* **Exact Files:** `tests/test_transfers.py`, `tests/test_allocation.py`
+* **Step-by-step:**
+  1. Pull `main` (`auth_router` + `seed_users`), run end-to-end DB test of suggest -> approve (stock reserved) -> dispatch -> confirm.
+  2. Merge `d-p2-transfers` -> `main`.
+* **Dependencies:** Needs A's merge on `main`.
+* **Branch & Commit:** `git commit -m "D: verify transfers and allocation end-to-end on real DB and merge"` -> merge to `main`.
+* **Tests & Edge Cases:** Reserved stock is excluded from `run_allocation()`.
+* **Done When:** All D suites pass 100% on `main`.
+
+---
+
+### DAY 4 — Sunday, 13 Dec 2026 (Donor Flows + Perishables, Admin Approval UI, Priority UI Restyle & Office/Hub/Transfer UI)
 
 #### Member A — `a-p2-donors`
-* **Tasks:** Build `routers/donors_router.py` and donor templates (`donor_requirements.html`, `donor_form.html`, `donor_history.html`, `admin_donations.html`) supporting **any open camp OR any active hub** (including surplus items and mandatory future expiry dates for perishables).
+* **Tasks:** Build `routers/donors_router.py` and donor templates (`donor_requirements.html`, `donor_form.html`, `donor_history.html`, `admin_donations.html`) supporting **any open camp OR any active hub** (including surplus items and safe expiry dates for perishables).
 * **Exact Files:** `routers/donors_router.py`, `templates/donor_requirements.html`, `templates/donor_form.html`, `templates/donor_history.html`, `templates/admin_donations.html`
 * **Step-by-step:**
-  1. `GET /donor/requirements`: call `expire_stale_pledges()`, list (a) active disaster priority ranking & open camp needs (`qty_requested - qty_allocated - active_pledged > 0`), and (b) all **active hubs** in the disaster with their calculated `hub_req` (plus note that active hubs also accept **surplus items** into stock).
-  2. `POST /donations`: accept `destination_type = 'camp'` (with `assigned_camp_id`, optional `request_item_id`, `expires_at` default `+24h`) OR `destination_type = 'hub'` (with `assigned_hub_id`).
-  3. Enforce perishable rule: if `item.perishable IN ('Yes', 'Semi')`, require `expiry_date >= CURRENT_DATE + SAFE_PERISHABLE_MIN_DAYS`; reject expired/too-soon dates with a clear message.
-  4. Enforce `qty > 0`, active items only, no duplicate item lines.
-* **Dependencies:** Unlocks D's `stock_batches` hub receipt test and B's camp direct donation receipt.
+  1. `GET /donor/requirements`: call `expire_stale_pledges()`, display active disaster SAW ranking, open camp needs (`qty_requested - qty_allocated - active_pledged > 0`), and all active hubs with calculated `hub_req` + surplus acceptance note.
+  2. `POST /donations`: accept `destination_type='camp'` (with `expires_at` default `+24h`) or `'hub'`; enforce `perishable IN ('Yes','Semi')` -> `expiry_date >= CURRENT_DATE + SAFE_PERISHABLE_MIN_DAYS`.
+* **Dependencies:** Uses `base.html` from Day 3.
 * **Branch & Commit:** `git commit -m "A: build donor requirements view, camp/hub pledges, expiry, and perishable checks"`
-* **Tests & Edge Cases:** Camp without open needs cannot be selected unless hub surplus; perishable without safe expiry rejected; donation cannot target both camp and hub.
-* **Done When:** Donors can view priorities, pick an open camp or active hub, and pledge items cleanly.
+* **Tests & Edge Cases:** Perishable without safe expiry rejected; single destination enforced (`camp` XOR `hub`).
+* **Done When:** Donors see priorities and pledge cleanly to any open camp or active hub.
 
 #### Member B — `b-p2-ui-and-receipt`
-* **Tasks:** Pull `main` (`base.html`); build `POST /camps/{camp_id}/donations/{donation_id}/receive` (camp officer confirms direct donation) and restyle `items.html`, `camp_list.html`, `camp_form.html`, `camp_update.html` using phone-first Tailwind classes (without changing backend logic while restyling).
-* **Exact Files:** `routers/camps_router.py`, `templates/items.html`, `templates/camp_list.html`, `templates/camp_form.html`, `templates/camp_update.html`
+* **Tasks:** Pull `main` (`base.html`); restyle `items.html`, `camp_list.html`, `camp_form.html`, `camp_update.html` using phone-first Tailwind + build `templates/admin_approvals.html` (restricted items, unlisted queue, cross-hub emergency overrides).
+* **Exact Files:** `templates/items.html`, `templates/camp_list.html`, `templates/camp_form.html`, `templates/camp_update.html`, `templates/admin_approvals.html`
 * **Step-by-step:**
-  1. Add `POST /camps/{camp_id}/donations/{donation_id}/receive` in `camps_router.py`: lock donation `FOR UPDATE`, verify camp officer assignment, reject `'expired'`/`'cancelled'`, mark `'received'`, increment `request_items.qty_allocated`, update `requests.status` and `disaster_camps.last_supply_at` inside one transaction.
-  2. Restyle `items.html`, `camp_list.html`, `camp_form.html`, `camp_update.html` using Tailwind responsive cards/tables and `>= 44px` touch buttons.
-* **Dependencies:** Uses `base.html` from A.
-* **Branch & Commit:** `git commit -m "B: add direct camp donation receipt and restyle items/camp templates"`
-* **Tests & Edge Cases:** Double-clicking receive on direct camp donation is idempotent; expired pledge cannot be received (`400`).
-* **Done When:** `test_camps.py` passes and camp pages render cleanly on `375px` mobile width.
+  1. Restyle items & camp templates with Tailwind responsive cards/tables and `>= 44px` buttons (zero backend changes while restyling).
+  2. Build `/admin/approvals` page wired to B's restricted-item, unlisted-item, and override endpoints.
+* **Dependencies:** Uses `base.html` from Day 3.
+* **Branch & Commit:** `git commit -m "B: restyle camp/items templates and build admin_approvals UI"`
+* **Tests & Edge Cases:** `375px` mobile layout has no horizontal scroll.
+* **Done When:** Camp, item, and approval UI pages render cleanly on mobile & desktop.
 
 #### Member C — `c-p2-ui-and-eval`
-* **Tasks:** Restyle `admin_priority.html` to extend `base.html` (preserving all SAW bars & metadata), and build forecast evaluation script comparing QRF vs baseline across synthetic + holdout data.
+* **Tasks:** Pull `main` (`base.html`); restyle `admin_priority.html` to extend `base.html` (keeping SAW criteria bars) and save formal QRF vs Baseline evaluation benchmark (`MAE`, Pinball Loss, 80% Interval Coverage).
 * **Exact Files:** `templates/admin_priority.html`, `engines/forecast_engine.py`, `tests/test_forecast.py`
 * **Step-by-step:**
-  1. Convert `admin_priority.html` from standalone dark CSS to extend `base.html` with Tailwind responsive layout (keep criteria breakdown bars and weights visible).
-  2. Run `forecast_engine.py` evaluation and record exact MAE, pinball loss, and 80% coverage metrics.
-* **Dependencies:** Uses `base.html` from A.
-* **Branch & Commit:** `git commit -m "C: extend base.html in admin_priority and add QRF evaluation metrics"`
-* **Tests & Edge Cases:** Verify `/priority/latest` renders cleanly when no run exists yet and after a run.
-* **Done When:** `admin_priority.html` extends `base.html` and `test_forecast.py` + `test_priority.py` pass.
+  1. Convert `admin_priority.html` from standalone dark CSS to extend `base.html` with Tailwind styling.
+  2. Run formal evaluation and record metrics.
+* **Dependencies:** Uses `base.html`.
+* **Branch & Commit:** `git commit -m "C: extend base.html in admin_priority and add formal QRF benchmark"`
+* **Tests & Edge Cases:** `/priority/latest` handles both empty (`0` runs) and populated states.
+* **Done When:** `admin_priority.html` extends `base.html`; `test_priority.py` + `test_forecast.py` pass.
 
-#### Member D — `d-p2-ui-and-batches`
-* **Tasks:** Update `POST /hub/donations/{id}/receive` in `stock_router.py` to record `stock_batches` (storing `expiry_date` for perishables and rejecting expired arrivals) and restyle `hub_list.html`, `office_list.html`, `hub_transfers.html`.
-* **Exact Files:** `routers/stock_router.py`, `templates/hub_list.html`, `templates/office_list.html`, `templates/hub_transfers.html`
+#### Member D — `d-p2-hub-ui`
+* **Tasks:** Pull `main` (`base.html`); build/restyle `templates/office_list.html`, `templates/hub_list.html` (register office + activate/deactivate hub), and `templates/hub_transfers.html` (4-step role pipeline).
+* **Exact Files:** `templates/office_list.html`, `templates/hub_list.html`, `templates/hub_transfers.html`, `routers/hubs_router.py`
 * **Step-by-step:**
-  1. In `receive_donation`: support `destination_type = 'hub'` (`status IN ('pledged', 'hub_assigned')`), insert `stock_batches` rows when `expiry_date` is set (or non-perishable batch), increment `stock.qty_available`, and write `stock_movements(donation_id=...)`.
-  2. Reject receiving an already-expired perishable item at hub (`400` with spoilage message).
-  3. Restyle `hub_list.html`, `office_list.html`, `hub_transfers.html` with Tailwind extending `base.html`.
-* **Dependencies:** Uses `base.html` from A.
-* **Branch & Commit:** `git commit -m "D: track perishable stock_batches on hub receipt and restyle hub/transfer pages"`
-* **Tests & Edge Cases:** Perishable batch with expired date rejected; double-receive idempotent.
-* **Done When:** Hub receipt works for both urgent and surplus items with expiry tracking.
+  1. Build `office_list.html` (`admin` creates permanent government offices & clicks **Activate for Active Disaster**).
+  2. Restyle `hub_list.html` and `hub_transfers.html` extending `base.html`, showing role-appropriate buttons (`admin` approves/cancels, `source hub` dispatches, `dest hub` confirms).
+* **Dependencies:** Uses `base.html`.
+* **Branch & Commit:** `git commit -m "D: restyle hub_list, office_list, and 4-step hub_transfers UI"`
+* **Tests & Edge Cases:** Role boundaries enforced on transfer action buttons & APIs.
+* **Done When:** Admin and coordinators manage offices, hubs, and transfers cleanly on mobile & desktop.
 
 ---
 
-### DAY 7 — Wednesday, 16 Dec 2026 (Part 1 Integration & Donor/Fair/Transfer Tests)
+### DAY 5 — Monday, 14 Dec 2026 (Donor Tests, Request Templates Restyle, Forecast-vs-Actual & Hub UI)
 
 #### Member A — `a-p2-donors`
-* **Tasks:** Write `tests/test_donations.py` covering camp destination, hub destination (including surplus items), pledge expiry, single-destination constraint, and perishable expiry rejection; merge `a-p2-donors` -> `main`.
+* **Tasks:** Write `tests/test_donations.py` covering camp destination, hub destination (including surplus items), pledge expiry restoration, single-destination constraint, and perishable expiry rejection; merge `a-p2-donors` -> `main`.
 * **Exact Files:** `tests/test_donations.py`, `routers/donors_router.py`
-* **Step-by-step:**
-  1. Write unit & `TestClient` tests for all donor rules and edge cases.
-  2. Fix any integration issues with B's camp receipt and D's hub receipt.
-  3. Merge `a-p2-donors` into `main` after full test run.
-* **Dependencies:** Integrates with B and D.
+* **Step-by-step:** Write unit & `TestClient` tests; integrate cleanly with B's direct camp receipt and D's hub receipt; merge to `main`.
+* **Dependencies:** Integrates B & D receipt flows.
 * **Branch & Commit:** `git commit -m "A: add test_donations suite for camp/hub routing, expiry, and perishables"` -> merge to `main`.
-* **Tests & Edge Cases:** Expired pledge no longer reserves camp need; negative/zero qty rejected.
+* **Tests & Edge Cases:** Expired pledge releases camp open need; negative/zero qty rejected.
 * **Done When:** `test_donations.py` and full suite pass on `main`.
 
 #### Member B — `b-p2-ui-and-receipt`
-* **Tasks:** Restyle `request_form.html`, `request_list.html`, `request_detail.html`, `camp_allocations.html` (showing direct camp donations + incoming hub allocations) and merge Part 1 branch -> `main`.
+* **Tasks:** Restyle `request_form.html`, `request_list.html`, `request_detail.html`, `camp_allocations.html` (displaying incoming hub allocations + direct-to-camp pledges with **"Confirm Direct Donation Received"** button) -> merge to `main`.
 * **Exact Files:** `templates/request_form.html`, `templates/request_list.html`, `templates/request_detail.html`, `templates/camp_allocations.html`
-* **Step-by-step:**
-  1. Restyle all 4 templates to mobile-first Tailwind extending `base.html` (do not change backend logic).
-  2. Display pending direct-to-camp donor pledges on `camp_allocations.html` with a **"Confirm Direct Donation Received"** button.
-  3. Pull `main`, run all tests, merge `b-p2-ui-and-receipt` into `main`.
-* **Dependencies:** Uses `base.html` and `donors_router.py` from A.
-* **Branch & Commit:** `git commit -m "B: restyle request/allocation templates and add camp direct donation UI"` -> merge to `main`.
-* **Tests & Edge Cases:** Officer only sees own camp's direct donations (`403` otherwise).
-* **Done When:** All B templates extend `base.html` and full suite passes on `main`.
+* **Step-by-step:** Extend `base.html` across all 4 templates (preserving all form names & logic); merge `b-p2-ui-and-receipt` -> `main`.
+* **Dependencies:** Uses `base.html` and `donors_router`.
+* **Branch & Commit:** `git commit -m "B: restyle request/allocation templates and add direct camp donation button"` -> merge to `main`.
+* **Tests & Edge Cases:** Officer restricted to own camp's direct donations (`403` otherwise).
+* **Done When:** Templates extend `base.html` and full suite passes on `main`.
 
-#### Member C — `c-p2-ui-and-eval`
-* **Tasks:** Add `/forecast/camp/{camp_id}` JSON endpoint and `forecast_camp_item()` helper; merge `c-p2-ui-and-eval` -> `main`.
-* **Exact Files:** `routers/priority_router.py` (or `routers/forecast_router.py`), `engines/forecast_engine.py`, `tests/test_forecast.py`
-* **Step-by-step:**
-  1. Expose `forecast_camp_item(conn, disaster_id, camp_id, item_id)` returning `{low, median, high, source, model_version}`.
-  2. Ensure `is_synthetic` labeling is returned cleanly so UI/admins know whether prediction comes from synthetic-trained QRF or baseline fallback.
-  3. Merge into `main`.
-* **Dependencies:** Unlocks Member B's anomaly check on Day 9.
-* **Branch & Commit:** `git commit -m "C: expose forecast_camp_item API for anomaly triage integration"` -> merge to `main`.
-* **Tests & Edge Cases:** Missing camp history falls back to Sphere baseline without raising errors.
-* **Done When:** Endpoint returns valid `[low, median, high]` JSON and `test_forecast.py` passes.
+#### Member C — `c-p2-dashboard-prep`
+* **Tasks:** Add `get_forecast_vs_actual(conn, disaster_id)` helper in `forecast_engine.py` and build `routers/dashboard_router.py` SQL KPIs (`GET /dashboard` & `/dashboard?format=json`) scoped to active `disaster_id`.
+* **Exact Files:** `engines/forecast_engine.py`, `routers/dashboard_router.py`, `tests/test_dashboard.py`
+* **Step-by-step:** Guard `/dashboard` with `require_role("admin")`; aggregate open camps, evacuees, active hubs, stock per hub, pending/dispatched/delivered allocations, active pledges, suggested/in-transit transfers, and inactive/anomalous counts.
+* **Dependencies:** Uses merged `main` tables.
+* **Branch & Commit:** `git commit -m "C: add forecast_vs_actual and admin dashboard KPI backend"`
+* **Tests & Edge Cases:** Empty disaster (`0` requests/allocations) renders `0` counts cleanly without division by zero.
+* **Done When:** `/dashboard?format=json` and `tests/test_forecast.py` + `tests/test_dashboard.py` pass.
 
-#### Member D — `d-p2-transfers`
-* **Tasks:** Restyle `hub_dashboard.html` and `allocation_results.html` (showing active emergency overrides, fair proportional shares, and shortages); merge `d-p2-transfers` -> `main`.
-* **Exact Files:** `templates/hub_dashboard.html`, `templates/allocation_results.html`, `tests/test_allocation.py`
-* **Step-by-step:**
-  1. Restyle both templates to phone-first Tailwind extending `base.html`.
-  2. Add FEFO (`ORDER BY expiry_date ASC NULLS LAST`) batch deduction inside `run_allocation()` when `stock_batches` exist (skipping expired batches).
-  3. Pull `main`, run full suite, merge into `main`.
-* **Dependencies:** Uses `base.html` from A.
-* **Branch & Commit:** `git commit -m "D: restyle hub_dashboard and allocation_results, add FEFO batch deduction"` -> merge to `main`.
-* **Tests & Edge Cases:** Expired batch in `stock_batches` is excluded from allocatable stock.
-* **Done When:** Full test suite passes on `main` (Part 1 Gate achieved!).
+#### Member D — `d-p2-hub-ui`
+* **Tasks:** Restyle `hub_dashboard.html` (displaying calculated `hub_req`, expiring perishable `stock_batches`, incoming donations, planned dispatches) & `allocation_results.html`; add **"Write Off Expired Batch"** handler; merge -> `main`.
+* **Exact Files:** `templates/hub_dashboard.html`, `templates/allocation_results.html`, `routers/stock_router.py`, `tests/test_allocation.py`
+* **Step-by-step:** Extend `base.html` cleanly; add one-click write-off for expired batches (`stock_movements` audit entry); merge -> `main`.
+* **Dependencies:** Uses `base.html`.
+* **Branch & Commit:** `git commit -m "D: restyle hub_dashboard and allocation_results, add expired batch write-off"` -> merge to `main`.
+* **Tests & Edge Cases:** Expired batch never counts as allocatable even before manual write-off.
+* **Done When:** All D templates extend `base.html` and Part 1 UI is complete on `main`!
 
 ---
 
-### DAY 8 — Thursday, 17 Dec 2026 (Daily 6 AM Automation & Norms Engine)
-
-#### Member A — `a-p2-part2-support`
-* **Tasks:** Register `automation_router` and `transfers_router` (if separate) and `dashboard_router` in `main.py`; verify `requirements.txt` includes `quantile-forest`, `scikit-learn`, `apscheduler`, `qrcode` (or `segno`), all free.
-* **Exact Files:** `main.py`, `requirements.txt`
-* **Step-by-step:**
-  1. Create branch `a-p2-part2-support` from `main`.
-  2. Add clean router mounts in `main.py` and verify `uvicorn main:app` starts cleanly.
-  3. Update `requirements.txt` and verify `pip check` reports zero broken dependencies.
-* **Dependencies:** Unblocks B & C router endpoints.
-* **Branch & Commit:** `git commit -m "A: register Phase 2 routers in main.py and update requirements.txt"` -> merge to `main`.
-* **Tests & Edge Cases:** `/health` returns 200; `/docs` lists all routes cleanly.
-* **Done When:** App boots cleanly with all new dependencies installed.
-
-#### Member B — `b-p2-automation`
-* **Tasks:** Build `engines/norms_engine.py` using cited Sphere Handbook 2018 / NDMA India per-person figures (clearly labeling unstandardized items as officer-requested/placeholder) and idempotent draft generator.
-* **Exact Files:** `engines/norms_engine.py`, `tests/test_automation.py`
-* **Step-by-step:**
-  1. Create `b-p2-automation` from `main`.
-  2. Implement `compute_daily_draft_items(camp_snapshot, catalog_items)` for common daily consumables (`FW01` drinking water, `FW02` rice/staples, hygiene consumables) using cited Sphere Handbook 2018 norms; exclude durable/reusable items (`item_type != 'Consumable'`).
-  3. Enforce idempotent key `(disaster_id, camp_id, draft_date)` so running the generator multiple times on the same date never creates duplicate drafts.
-* **Dependencies:** Uses norms table verified with C.
-* **Branch & Commit:** `git commit -m "B: implement Sphere-norm daily draft generator in norms_engine.py"`
-* **Tests & Edge Cases:** Zero-occupancy camp generates no draft; running twice produces 1 draft only; reusable items excluded.
-* **Done When:** `tests/test_automation.py` unit tests for `norms_engine` pass.
-
-#### Member C — `c-p2-qrf-refine`
-* **Tasks:** Persist trained QRF model artifact (`models/qrf_demand.joblib` or train-on-startup helper) and add pilot-data blending logic (weighting real `camp_daily_updates` + `requests` higher as pilot grows).
-* **Exact Files:** `engines/forecast_engine.py`, `tests/test_forecast.py`
-* **Step-by-step:**
-  1. Create `c-p2-qrf-refine` from `main`.
-  2. Add `load_training_data(conn)` combining labeled synthetic rows (`is_synthetic=True`) with real historical rows (`is_synthetic=False`).
-  3. Add unit test checking model retrains cleanly when real pilot rows are added.
-* **Dependencies:** None.
-* **Branch & Commit:** `git commit -m "C: support synthetic + real pilot data blending in forecast_engine"`
-* **Tests & Edge Cases:** Works cleanly when 0 real rows exist (pure synthetic + baseline fallback).
-* **Done When:** `test_forecast.py` passes.
-
-#### Member D — `d-p2-qr-backend`
-* **Tasks:** Add signed QR payload generator (`itsdangerous` HMAC `{allocation_id, camp_id, disaster_id}`) + printable QR label view on `hub_dashboard.html` for dispatched allocations.
-* **Exact Files:** `routers/allocation_router.py`, `templates/hub_dashboard.html`, `tests/test_qr.py`
-* **Step-by-step:**
-  1. Create `d-p2-qr-backend` from `main`.
-  2. When `POST /allocation/{id}/dispatch` succeeds, generate and store `qr_token` on `allocations`, and add `GET /allocation/{id}/qr.png` (or inline SVG using `qrcode`/`segno`) so hub coordinators can print/display QR slips.
-  3. Add `GET /allocation/{id}/qr` restricted to `admin` and owning `hub_coordinator`.
-* **Dependencies:** Uses `qrcode`/`segno` added by A.
-* **Branch & Commit:** `git commit -m "D: generate signed QR tokens and printable QR slips on dispatch"`
-* **Tests & Edge Cases:** Re-dispatching does not overwrite/break existing valid QR token; unauthorized hub returns `403`.
-* **Done When:** Dispatched allocation shows a scannable QR image on `hub_dashboard.html`.
-
----
-
-### DAY 9 — Friday, 18 Dec 2026 (6 AM Scheduler, Carry-Forward & QR Verify API)
-
-#### Member A — `a-p2-https-guide`
-* **Tasks:** Write `docs/HTTPS_DEMO_SETUP.md` (free `cloudflared` quick tunnel + plain `localhost` fallback) and add `POST /auth/logout` + `GET /auth/me` tests and session-expiry edge tests.
-* **Exact Files:** `docs/HTTPS_DEMO_SETUP.md`, `tests/test_auth.py`
-* **Step-by-step:**
-  1. Document exact Windows steps to run `uvicorn main:app --host 127.0.0.1 --port 8000` + `cloudflared tunnel --url http://127.0.0.1:8000` (zero account, free HTTPS for phone camera & QR testing) plus manual token entry fallback if internet/tunnel is down.
-  2. Verify `test_auth.py` covers `GET /auth/me` without `camp_id`/`hub_id` in cookie (read fresh from DB).
-* **Dependencies:** Unblocks phone QR testing on Day 11.
-* **Branch & Commit:** `git commit -m "A: add free cloudflared HTTPS demo guide and verify DB-resolved /auth/me"` -> merge to `main`.
-* **Tests & Edge Cases:** Stale cookie after officer reassignment immediately reflects new camp or `None`.
-* **Done When:** `docs/HTTPS_DEMO_SETUP.md` is clear and `test_auth.py` passes.
-
-#### Member B — `b-p2-automation`
-* **Tasks:** Build `routers/automation_router.py`: 6 AM daily APScheduler background job + **"Run 6 AM Job Now"** admin button + 2-day inactivity carry-forward + officer **"Confirm / Edit Draft"** UI.
-* **Exact Files:** `routers/automation_router.py`, `routers/requests_router.py`, `templates/request_list.html`, `tests/test_automation.py`
-* **Step-by-step:**
-  1. Implement `run_daily_draft_job(now=None)` inside one ACID transaction per camp:
-     - For each open camp in the active disaster (`disaster_camps.status = 'open'` and `occupancy > 0`), generate draft if `(disaster_id, camp_id, today)` doesn't exist yet.
-     - If yesterday's draft was never confirmed (`is_draft = TRUE`), carry forward needs and mark `auto_generated = TRUE`; if officer has had no update/confirmation for `>= 2` days (`INACTIVITY_THRESHOLD_DAYS`), set `inactive_flagged = TRUE`.
-  2. Expose `POST /automation/run-now` (`admin` only) and officer `POST /requests/{id}/confirm-draft` (switches `is_draft = FALSE`, making it eligible for SAW & Allocation).
-  3. Register APScheduler cron (`hour=6, minute=0`) in app lifespan/startup safely (only once).
-* **Dependencies:** `allocation_engine.py` skips `is_draft = TRUE` until confirmed or carried forward (`auto_generated = TRUE` active).
-* **Branch & Commit:** `git commit -m "B: add 6 AM scheduler, Run Now endpoint, draft confirmation, and inactivity carry-forward"` -> merge to `main`.
-* **Tests & Edge Cases:** Running scheduler twice creates 0 duplicate drafts; 2-day inactive officer flags camp and carries draft forward.
-* **Done When:** `tests/test_automation.py` passes all idempotency & inactivity tests.
-
-#### Member C — `c-p2-qrf-refine`
-* **Tasks:** Add admin forecast-vs-actual comparison helper and anomalous/inactive-officer query helpers for the upcoming dashboard.
-* **Exact Files:** `engines/forecast_engine.py`, `tests/test_forecast.py`
-* **Step-by-step:**
-  1. Implement `get_forecast_vs_actual(conn, disaster_id)` returning camp/item predicted `[low, median, high]` vs actual `qty_requested`.
-  2. Add unit test verifying forecast vs actual calculation handles zero-request items cleanly.
-* **Dependencies:** Integrates with B's `is_anomaly` / `anomaly_reason` once B finishes Day 10.
-* **Branch & Commit:** `git commit -m "C: add forecast_vs_actual comparison helper"` -> merge to `main`.
-* **Tests & Edge Cases:** Unrequested items don't cause division by zero in percentage error calculations.
-* **Done When:** `test_forecast.py` passes cleanly.
-
-#### Member D — `d-p2-qr-backend`
-* **Tasks:** Implement `POST /allocation/verify-qr` and `POST /allocation/{id}/deliver` in `allocation_router.py` with strict `FOR UPDATE` locking and `tests/test_qr.py`.
-* **Exact Files:** `routers/allocation_router.py`, `tests/test_qr.py`
-* **Step-by-step:**
-  1. Decode and verify `qr_token` signature via `itsdangerous` (using `config.SECRET_KEY`), extracting `allocation_id` and `camp_id`.
-  2. Verify currently assigned `camp_officer` belongs to `camp_id` (or user is `admin`); reject wrong camp with `403 Forbidden`.
-  3. Lock `allocations` row `FOR UPDATE`:
-     - If `status == 'delivered'` -> reject (`409` / clear "Already delivered" error).
-     - If `status == 'cancelled'` or `'planned'` -> reject (`400` / clear message).
-     - Only if `status == 'dispatched'`: set `status = 'delivered'`, `delivered_at = now()`, `delivered_by = user_id` inside one transaction!
-  4. Write `tests/test_qr.py` covering valid scan, double-scan, wrong camp, cancelled allocation, planned-not-dispatched allocation, and tampered QR token.
-* **Dependencies:** None.
-* **Branch & Commit:** `git commit -m "D: implement QR delivery verification API and test_qr edge cases"` -> merge to `main`.
-* **Tests & Edge Cases:** All 6 QR edge cases in `tests/test_qr.py` pass.
-* **Done When:** `python -m unittest tests/test_qr.py` is 100% green.
-
----
-
-### DAY 10 — Saturday, 19 Dec 2026 (Anomaly-Aware Triage & QR Phone Scanner UI)
+### DAY 6 — Tuesday, 15 Dec 2026 (6 AM Automation Router, QR Signing & Verify API, Admin Dashboard UI & Auth Security Check)
 
 #### Member A — `a-p2-security-check`
-* **Tasks:** Audit all new endpoints (`automation`, `transfers`, `donors`, `qr`) for strict `require_role` guards, CSRF/SameSite cookies, and input bounds; add RBAC negative tests.
-* **Exact Files:** `tests/test_auth.py`
-* **Step-by-step:**
-  1. Pull `main`.
-  2. Test every role against forbidden endpoints (`donor` -> `/camps`, `camp_officer` -> `/hubs` or `/transfers`, `hub_coordinator` -> `/priority/run`).
-* **Dependencies:** Runs against B & D merged routes.
-* **Branch & Commit:** `git commit -m "A: expand RBAC negative tests across all Phase 2 routes"` -> merge to `main`.
-* **Tests & Edge Cases:** Zero `500` errors on unauthenticated or forbidden requests.
-* **Done When:** Full auth/RBAC matrix passes in `test_auth.py`.
+* **Tasks:** Audit all merged endpoints (`auth`, `donors`, `transfers`, `camps`, `requests`, `hubs`, `stock`, `allocation`) with negative RBAC `TestClient` matrix + friendly `templates/error.html` (`403`/`404` HTML pages).
+* **Exact Files:** `tests/test_auth.py`, `templates/error.html`, `main.py`
+* **Step-by-step:** Test every role against forbidden endpoints (`0` unhandled `500`s); add clean HTML error handler preserving JSON API errors.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "A: expand RBAC negative test matrix and add friendly 403/404 HTML handler"` -> merge to `main`.
+* **Tests & Edge Cases:** Wrong role gets friendly `403`; expired session redirects cleanly to `/login?next=...`.
+* **Done When:** Full RBAC negative matrix passes in `test_auth.py`.
 
-#### Member B — `b-p2-anomaly-qr-ui`
-* **Tasks:** Add **Anomaly-Aware Triage** to `request_form.html` & `requests_router.py` + build `templates/camp_qr_scan.html` (`jsQR` camera scanner + manual token fallback).
-* **Exact Files:** `routers/requests_router.py`, `templates/request_form.html`, `templates/camp_qr_scan.html`, `tests/test_requests.py`
+#### Member B — `b-p2-automation`
+* **Tasks:** Build `routers/automation_router.py`: APScheduler 6 AM daily cron + **"Run 6 AM Job Now"** admin button + 2-day inactivity carry-forward (`inactive_flagged = TRUE`) + officer **"Confirm / Edit Draft"** flow.
+* **Exact Files:** `routers/automation_router.py`, `routers/requests_router.py`, `templates/request_list.html`, `tests/test_automation.py`
 * **Step-by-step:**
-  1. Create `b-p2-anomaly-qr-ui` from `main`.
-  2. On `POST /requests` (or AJAX pre-check): compare each requested quantity against C's `forecast_camp_item()` `[low, high]`. If outside `[low, high]` and `anomaly_reason` is empty, return a gentle non-blocking warning prompt (*"Your quantity (X) is outside the expected range [low–high]. Please add a short reason so the admin understands your situation."*), never blocking or accusing! Once submitted with reason (or flagged), save `is_anomaly = TRUE` and `anomaly_reason` for admin review.
-  3. Build `templates/camp_qr_scan.html` loading `jsQR` (CDN + local static fallback copy in `static/jsQR.js` for reliability!), opening rear phone camera via `navigator.mediaDevices.getUserMedia`, scanning QR, and calling `POST /allocation/verify-qr`—plus a manual QR code paste box fallback.
-* **Dependencies:** Calls C's `forecast_camp_item()` and D's `POST /allocation/verify-qr`.
-* **Branch & Commit:** `git commit -m "B: add non-blocking anomaly triage and jsQR phone scanner UI"`
-* **Tests & Edge Cases:** Out-of-range request without reason prompts once; with reason saves cleanly with `is_anomaly = TRUE`.
-* **Done When:** `test_requests.py` passes and `camp_qr_scan.html` loads cleanly.
+  1. `run_daily_draft_job(now=None)`: per open camp (`occupancy > 0`), generate Sphere draft if `(disaster_id, camp_id, today)` doesn't exist yet; carry forward yesterday's unconfirmed draft marking `auto_generated = TRUE`; flag `inactive_flagged = TRUE` after `>= 2` days (`INACTIVITY_THRESHOLD_DAYS`).
+  2. Expose `POST /automation/run-now` (admin) and `POST /requests/{id}/confirm-draft` (officer flips `is_draft = FALSE`).
+  3. Register APScheduler cron once safely in app lifespan/startup.
+* **Dependencies:** Uses `norms_engine.py` from Day 3.
+* **Branch & Commit:** `git commit -m "B: add 6 AM scheduler, Run Now endpoint, draft confirmation, and inactivity carry-forward"` -> merge to `main`.
+* **Tests & Edge Cases:** Running job twice produces 0 duplicate drafts; 2-day inactive officer flags camp; failed mid-camp run rolls back cleanly.
+* **Done When:** `tests/test_automation.py` passes 100%.
 
 #### Member C — `c-p2-dashboard-prep`
-* **Tasks:** Start `routers/dashboard_router.py` data queries (disaster KPIs, priority rank top-N, stock per hub, hub requirements, pending/delivered counts, active transfers).
-* **Exact Files:** `routers/dashboard_router.py`, `tests/test_dashboard.py`
-* **Step-by-step:**
-  1. Create `c-p2-dashboard-prep` from `main`.
-  2. Write SQL queries in `dashboard_router.py` scoped to active `disaster_id`: open camps count, total evacuees, active hubs count, stock per hub, pending/dispatched/delivered allocations, active donor pledges, suggested/in-transit hub transfers.
-  3. Guard `/dashboard` with `require_role("admin")`.
-* **Dependencies:** None (queries merged tables).
-* **Branch & Commit:** `git commit -m "C: build admin dashboard backend queries and KPI aggregations"`
-* **Tests & Edge Cases:** Empty disaster (`0` requests/allocations) renders `0` counts without crashes.
-* **Done When:** `/dashboard?format=json` returns accurate counts for the active disaster.
-
-#### Member D — `d-p2-alloc-polish`
-* **Tasks:** Verify `allocation_engine.py` handles `is_draft = TRUE`, `approval_status = 'pending_approval'`, `expired` donor pledges, and `emergency_override_approved` end-to-end; add unit tests.
-* **Exact Files:** `engines/allocation_engine.py`, `tests/test_allocation.py`
-* **Step-by-step:**
-  1. Pull `main`.
-  2. Add end-to-end unit tests verifying unconfirmed drafts and unapproved items are skipped, while `auto_generated` carry-forward drafts are allocated.
-* **Dependencies:** Integrates with B's draft & approval fields.
-* **Branch & Commit:** `git commit -m "D: verify draft, approval, and override filters in allocation_engine"` -> merge to `main`.
-* **Tests & Edge Cases:** Draft confirmed -> allocated; draft unconfirmed -> skipped; approval rejected -> skipped.
-* **Done When:** `test_allocation.py` passes 100%.
-
----
-
-### DAY 11 — Sunday, 20 Dec 2026 (Live HTTPS Phone Test & Part 2 Integration)
-
-#### Member A — `a-p2-https-test`
-* **Tasks:** Run Uvicorn + `cloudflared` HTTPS tunnel on laptop; verify login, camp update, and donor pledge on a real phone browser; fix any mobile CSS/redirect glitches.
-* **Exact Files:** `templates/base.html`, `static/style.css`
-* **Step-by-step:**
-  1. Start PostgreSQL + `uvicorn main:app --host 127.0.0.1 --port 8000` + `cloudflared tunnel --url http://127.0.0.1:8000`.
-  2. Test login and navigation on phone screen (`375px` width).
-* **Dependencies:** Coordinates live phone QR test with B and D.
-* **Branch & Commit:** `git commit -m "A: fix mobile navbar and form spacing from live phone test"` -> merge to `main`.
-* **Tests & Edge Cases:** Cookie works over HTTPS tunnel (`SameSite=Lax`).
-* **Done When:** Phone browser logs in and navigates all role menus smoothly.
-
-#### Member B — `b-p2-anomaly-qr-ui`
-* **Tasks:** Test live `jsQR` phone camera scan on physical/screen QR code generated by D's hub page over HTTPS; merge `b-p2-anomaly-qr-ui` -> `main`.
-* **Exact Files:** `templates/camp_qr_scan.html`, `tests/test_requests.py`
-* **Step-by-step:**
-  1. Log in as `officer1` on phone over HTTPS.
-  2. Scan Hub 1's dispatched allocation QR code on laptop screen.
-  3. Confirm status flips to `delivered` and double-scan shows friendly error.
-  4. Merge into `main`.
-* **Dependencies:** Pairs with A (HTTPS tunnel) and D (QR generation + verify API).
-* **Branch & Commit:** `git commit -m "B: verify live phone jsQR delivery scan and merge anomaly/QR UI"` -> merge to `main`.
-* **Tests & Edge Cases:** Camera permission denied falls back cleanly to manual QR paste box.
-* **Done When:** Real phone scan updates DB allocation to `delivered`.
-
-#### Member C — `c-p2-dashboard-prep`
-* **Tasks:** Build `templates/admin_dashboard.html` extending `base.html`: ranked priority table, stock per hub, hub requirements, pending vs delivered counts, forecast vs actual table, and flagged anomalies / inactive officers / unlisted queue panels.
+* **Tasks:** Build `templates/admin_dashboard.html` extending `base.html`: ranked priority table, stock per hub, hub requirements (`hub_req`), pending/dispatched/delivered counts, forecast vs actual table (clearly disclosing `Synthetic + Pilot` vs `Sphere Baseline`), and flagged anomalies / inactive officers / unlisted queue links.
 * **Exact Files:** `templates/admin_dashboard.html`, `routers/dashboard_router.py`
-* **Step-by-step:**
-  1. Create clean Tailwind card grid + tabs/sections on `admin_dashboard.html`.
-  2. Wire links to approve unlisted items, approve emergency overrides, approve suggested `hub_transfers`, and inspect inactive officers (`>= 2` days).
-* **Dependencies:** Uses `base.html` from A and queries from Day 10.
+* **Step-by-step:** Build clean Tailwind responsive dashboard grid wiring shortcut links to `/admin/approvals` and `POST /transfers/suggest`.
+* **Dependencies:** Uses `base.html` and Day 5 backend queries.
 * **Branch & Commit:** `git commit -m "C: build admin_dashboard.html with KPIs, forecast vs actual, and triage flags"`
-* **Tests & Edge Cases:** Flagged anomalies show officer's plain explanation clearly without accusing language.
+* **Tests & Edge Cases:** Anomalies show officer explanation plainly without accusing language.
 * **Done When:** `/dashboard` renders cleanly for `admin1`.
 
-#### Member D — `d-p2-qr-live`
-* **Tasks:** Verify Hub Coordinator workflow (`hub1` on laptop/phone): receive urgent & surplus donations (with expiry dates), run rule-based transfer suggestion -> admin approve -> dispatch -> confirm, and dispatch allocation for B's phone QR scan.
-* **Exact Files:** `templates/hub_dashboard.html`, `templates/hub_transfers.html`
+#### Member D — `d-p2-qr-backend`
+* **Tasks:** Add HMAC-signed `qr_token` generation (`itsdangerous` `{allocation_id, camp_id, disaster_id}`) on `POST /allocation/{id}/dispatch`, printable QR image (`GET /allocation/{id}/qr.png`), and transactional QR verification API (`POST /allocation/verify-qr`, `POST /allocation/{id}/deliver` with `FOR UPDATE` locks) + `tests/test_qr.py`.
+* **Exact Files:** `routers/allocation_router.py`, `templates/hub_dashboard.html`, `tests/test_qr.py`
 * **Step-by-step:**
-  1. Test Hub 1 -> Hub 2 rule-based transfer lifecycle end-to-end.
-  2. Verify QR card prints/displays legibly for phone scanning.
-* **Dependencies:** Pairs with B on QR scan test.
-* **Branch & Commit:** `git commit -m "D: polish hub_dashboard QR cards and transfer action buttons"` -> merge to `main`.
-* **Tests & Edge Cases:** Transfer cannot be confirmed twice; closed hub blocked.
-* **Done When:** Hub transfer + QR dispatch flow verified end-to-end.
+  1. Generate and store `qr_token` on dispatch; add QR display/print card on `hub_dashboard.html`.
+  2. On `/verify-qr`: decode HMAC, verify owning `camp_officer` (or `admin`, rejecting wrong camp `403`), lock row `FOR UPDATE`, reject `'delivered'`/`'cancelled'`/`'planned'`, flip `'dispatched'` -> `'delivered'` + set `delivered_at`/`delivered_by`.
+  3. Write `tests/test_qr.py` testing valid scan, double-scan, wrong camp, cancelled, planned-not-dispatched, and tampered token.
+* **Dependencies:** Uses `qrcode`/`segno` in `requirements.txt`.
+* **Branch & Commit:** `git commit -m "D: implement signed QR generation, printable QR slips, and verify-qr API"` -> merge to `main`.
+* **Tests & Edge Cases:** All 6 QR edge cases pass 100%.
+* **Done When:** `tests/test_qr.py` is 100% green on `main`.
 
 ---
 
-### DAY 12 — Monday, 21 Dec 2026 (Leaflet Map & Admin Triage Panels)
+### DAY 7 — Wednesday, 16 Dec 2026 (Anomaly-Aware Triage, Phone QR Scanner UI, Leaflet Map & HTTPS Guide)
 
-#### Member A — `a-p2-polish`
-* **Tasks:** Update `base.html` navbar with final links (`/dashboard`, `/admin/disasters`, `/offices`, `/hubs`, `/transfers`, `/automation`, `/donor/requirements`, `/camps/qr-scan`) scoped strictly by role; verify `403` error template rendering.
-* **Exact Files:** `templates/base.html`, `templates/error.html`, `main.py`
-* **Step-by-step:**
-  1. Add clean custom HTML error handler for `403`/`404` for browser requests while keeping JSON errors for API clients.
-  2. Verify every navbar link matches the exact role permissions.
-* **Dependencies:** Coordinates route URLs with B, C, D.
-* **Branch & Commit:** `git commit -m "A: finalize role navbar links and friendly 403/404 error page"` -> merge to `main`.
-* **Tests & Edge Cases:** `donor` sees donor links only; `officer` sees own camp, requests, incoming supplies, QR scan, and emergency button.
-* **Done When:** All 4 role menus have zero dead links and friendly `403` page.
+#### Member A — `a-p2-https-guide`
+* **Tasks:** Write `docs/HTTPS_DEMO_SETUP.md` (free `cloudflared` quick tunnel for phone camera QR + `localhost` fallback) and add OTP resend with cooldown (`POST /auth/resend-otp`) + mobile auth UI polish.
+* **Exact Files:** `docs/HTTPS_DEMO_SETUP.md`, `routers/auth_router.py`, `templates/accept_invite.html`, `templates/register_donor.html`, `tests/test_auth.py`
+* **Step-by-step:** Document exact Windows `uvicorn` + `cloudflared tunnel --url http://127.0.0.1:8000` commands; verify expired OTP resend preserves user details.
+* **Dependencies:** Unlocks Day 8 live phone HTTPS testing.
+* **Branch & Commit:** `git commit -m "A: add free cloudflared HTTPS setup guide and OTP resend endpoint"` -> merge to `main`.
+* **Tests & Edge Cases:** Tunnel unavailable -> plain `localhost` manual QR entry fallback documented cleanly.
+* **Done When:** `HTTPS_DEMO_SETUP.md` ready and `test_auth.py` passes.
 
-#### Member B — `b-p2-admin-queues`
-* **Tasks:** Build admin UI pages/modals for approving `requires_approval` items, `unlisted_item_requests`, and cross-hub **emergency overrides** (`Rule 4`).
-* **Exact Files:** `templates/admin_approvals.html`, `routers/requests_router.py`, `tests/test_requests.py`
+#### Member B — `b-p2-anomaly-qr-ui`
+* **Tasks:** Add non-blocking **Anomaly-Aware Triage** to `request_form.html`/`requests_router.py` and build `templates/camp_qr_scan.html` (`jsQR` rear camera + local `static/jsQR.js` + manual QR token paste fallback).
+* **Exact Files:** `routers/requests_router.py`, `templates/request_form.html`, `templates/camp_qr_scan.html`, `tests/test_requests.py`
 * **Step-by-step:**
-  1. Create `/admin/approvals` (`admin` only) listing pending approval items, unlisted item requests, and emergency override requests.
-  2. Wire Approve / Reject POST actions inside transactions.
-* **Dependencies:** Linked from C's dashboard and A's navbar.
-* **Branch & Commit:** `git commit -m "B: add admin approvals UI for restricted items, unlisted items, and emergency overrides"` -> merge to `main`.
-* **Tests & Edge Cases:** Rejecting an approval item updates status cleanly without affecting other items in the same request.
-* **Done When:** Admin can approve/reject all 3 queue types from UI and `test_requests.py` passes.
+  1. Compare requested quantity against C's `forecast_camp_item()` `[low, high]`; if outside and `anomaly_reason` empty, prompt gently without blocking or accusing; with reason, save `is_anomaly = TRUE` + `anomaly_reason` for admin dashboard.
+  2. Build `camp_qr_scan.html` calling D's `POST /allocation/verify-qr`.
+* **Dependencies:** Uses C's `forecast_camp_item()` and D's `/verify-qr`.
+* **Branch & Commit:** `git commit -m "B: add non-blocking anomaly triage and jsQR phone scanner UI"` -> merge to `main`.
+* **Tests & Edge Cases:** Out-of-range qty prompts once without blocking; camera permission denied falls back cleanly to manual input.
+* **Done When:** `test_requests.py` passes and scanner UI loads cleanly.
 
 #### Member C — `c-p2-dashboard-map`
-* **Tasks:** Add interactive **Leaflet map** (free OpenStreetMap tiles via CDN) to `admin_dashboard.html` showing active disaster camps (colored by priority tier/emergency) and active disaster hubs + camp-to-hub assignment lines.
+* **Tasks:** Add interactive **Leaflet map** (free OpenStreetMap tiles via CDN) to `admin_dashboard.html` plotting active disaster camps (colored by priority/emergency), active hubs, and camp-to-hub assignment lines -> merge to `main`.
 * **Exact Files:** `templates/admin_dashboard.html`, `routers/dashboard_router.py`, `tests/test_dashboard.py`
-* **Step-by-step:**
-  1. Pass GeoJSON/JSON coordinates for open `disaster_camps` (plus optional toggle for standby shelters), active `disaster_hubs`, and `camp_hub_assignments` lines to `admin_dashboard.html`.
-  2. Render Leaflet map (`L.map`, marker cluster or color-coded circle markers, popup showing camp name, occupancy/capacity, SAW score, assigned hub, emergency badge).
-  3. Write `tests/test_dashboard.py`.
-* **Dependencies:** Uses `base.html` from A.
-* **Branch & Commit:** `git commit -m "C: add interactive Leaflet map to admin_dashboard and test_dashboard suite"` -> merge to `main`.
-* **Tests & Edge Cases:** Map handles empty active camps (`0` markers) and malformed coordinates safely.
-* **Done When:** Leaflet map renders Kerala camps & hubs cleanly on laptop and phone; `test_dashboard.py` passes.
+* **Step-by-step:** Pass GeoJSON/JSON coordinates for open `disaster_camps` (with optional standby toggle), active `disaster_hubs`, and `camp_hub_assignments` lines; test empty & district-filtered states.
+* **Dependencies:** Uses `base.html`.
+* **Branch & Commit:** `git commit -m "C: add interactive Leaflet map to admin_dashboard"` -> merge to `main`.
+* **Tests & Edge Cases:** Handles `0` open camps and missing coordinates safely.
+* **Done When:** Leaflet map renders cleanly on laptop and phone; `test_dashboard.py` passes on `main`.
 
 #### Member D — `d-p2-stock-tests`
-* **Tasks:** Add comprehensive tests in `tests/test_allocation.py` and `tests/test_transfers.py` covering multi-hub fair split, own-camp protection vs admin emergency override, and perishable FEFO expiration.
-* **Exact Files:** `tests/test_allocation.py`, `tests/test_transfers.py`
-* **Step-by-step:**
-  1. Pull `main` and write targeted tests for Rules 1–7.
-  2. Verify zero regression across all Phase 1 + Phase 2 tests.
-* **Dependencies:** Integrates with B's emergency override approval.
-* **Branch & Commit:** `git commit -m "D: add allocation rule 3/4/5 and FEFO batch edge-case tests"` -> merge to `main`.
-* **Tests & Edge Cases:** Own-camp stock protected when outside camp is not emergency-approved; released when admin approves override.
-* **Done When:** `test_allocation.py` and `test_transfers.py` are 100% green.
+* **Tasks:** Expand `test_allocation.py`, `test_transfers.py`, and `test_qr.py` for combined Rule 3/4/5 edge cases, concurrent locks, and audit ledger (`SUM(stock_movements) == stock.qty_available`).
+* **Exact Files:** `tests/test_allocation.py`, `tests/test_transfers.py`, `tests/test_qr.py`
+* **Step-by-step:** Pull `main` and add multi-hub/transfer/QR integration edge-case tests.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "D: expand Rule 3/4/5, transfer, and QR verification tests"` -> merge to `main`.
+* **Tests & Edge Cases:** Zero negative stock, zero double allocations across all tests.
+* **Done When:** All D suites are 100% green on `main`.
 
 ---
 
-### DAY 13 — Tuesday, 22 Dec 2026 (Pre-Break Integration Gate & Full Regression Check)
+### DAY 8 — Thursday, 17 Dec 2026 (Live Laptop + Phone HTTPS & `jsQR` End-to-End Test)
+
+#### Member A — `a-p2-https-test`
+* **Tasks:** Start `uvicorn` + `cloudflared` HTTPS tunnel on laptop; verify login, OTP, camp update, and donor pledge on a real phone browser (`375px`); finalize role navbar links in `templates/base.html`.
+* **Exact Files:** `templates/base.html`, `static/style.css`
+* **Step-by-step:** Test every role navbar link on phone & desktop over HTTPS; fix any mobile CSS spacing glitches.
+* **Dependencies:** Pairs with B & D live QR test.
+* **Branch & Commit:** `git commit -m "A: verify live phone HTTPS tunnel session and finalize role navbar links"` -> merge to `main`.
+* **Tests & Edge Cases:** Cookie `SameSite=Lax` works seamlessly over HTTPS tunnel.
+* **Done When:** Phone logs in and navigates all role views smoothly.
+
+#### Member B — `b-p2-qr-live`
+* **Tasks:** Execute live phone `jsQR` camera scan over HTTPS against D's QR slip; verify status flips to `'delivered'`, double-scan rejects cleanly, and manual fallback works; test full officer automation + anomaly flow.
+* **Exact Files:** `templates/camp_qr_scan.html`, `templates/request_form.html`, `tests/test_automation.py`
+* **Step-by-step:** Scan laptop screen QR with phone rear camera; confirm `'delivered'`; test manual paste fallback.
+* **Dependencies:** Pairs with A (HTTPS) & D (QR dispatch).
+* **Branch & Commit:** `git commit -m "B: verify live phone jsQR delivery scan and camera fallback"` -> merge to `main`.
+* **Tests & Edge Cases:** Dim lighting / camera denied fallback works cleanly.
+* **Done When:** Live phone scan updates PostgreSQL allocation to `'delivered'`.
+
+#### Member C — `c-p2-dashboard-polish`
+* **Tasks:** Polish `admin_dashboard.html` district filter, Leaflet map popup readability on mobile screens, and 1-click **"Suggest Rebalancing Transfers"** + **"Run 6 AM Job Now"** shortcuts.
+* **Exact Files:** `templates/admin_dashboard.html`, `routers/dashboard_router.py`, `tests/test_dashboard.py`
+* **Step-by-step:** Verify map & KPI cards render smoothly on phone and laptop side by side; test empty-district filter.
+* **Dependencies:** Uses A's HTTPS tunnel for phone preview.
+* **Branch & Commit:** `git commit -m "C: polish admin_dashboard map popups and district filter for mobile"` -> merge to `main`.
+* **Tests & Edge Cases:** District with 0 active camps shows clean empty notice.
+* **Done When:** `test_dashboard.py` passes and mobile dashboard looks sharp.
+
+#### Member D — `d-p2-qr-live`
+* **Tasks:** Verify Hub Coordinator flow live on phone & laptop (receive urgent/surplus + perishable donations, suggest/approve/dispatch/confirm transfer, generate & display QR slip for B's phone scan, write off expired batch).
+* **Exact Files:** `templates/hub_dashboard.html`, `templates/hub_transfers.html`
+* **Step-by-step:** Walk through full Hub 1 -> Hub 2 transfer + allocation dispatch + B's phone scan verification.
+* **Dependencies:** Pairs with B & A live test.
+* **Branch & Commit:** `git commit -m "D: polish hub mobile QR slips and transfer action UX from live test"` -> merge to `main`.
+* **Tests & Edge Cases:** Transfer role boundaries and stock ledger totals match 1:1.
+* **Done When:** Full hub & QR dispatch flow verified live.
+
+---
+
+### DAY 9 — Friday, 18 Dec 2026 (Concurrency, Scheduler Lock & Edge-Case Hardening I)
+
+#### Member A — `a-p2-hardening`
+* **Tasks:** Test session expiry mid-form across every POST route (`login`, `donors`, `disasters`, `assignments`) and verify zero `500` errors on expired cookies -> `tests/test_auth.py`.
+* **Exact Files:** `deps.py`, `tests/test_auth.py`
+* **Step-by-step:** Submit expired-cookie POST and GET requests; verify HTML redirects to `/login?next=...&expired=1` cleanly and JSON returns `401`.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "A: verify mid-form session expiry handling across all A POST routes"` -> merge to `main`.
+* **Tests & Edge Cases:** Session expiry preserves safe `next` path.
+* **Done When:** `test_auth.py` passes 100%.
+
+#### Member B — `b-p2-hardening`
+* **Tasks:** Harden APScheduler singleton startup guard (no duplicate 6 AM cron jobs under `uvicorn --reload`), test combined `requires_approval` + `is_anomaly`, and test `pending` direct pledge cancellation when a camp closes -> `tests/test_automation.py`, `tests/test_camps.py`.
+* **Exact Files:** `routers/automation_router.py`, `routers/camps_router.py`, `tests/test_automation.py`, `tests/test_camps.py`
+* **Step-by-step:** Add scheduler guard + rollback-on-failure test for `run_daily_draft_job`.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "B: harden APScheduler startup guard and combined request edge cases"` -> merge to `main`.
+* **Tests & Edge Cases:** Failure mid-camp rolls back cleanly with zero partial drafts.
+* **Done When:** `test_automation.py` & `test_camps.py` pass 100%.
+
+#### Member C — `c-p2-hardening`
+* **Tasks:** Enforce deterministic `random_state=42` across synthetic generator & QRF training and verify cold-start fallback & evaluation metrics are 100% reproducible across runs -> `tests/test_forecast.py`.
+* **Exact Files:** `engines/forecast_engine.py`, `tests/test_forecast.py`
+* **Step-by-step:** Run forecast twice on identical inputs and assert identical `[low, median, high]` & MAE/coverage outputs.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "C: enforce deterministic random_state=42 in forecast_engine"` -> merge to `main`.
+* **Tests & Edge Cases:** Identical inputs always yield identical intervals.
+* **Done When:** `test_forecast.py` passes 100%.
+
+#### Member D — `d-p2-hardening`
+* **Tasks:** Build multi-threaded simultaneous `run_allocation()` stress test in `tests/test_allocation.py` proving `SELECT ... FOR UPDATE` prevents negative stock and double allocation when two admins click Allocate simultaneously -> `tests/test_allocation.py`.
+* **Exact Files:** `engines/allocation_engine.py`, `tests/test_allocation.py`
+* **Step-by-step:** Launch 2 concurrent threads running `run_allocation()` on scarce stock; assert total allocated <= available stock and zero unhandled `500`s.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "D: add concurrent run_allocation lock stress test"` -> merge to `main`.
+* **Tests & Edge Cases:** Concurrent admins cannot oversell stock.
+* **Done When:** Concurrency test passes 100%.
+
+---
+
+### DAY 10 — Saturday, 19 Dec 2026 (Fresh Schema Parity & Audit Completeness)
+
+#### Member A — `a-p2-parity`
+* **Tasks:** Verify fresh DB bootstrap (`schema.sql` -> `load_seed.py`) produces identical tables, columns, and constraints as migrated DB (`001 -> 002 -> 003`), verify `stock_movements` CHECK constraint covers all 7 reasons, verify `.env.example` lists every env key.
+* **Exact Files:** `schema.sql`, `migrations/*`, `.env.example`, `tests/test_normalization.py`
+* **Step-by-step:** Diff `information_schema.columns` between fresh schema and migrated DB; resolve any drift.
+* **Dependencies:** None.
+* **Branch & Commit:** `git commit -m "A: verify schema.sql matches migrations 001-003 column-for-column"` -> merge to `main`.
+* **Tests & Edge Cases:** Invalid `stock_movements` reason/FK pair raises `IntegrityError`.
+* **Done When:** Fresh and migrated DBs match 100%.
+
+#### Member B — `b-p2-officer-e2e`
+* **Tasks:** Run complete Camp Officer UI audit under `DEV_BYPASS_LOGIN=false`: OTP invite accept -> daily update -> 6 AM Run Now -> confirm draft -> anomaly reason -> emergency -> direct camp donation -> phone QR scan.
+* **Exact Files:** `tests/test_camps.py`, `tests/test_requests.py`, `tests/test_automation.py`
+* **Step-by-step:** Execute every officer flow end-to-end and fix any form/redirect edge glitches.
+* **Dependencies:** Uses merged `main`.
+* **Branch & Commit:** `git commit -m "B: resolve officer E2E polish findings"` -> merge to `main`.
+* **Tests & Edge Cases:** Cancelled request cannot be escalated (`400`).
+* **Done When:** All B suites pass 100%.
+
+#### Member C — `c-p2-eval-check`
+* **Tasks:** Verify SAW priority runs, QRF synthetic vs pilot metrics, and Leaflet map across all 14 Kerala districts; write initial `docs/FORECAST_EVAL.md` metrics draft from actual script output.
+* **Exact Files:** `docs/FORECAST_EVAL.md`, `tests/test_priority.py`, `tests/test_forecast.py`, `tests/test_dashboard.py`
+* **Step-by-step:** Run evaluation benchmark and copy observed numbers into `FORECAST_EVAL.md` (no invented metrics!).
+* **Dependencies:** Uses merged `main`.
+* **Branch & Commit:** `git commit -m "C: record verified QRF vs baseline evaluation metrics in FORECAST_EVAL.md"` -> merge to `main`.
+* **Tests & Edge Cases:** Cold-start baseline fallback confirmed.
+* **Done When:** All C suites pass 100%.
+
+#### Member D — `d-p2-hub-e2e`
+* **Tasks:** Verify full Hub Coordinator supply lifecycle under `DEV_BYPASS_LOGIN=false` (register office -> activate hub -> receive surplus + perishable -> rule-based transfer -> fair allocation -> printable QR -> dispatch -> deliver).
+* **Exact Files:** `tests/test_allocation.py`, `tests/test_transfers.py`, `tests/test_qr.py`
+* **Step-by-step:** Verify `stock.qty_available` equals `SUM(stock_movements.change_qty)` at every step.
+* **Dependencies:** Uses merged `main`.
+* **Branch & Commit:** `git commit -m "D: verify full hub supply lifecycle and movement ledger parity"` -> merge to `main`.
+* **Tests & Edge Cases:** Double-confirm transfer and expired batch rejection verified.
+* **Done When:** All D suites pass 100%.
+
+---
+
+### DAY 11 — Sunday, 20 Dec 2026 (Buddy Verification Round 1 Across A/B/C/D)
 
 #### Member A
-* **Tasks:** Pull all branches into `main`, test fresh migration `001 -> 002 -> 003 -> 004` on a copy of the database, verify `.env.example` and `DEV_BYPASS_LOGIN=false` behavior.
-* **Exact Files:** `migrations/*`, `.env.example`
-* **Step-by-step:** Run `python migrations/run_migration.py`, verify `6,377` camps preserved, run `python -m unittest discover -s tests`.
-* **Dependencies:** Coordinates with B, C, D before Christmas break.
-* **Branch & Commit:** `git commit -m "A: verify clean pre-break main merge and migration idempotency"` -> push `main`.
-* **Tests & Edge Cases:** All auth, donor, and normalization tests pass.
-* **Done When:** Clean `main` pushed to GitHub (`origin/main`) with 0 failing tests.
+* **Tasks:** Buddy-check Member B's entire officer/automation workflow on phone & laptop; fix any A-side auth/donor bugs logged by Member D.
+* **Exact Files:** `tests/test_auth.py`, `tests/test_donations.py`
+* **Step-by-step:** Exercise B's pages in browser; fix any A issues found by D.
+* **Dependencies:** Buddy matrix (`A->B`, `B->C`, `C->D`, `D->A`).
+* **Branch & Commit:** `git commit -m "A: fix Round-1 buddy-check findings"` -> merge to `main`.
+* **Tests & Edge Cases:** Full test suite passes.
+* **Done When:** D signs off on A's auth/donor flows.
 
 #### Member B
-* **Tasks:** Test complete officer lifecycle before break: OTP invite activation -> daily update -> 6 AM Run Now -> confirm draft -> anomaly prompt -> emergency request -> direct camp donation receipt -> QR scan.
+* **Tasks:** Buddy-check Member C's priority, QRF forecast, dashboard & map; fix any B-side issues logged by Member A.
 * **Exact Files:** `tests/test_camps.py`, `tests/test_requests.py`, `tests/test_automation.py`
-* **Step-by-step:** Execute every officer workflow manually and via `unittest`; fix any small UI/validation glitches found.
-* **Dependencies:** Uses merged `main`.
-* **Branch & Commit:** `git commit -m "B: fix pre-break officer workflow edge cases"` -> merge to `main`.
-* **Tests & Edge Cases:** Same-day duplicate, capacity check, 2-day inactivity flag.
-* **Done When:** All B tests pass 100%.
+* **Step-by-step:** Exercise C's dashboard/priority pages; fix any B issues found by A.
+* **Dependencies:** Buddy matrix.
+* **Branch & Commit:** `git commit -m "B: fix Round-1 buddy-check findings"` -> merge to `main`.
+* **Tests & Edge Cases:** Full test suite passes.
+* **Done When:** A signs off on B's officer/automation flows.
 
 #### Member C
-* **Tasks:** Verify QRF forecast accuracy report, priority run per disaster, and Leaflet map across all 14 districts before break.
+* **Tasks:** Buddy-check Member D's offices, hubs, transfers, fair allocation & QR API; fix any C-side issues logged by Member B.
 * **Exact Files:** `tests/test_priority.py`, `tests/test_forecast.py`, `tests/test_dashboard.py`
-* **Step-by-step:** Run all C suites; document baseline vs QRF MAE & coverage numbers in `docs/FORECAST_EVAL.md` (or section for report).
-* **Dependencies:** Uses merged `main`.
-* **Branch & Commit:** `git commit -m "C: verify pre-break forecast, priority, and dashboard suites"` -> merge to `main`.
-* **Tests & Edge Cases:** Cold-start baseline fallback verified.
-* **Done When:** All C tests pass 100%.
+* **Step-by-step:** Exercise D's hub/transfer pages; fix any C issues found by B.
+* **Dependencies:** Buddy matrix.
+* **Branch & Commit:** `git commit -m "C: fix Round-1 buddy-check findings"` -> merge to `main`.
+* **Tests & Edge Cases:** Full test suite passes.
+* **Done When:** B signs off on C's forecast/dashboard flows.
 
 #### Member D
-* **Tasks:** Verify full supply-side lifecycle before break: activate government office as hub -> receive donor surplus + perishable -> rule-based transfer suggest/approve/dispatch/confirm -> fair allocation -> dispatch QR -> deliver.
+* **Tasks:** Buddy-check Member A's OTP invites, donor self-registration, donor camp/hub pledges & disaster switching prep; fix any D-side issues logged by Member C.
 * **Exact Files:** `tests/test_allocation.py`, `tests/test_transfers.py`, `tests/test_qr.py`
-* **Step-by-step:** Run all D tests and check `stock_movements` audit ledger matches `stock.qty_available` 1:1.
+* **Step-by-step:** Exercise A's auth/donor flows; fix any D issues found by C.
+* **Dependencies:** Buddy matrix.
+* **Branch & Commit:** `git commit -m "D: fix Round-1 buddy-check findings"` -> merge to `main`.
+* **Tests & Edge Cases:** Full test suite passes.
+* **Done When:** C signs off on D's hub/allocation/QR flows.
+
+---
+
+### DAY 12 — Monday, 21 Dec 2026 (Code Cleanup & Pre-Break Regression Gate)
+
+#### Member A
+* **Tasks:** Clean up unused imports/routes across `main.py`, `deps.py`, `auth_router.py`, `donors_router.py`; run `python -m compileall .` and full test suite; push clean `main`.
+* **Exact Files:** `main.py`, `deps.py`, `routers/auth_router.py`, `routers/donors_router.py`
+* **Step-by-step:** Pull all buddy fixes into `main`, verify `compileall`, push `origin/main`.
+* **Dependencies:** Coordinates with B, C, D before Christmas leave.
+* **Branch & Commit:** `git commit -m "A: pre-break code cleanup and full regression verification"` -> push `main`.
+* **Tests & Edge Cases:** `python -m unittest discover -s tests` passes 100%.
+* **Done When:** Clean `main` pushed to GitHub (`origin/main`) with 0 failures.
+
+#### Member B
+* **Tasks:** Clean up B routers/engines (`camps`, `requests`, `items`, `automation`, `norms_engine`); verify zero debug prints and 100% passing B tests on `main`.
+* **Exact Files:** `routers/camps_router.py`, `routers/requests_router.py`, `routers/automation_router.py`, `engines/norms_engine.py`
+* **Step-by-step:** Pull `main`, remove debug code, re-run full test suite.
+* **Dependencies:** Synced with `main`.
+* **Branch & Commit:** `git commit -m "B: pre-break cleanup and test verification"` -> merge to `main`.
+* **Tests & Edge Cases:** All B tests pass 100%.
+* **Done When:** Zero open B issues before break.
+
+#### Member C
+* **Tasks:** Verify C modules (`priority_router`, `forecast_engine`, `dashboard_router`) pass cleanly on fresh pull of `main`.
+* **Exact Files:** `routers/priority_router.py`, `engines/forecast_engine.py`, `routers/dashboard_router.py`
+* **Step-by-step:** Pull `main`, verify metrics & map routes cleanly, run full suite.
+* **Dependencies:** Synced with `main`.
+* **Branch & Commit:** `git commit -m "C: pre-break cleanup and test verification"` -> merge to `main`.
+* **Tests & Edge Cases:** All C tests pass 100%.
+* **Done When:** Zero open C issues before break.
+
+#### Member D
+* **Tasks:** Verify D modules (`hubs_router`, `stock_router`, `allocation_router`, `transfer_engine`, `allocation_engine`) pass cleanly on fresh pull of `main`.
+* **Exact Files:** `routers/hubs_router.py`, `routers/stock_router.py`, `routers/allocation_router.py`, `engines/transfer_engine.py`, `engines/allocation_engine.py`
+* **Step-by-step:** Pull `main`, verify no leftover TODOs or failures, run full suite.
+* **Dependencies:** Synced with `main`.
+* **Branch & Commit:** `git commit -m "D: pre-break cleanup and test verification"` -> merge to `main`.
+* **Tests & Edge Cases:** All D tests pass 100%.
+* **Done When:** Team enters Christmas leave with a clean, green `origin/main`!
+
+---
+
+### DAY 13 — Tuesday, 22 Dec 2026 (Light Sync & Pre-Leave Checkpoint Buffer)
+
+#### Member A
+* **Tasks:** Verify PostgreSQL backup (`pg_dump`), confirm every teammate's laptop passes `unittest discover -s tests` on latest `origin/main`, lock pre-leave checkpoint tag.
+* **Exact Files:** `.env.example`, `migrations/*`
+* **Step-by-step:** Run `python migrations/run_migration.py`, assert `6,377` camps preserved, verify `DEV_BYPASS_LOGIN=false` startup works cleanly.
+* **Dependencies:** All members pulled `main`.
+* **Branch & Commit:** `git tag pre-christmas-checkpoint` (optional local/remote tag).
+* **Tests & Edge Cases:** Fresh clone + migration check passes.
+* **Done When:** Pre-break checkpoint verified across all 4 laptops.
+
+#### Member B
+* **Tasks:** Confirm all officer workflows work cleanly on teammate/phone browser and review Day 14 post-break reachability specs (`camp_hub_blocks`).
+* **Exact Files:** `tests/test_camps.py`
+* **Step-by-step:** Run `python -m unittest discover -s tests` on latest `main`.
 * **Dependencies:** Uses merged `main`.
-* **Branch & Commit:** `git commit -m "D: verify pre-break allocation, transfer, and QR test suites"` -> merge to `main`.
-* **Tests & Edge Cases:** Zero negative stock, zero double allocations.
-* **Done When:** All D tests pass 100% and `main` is pushed to GitHub cleanly before break.
+* **Branch & Commit:** Clean working tree before break.
+* **Tests & Edge Cases:** Zero failures.
+* **Done When:** Ready for Christmas leave; Day 14 task queued cleanly.
+
+#### Member C
+* **Tasks:** Verify authentic high-capacity Kerala shelter IDs/names to feature in Day 15 `seed/demo_scenario.py` and confirm Day 13 regression pass.
+* **Exact Files:** `seed/seed_camps.csv` (read-only lookup)
+* **Step-by-step:** List exact 6–8 Kerala camp IDs from `camps` (capacities 300–500) so `demo_scenario.py` writes cleanly on Day 15.
+* **Dependencies:** Uses merged `main`.
+* **Branch & Commit:** Clean working tree before break.
+* **Tests & Edge Cases:** Zero failures.
+* **Done When:** Shelter IDs documented for Day 15 demo seed script.
+
+#### Member D
+* **Tasks:** Confirm all hub, batch, transfer, fair allocation, and QR tests pass cleanly on latest `origin/main` and review Day 14 `camp_hub_blocks` skip filter.
+* **Exact Files:** `tests/test_allocation.py`
+* **Step-by-step:** Run `python -m unittest discover -s tests` on latest `main`.
+* **Dependencies:** Uses merged `main`.
+* **Branch & Commit:** Clean working tree before break.
+* **Tests & Edge Cases:** Zero failures.
+* **Done When:** Ready for Christmas leave cleanly!
 
 ---
 
@@ -807,7 +714,7 @@
 * **Step-by-step:**
   1. Create `c-p2-demo-mode` from `main`.
   2. Build `python seed/demo_scenario.py --reset` so it **resets only demo disaster operational tables** (preserving all 6,377 authentic Kerala shelters and 196 items—never truncating `camps` or `items`!), activates real high-capacity camps (e.g., `Govt College, Ambalapuzha` cap 500, `Govt Model HSS Ambalapuzha` cap 400, `NSS GIRLS HS Pandalam` cap 300, `Govt VHSS Vellanad` cap 500, `GLPS Kaithakkal Kappamchal` cap 500, `Govt Tribal HSS Peringasherri` cap 400), activates 3 government office hubs, seeds 3 days of realistic `camp_daily_updates`, and sets limited hub stock.
-* **Dependencies:** Uses `seed_users.py` (A) and `003`/`004` schema.
+* **Dependencies:** Uses `seed_users.py` (A) and the migrated `003` multi-disaster schema.
 * **Branch & Commit:** `git commit -m "C: implement non-destructive 1-command Disaster Demo Mode reset script"`
 * **Tests & Edge Cases:** Running `--reset` twice produces identical clean counts and preserves 6,377 camps.
 * **Done When:** `python seed/demo_scenario.py --reset` runs in `< 3s` cleanly.
@@ -998,7 +905,7 @@
 
 #### Member A
 * **Tasks:** Review `stock_movements` audit trail completeness across all operations (`donation_received`, `allocation`, `manual_adjustment`, `transfer_reserve`, `transfer_in`, `transfer_cancel_refund`, camp-close refund).
-* **Exact Files:** `migrations/004_phase2_workflow_cols.sql` (verify constraint covers all movement reasons), `tests/test_normalization.py`
+* **Exact Files:** `migrations/003_multi_disaster_and_rules.sql` (verify constraint covers all movement reasons), `tests/test_normalization.py`
 * **Step-by-step:** Verify `chk_stock_movements_ref` accepts transfer movements with `transfer_id` and rejects invalid reason/FK combinations.
 * **Dependencies:** Coordinates with D.
 * **Branch & Commit:** `git commit -m "A: verify stock_movements CHECK constraint for all transfer reasons"` -> merge to `main`.
@@ -1045,7 +952,7 @@
 * **Exact Files:** `schema.sql`, `migrations/*`, `tests/test_normalization.py`
 * **Step-by-step:** Compare column lists in a clean DB created from `schema.sql` vs migrated DB; fix any discrepancy.
 * **Dependencies:** None.
-* **Branch & Commit:** `git commit -m "A: align schema.sql 100% with migrations 001-004"` -> merge to `main`.
+* **Branch & Commit:** `git commit -m "A: align schema.sql 100% with migrations 001-003"` -> merge to `main`.
 * **Tests & Edge Cases:** `test_normalization.py` passes.
 * **Done When:** Fresh DB and migrated DB schemas match column-for-column.
 
@@ -1393,7 +1300,7 @@
 ### DAY 30 — Wednesday, 13 Jan 2027 (Documentation Day)
 
 #### Member A
-* **Tasks:** Update `README.md`, `docs/NORMALIZATION_NOTES.md` (with `003` & `004` multi-disaster/assignment/batch schema), and `docs/HTTPS_DEMO_SETUP.md`.
+* **Tasks:** Update `README.md`, `docs/NORMALIZATION_NOTES.md` (with `003` multi-disaster/assignment/batch schema), and `docs/HTTPS_DEMO_SETUP.md`.
 * **Exact Files:** `README.md`, `docs/NORMALIZATION_NOTES.md`, `docs/HTTPS_DEMO_SETUP.md`
 * **Step-by-step:** Ensure every file link, setup command, and placeholder disclosure (`SAW_WEIGHTS`, Sphere norms, synthetic QRF data) is 100% accurate to final code.
 * **Dependencies:** Code locked on Day 29.
