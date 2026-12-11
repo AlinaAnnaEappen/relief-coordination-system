@@ -8,24 +8,32 @@ All tests run purely in-memory with Python stdlib and require NO DB connection.
 """
 
 import csv
+import math
 import os
+import random
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from engines import forecast_engine
 from engines.forecast_engine import (
     ACCESS_DIFFICULTY_SCALE,
     DAMAGE_LEVEL_SCALE,
+    HAS_QRF,
     SPHERE_FOOD_ENERGY_KCAL_PER_PERSON_PER_DAY,
     SPHERE_NORMS,
     SPHERE_WATER_RANGES_LITRES,
     VALID_NORM_STATUSES,
+    evaluate_models,
+    forecast_demand,
     generate_synthetic_history,
     get_core_forecast_items,
+    train_qrf,
 )
 
 REQUIRED_ROW_KEYS = {
@@ -192,6 +200,236 @@ class TestSphereNormsCatalog(unittest.TestCase):
             self.assertEqual(entry["unit"], row["unit"])
             expected_consumable = "Y" if row["item_type"] == "Consumable" else "N"
             self.assertEqual(entry["consumable"], expected_consumable)
+
+
+class TestQRFAndFallbackForecast(unittest.TestCase):
+
+    def test_zero_and_negative_occupancy_returns_zeros(self):
+        for n_upd in (0, 2, 5):
+            for occ in (0, 0.0, -25, None):
+                res = forecast_demand(
+                    occupancy=occ,
+                    vulnerable_share=0.3,
+                    damage_level=3,
+                    access_difficulty=2,
+                    item_group="FW",
+                    day_index=4,
+                    item_code="FW01",
+                    n_updates=n_upd,
+                )
+                self.assertEqual(res["low"], 0.0)
+                self.assertEqual(res["median"], 0.0)
+                self.assertEqual(res["high"], 0.0)
+
+    def test_baseline_fallback_matches_sphere_planning_value_exactly(self):
+        for code in ("FW01", "FW02", "SH01", "MF02"):
+            occ = 175
+            expected = occ * SPHERE_NORMS[code]["planning_value_per_person_per_day"]
+            res = forecast_demand(
+                occupancy=occ,
+                vulnerable_share=0.4,
+                damage_level=4,
+                access_difficulty=3,
+                day_index=2,
+                item_code=code,
+                n_updates=1,
+            )
+            self.assertEqual(res["source"], "baseline_fallback")
+            self.assertFalse(res["interval_available"])
+            self.assertEqual(res["low"], expected)
+            self.assertEqual(res["median"], expected)
+            self.assertEqual(res["high"], expected)
+
+    def test_no_norm_for_non_consumable_and_unstandardized_items(self):
+        for code in ("CB11", "KU01", "SU01", "FW08", "FW22"):
+            for n_upd in (0, 5):
+                res = forecast_demand(
+                    occupancy=200,
+                    vulnerable_share=0.2,
+                    damage_level=2,
+                    access_difficulty=2,
+                    day_index=3,
+                    item_code=code,
+                    n_updates=n_upd,
+                )
+                self.assertEqual(res["source"], "no_norm")
+                self.assertIsNone(res["low"])
+                self.assertIsNone(res["median"])
+                self.assertIsNone(res["high"])
+                self.assertFalse(res["interval_available"])
+
+    def test_missing_qrf_dependency_falls_back_cleanly(self):
+        with patch.object(forecast_engine, "HAS_QRF", False):
+            res = forecast_demand(
+                occupancy=120,
+                vulnerable_share=0.25,
+                damage_level=3,
+                access_difficulty=2,
+                item_group="FW",
+                day_index=5,
+                item_code="FW01",
+                n_updates=10,
+            )
+        self.assertEqual(res["source"], "baseline_fallback")
+        self.assertEqual(res["median"], 120 * 2.5)
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_cold_start_threshold_and_sources(self):
+        for n_upd in (0, 1, 2):
+            res = forecast_demand(
+                occupancy=200,
+                vulnerable_share=0.2,
+                damage_level=2,
+                access_difficulty=2,
+                item_group="FW",
+                day_index=1,
+                item_code="FW01",
+                n_updates=n_upd,
+            )
+            self.assertEqual(res["source"], "baseline_fallback")
+
+        for n_upd in (3, 5, 14):
+            res = forecast_demand(
+                occupancy=200,
+                vulnerable_share=0.2,
+                damage_level=2,
+                access_difficulty=2,
+                item_group="FW",
+                day_index=1,
+                item_code="FW01",
+                n_updates=n_upd,
+            )
+            self.assertEqual(res["source"], "qrf")
+            self.assertTrue(res["interval_available"])
+            self.assertTrue(res["is_synthetic_trained"])
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_qrf_quantile_monotonicity_and_non_negativity(self):
+        rng = random.Random(123)
+        core_items = get_core_forecast_items()
+        for _ in range(30):
+            it = rng.choice(core_items)
+            res = forecast_demand(
+                occupancy=rng.choice([1, 25, 150, 350, 800]),
+                vulnerable_share=rng.uniform(0.0, 1.0),
+                damage_level=rng.randint(1, 5),
+                access_difficulty=rng.randint(1, 5),
+                item_group=it["item_group"],
+                day_index=rng.randint(0, 20),
+                item_code=it["item_code"],
+                n_updates=5,
+            )
+            self.assertEqual(res["source"], "qrf")
+            self.assertGreaterEqual(res["low"], 0.0)
+            self.assertLessEqual(res["low"], res["median"])
+            self.assertLessEqual(res["median"], res["high"])
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_unknown_camp_group_and_item_handled_cleanly(self):
+        unknown_camp = forecast_demand(
+            occupancy=100,
+            vulnerable_share=0.2,
+            damage_level=2,
+            access_difficulty=2,
+            item_group="FW",
+            day_index=3,
+            item_code="FW01",
+            n_updates=5,
+            is_known_camp=False,
+        )
+        self.assertEqual(unknown_camp["source"], "baseline_fallback")
+        self.assertEqual(unknown_camp["median"], 250.0)
+
+        unknown_group = forecast_demand(
+            occupancy=100,
+            vulnerable_share=0.2,
+            damage_level=2,
+            access_difficulty=2,
+            item_group="UNKNOWN_GRP",
+            day_index=3,
+            item_code="FW01",
+            n_updates=5,
+        )
+        self.assertEqual(unknown_group["source"], "qrf")
+        self.assertGreaterEqual(unknown_group["low"], 0.0)
+        self.assertLessEqual(unknown_group["low"], unknown_group["median"])
+        self.assertLessEqual(unknown_group["median"], unknown_group["high"])
+
+        unknown_item = forecast_demand(
+            occupancy=100,
+            vulnerable_share=0.2,
+            damage_level=2,
+            access_difficulty=2,
+            item_group="FW",
+            day_index=3,
+            item_code="ZZ99",
+            n_updates=5,
+        )
+        self.assertEqual(unknown_item["source"], "no_norm")
+        self.assertIsNone(unknown_item["median"])
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_qrf_determinism_and_repeatability(self):
+        b1 = train_qrf(seed=42, use_cache=False)
+        b2 = train_qrf(seed=42, use_cache=False)
+        p1 = forecast_demand(240, 0.35, 3, 2, "FW", 6, "FW01", n_updates=6, model_bundle=b1)
+        p2 = forecast_demand(240, 0.35, 3, 2, "FW", 6, "FW01", n_updates=6, model_bundle=b2)
+        p3 = forecast_demand(240, 0.35, 3, 2, "FW", 6, "FW01", n_updates=6, model_bundle=b2)
+        self.assertEqual(p1, p2)
+        self.assertEqual(p2, p3)
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_monotonic_occupancy_sanity(self):
+        low_occ = forecast_demand(50, 0.25, 2, 2, "FW", 5, "FW01", n_updates=5)
+        high_occ = forecast_demand(400, 0.25, 2, 2, "FW", 5, "FW01", n_updates=5)
+        self.assertGreaterEqual(high_occ["median"], low_occ["median"])
+        self.assertGreater(high_occ["median"], low_occ["median"])
+
+
+@unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+class TestQRFEvaluation(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.metrics = evaluate_models(seed=42)
+
+    def test_evaluate_models_metrics_and_camp_split(self):
+        m = self.metrics
+        self.assertTrue(m["is_synthetic"])
+        self.assertEqual(m["split_strategy"], "camp_wise_holdout")
+
+        # Holdout camps must be completely disjoint from training camps
+        train_ids = set(m["train_camp_ids"])
+        holdout_ids = set(m["holdout_camp_ids"])
+        self.assertGreater(len(train_ids), 0)
+        self.assertGreater(len(holdout_ids), 0)
+        self.assertTrue(train_ids.isdisjoint(holdout_ids))
+        self.assertEqual(len(train_ids), m["train_camps"])
+        self.assertEqual(len(holdout_ids), m["holdout_camps"])
+
+        # Row counts must add up to default synthetic dataset size (9,800)
+        default_total = len(generate_synthetic_history(seed=42))
+        self.assertEqual(m["train_rows"] + m["holdout_rows"], default_total)
+
+        # Finite, non-negative errors and losses
+        self.assertTrue(math.isfinite(m["qrf_mae"]))
+        self.assertGreaterEqual(m["qrf_mae"], 0.0)
+        self.assertTrue(math.isfinite(m["baseline_mae"]))
+        self.assertGreaterEqual(m["baseline_mae"], 0.0)
+
+        for key in ("q10", "q50", "q90", "mean"):
+            self.assertTrue(math.isfinite(m["qrf_pinball_loss"][key]))
+            self.assertGreaterEqual(m["qrf_pinball_loss"][key], 0.0)
+            self.assertTrue(math.isfinite(m["baseline_pinball_loss"][key]))
+            self.assertGreaterEqual(m["baseline_pinball_loss"][key], 0.0)
+
+        self.assertGreaterEqual(m["interval_coverage_80"], 0.0)
+        self.assertLessEqual(m["interval_coverage_80"], 1.0)
+
+    def test_evaluate_models_80pct_coverage_within_sanity_band(self):
+        cov = self.metrics["interval_coverage_80"]
+        self.assertGreaterEqual(cov, 0.65, f"80% interval coverage too low: {cov:.4f}")
+        self.assertLessEqual(cov, 0.95, f"80% interval coverage too high: {cov:.4f}")
 
 
 if __name__ == "__main__":
