@@ -13,6 +13,7 @@ import copy
 import os
 import sys
 import unittest
+import uuid
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
@@ -344,21 +345,26 @@ class TestTransferEnginePostgres(unittest.TestCase):
         real_conn = get_conn()
         try:
             with real_conn.cursor() as cur:
+                # 1. Record current active disaster_id (if any)
                 cur.execute("SELECT disaster_id FROM disasters WHERE status = 'active' LIMIT 1;")
-                d_row = cur.fetchone()
-                if d_row:
-                    disaster_id = int(d_row[0])
-                else:
-                    cur.execute(
-                        "INSERT INTO disasters (name, disaster_type, status) VALUES ('Test Relief', 'flood', 'active') RETURNING disaster_id;"
-                    )
-                    disaster_id = int(cur.fetchone()[0])
+                orig_active_row = cur.fetchone()
+                orig_active_disaster_id = int(orig_active_row[0]) if orig_active_row else None
 
+                # Verify required reference rows exist before modifying transaction state
                 cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
                 dist_row = cur.fetchone()
                 if not dist_row:
                     self.skipTest("No districts seeded; reference data required for live transfer test")
                 district_id = int(dist_row[0])
+
+                cur.execute("SELECT office_id FROM offices ORDER BY office_id LIMIT 2;")
+                office_rows = cur.fetchall()
+                if not office_rows:
+                    self.skipTest("No offices seeded; reference data required for live transfer test")
+                if len(office_rows) < 2:
+                    self.skipTest("At least two offices required in offices table for live transfer test")
+                office_a = int(office_rows[0][0])
+                office_b = int(office_rows[1][0])
 
                 cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 1;")
                 item_row = cur.fetchone()
@@ -372,31 +378,26 @@ class TestTransferEnginePostgres(unittest.TestCase):
                     self.skipTest("No users seeded; reference data required for live transfer test")
                 user_id = int(u_row[0])
 
-                # Create two isolated active hubs in this disaster
+                # 2. Temporarily close existing active disaster (rolled back at end)
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+
+                # 3. Insert an isolated active test disaster
+                unique_name = f"Transfer Test Disaster {uuid.uuid4().hex[:8]}"
                 cur.execute(
                     """
-                    INSERT INTO offices (name, office_type, district_id, latitude, longitude, active)
-                    VALUES ('Test Hub Office A', 'Depot', %s, 9.498100, 76.338800, TRUE)
-                    RETURNING office_id;
+                    INSERT INTO disasters (name, disaster_type, status)
+                    VALUES (%s, 'test', 'active')
+                    RETURNING disaster_id;
                     """,
-                    (district_id,),
+                    (unique_name,),
                 )
-                office_a_row = cur.fetchone()
-                self.assertIsNotNone(office_a_row)
-                office_a = int(office_a_row[0])
+                d_row = cur.fetchone()
+                self.assertIsNotNone(d_row)
+                disaster_id = int(d_row[0])
+                if orig_active_disaster_id is not None:
+                    self.assertNotEqual(disaster_id, orig_active_disaster_id)
 
-                cur.execute(
-                    """
-                    INSERT INTO offices (name, office_type, district_id, latitude, longitude, active)
-                    VALUES ('Test Hub Office B', 'Depot', %s, 9.591600, 76.522200, TRUE)
-                    RETURNING office_id;
-                    """,
-                    (district_id,),
-                )
-                office_b_row = cur.fetchone()
-                self.assertIsNotNone(office_b_row)
-                office_b = int(office_b_row[0])
-
+                # 4. Create hub_a and hub_b in disaster_hubs for this isolated disaster
                 cur.execute(
                     "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
                     (disaster_id, office_a),
@@ -413,7 +414,7 @@ class TestTransferEnginePostgres(unittest.TestCase):
                 self.assertIsNotNone(hub_b_row)
                 hub_b = int(hub_b_row[0])
 
-                # Create a camp assigned to hub_b with an approved open request for 45 units
+                # Create an isolated camp assigned to hub_b with an approved open request for 45 units
                 cur.execute(
                     """
                     INSERT INTO camps (name, district_id, latitude, longitude, capacity)
@@ -453,7 +454,7 @@ class TestTransferEnginePostgres(unittest.TestCase):
                     (req_id, item_id),
                 )
 
-                # Give hub_a 30 units of item_id (pure surplus) and hub_b 5 units (deficit = 40)
+                # 5. Create stock rows for both hubs for item_id (30 surplus at hub_a, 5 at hub_b -> 40 deficit)
                 cur.execute(
                     "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 30);",
                     (hub_a, item_id),
@@ -465,24 +466,19 @@ class TestTransferEnginePostgres(unittest.TestCase):
 
             test_conn = _SavepointTestConn(real_conn)
 
-            # 1. Suggest transfers -> hub_a -> hub_b should appear
+            # 6. Run transfer workflow strictly against this isolated disaster's rows
             created = suggest_transfers(test_conn, disaster_id=disaster_id)
-            matching = [
-                t for t in created
-                if t["from_hub_id"] == hub_a and t["to_hub_id"] == hub_b and t["item_id"] == item_id
-            ]
-            self.assertEqual(len(matching), 1)
-            self.assertEqual(matching[0]["status"], "suggested")
-            self.assertEqual(matching[0]["qty"], 30)
-            transfer_id = int(matching[0]["transfer_id"])
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0]["from_hub_id"], hub_a)
+            self.assertEqual(created[0]["to_hub_id"], hub_b)
+            self.assertEqual(created[0]["item_id"], item_id)
+            self.assertEqual(created[0]["status"], "suggested")
+            self.assertEqual(created[0]["qty"], 30)
+            transfer_id = int(created[0]["transfer_id"])
 
             # Running suggest_transfers again must not duplicate the suggestion
             created_again = suggest_transfers(test_conn, disaster_id=disaster_id)
-            dup = [
-                t for t in created_again
-                if t["from_hub_id"] == hub_a and t["to_hub_id"] == hub_b and t["item_id"] == item_id
-            ]
-            self.assertEqual(dup, [])
+            self.assertEqual(created_again, [])
 
             # 2. Cannot dispatch while status is 'suggested'
             with self.assertRaises(TransferError) as ctx_sug:
