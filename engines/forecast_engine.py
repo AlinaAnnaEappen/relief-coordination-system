@@ -1,26 +1,68 @@
 """
 forecast_engine.py (Owner: Member C)
 ====================================
-Sphere Handbook 2018 / DDMA demand-norm table and reproducible labeled
-synthetic demand history generator for DisasterReliefMVP (Phase 2 Day 1).
+Sphere Handbook 2018 / DDMA demand-norm table, reproducible labeled synthetic
+demand history generator, and Quantile Regression Forest (QRF) demand
+forecasting engine for DisasterReliefMVP (Phase 2 Days 1-2).
 
-IMPORTANT SYNTHETIC DATA DISCLOSURE
-----------------------------------
-All rows produced by ``generate_synthetic_history`` carry ``is_synthetic=True``.
-The dataset is **synthetic**, constructed from Sphere Handbook 2018 WASH/food
-reference figures plus clearly labelled provisional DDMA planning values and
-assumed operational multipliers. It is intended **only for QRF model training
-and demonstration**, and must always be disclosed as synthetic in dashboards,
-reports, and evaluations.
+IMPORTANT SYNTHETIC DATA & EVALUATION DISCLOSURE
+------------------------------------------------
+- Training data for the default QRF model is **synthetic** (generated from
+  Sphere Handbook 2018 WASH/food reference figures, provisional DDMA
+  placeholders, and assumed operational multipliers), later blended with pilot
+  records on Day 3. Every generated row carries ``is_synthetic=True``.
+- Metrics computed by ``evaluate_models`` on synthetic holdouts measure how
+  accurately the QRF recovers those assumed synthetic relationships -- **NOT**
+  real-world field accuracy.
+- Because the synthetic dataset is generated from the same underlying Sphere /
+  placeholder norms, QRF outperforming the Sphere baseline on synthetic holdouts
+  is partly circular and must always be disclosed as such in reports and
+  dashboards.
 
-NOTE: Quantile Regression Forest (QRF) training and inference belong to Day 2
-(``c-p2-qrf-forecast``) and are intentionally NOT included here.
+DELIBERATE FEATURE DEVIATION (``item_code``)
+--------------------------------------------
+The Team Daily Guide lists 6 features (``occupancy``, ``vulnerable_share``,
+``damage_level``, ``access_difficulty``, ``item_group``, ``day_index``). This
+implementation adds ``item_code`` as a 7th deterministically encoded feature
+because items inside a single ``item_group`` have heterogeneous units and
+per-capita scales (for example, ``FW01`` drinking water in litres at 2.5 L/day
+vs ``FW02`` rice in kg at 0.40 kg/day vs ``FW07`` salt in kg at 0.005 kg/day);
+without ``item_code``, a single model would conflate incomparable item scales.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import random
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+# Lazy-import availability check: importing engines.forecast_engine stays safe
+# and fast even on machines without numpy / quantile-forest installed.
+HAS_QRF: bool = (
+    importlib.util.find_spec("numpy") is not None
+    and importlib.util.find_spec("quantile_forest") is not None
+)
+
+QRF_QUANTILES: Tuple[float, float, float] = (0.1, 0.5, 0.9)
+COLD_START_MIN_UPDATES: int = 3
+QRF_FEATURE_NAMES: Tuple[str, ...] = (
+    "occupancy",
+    "vulnerable_share",
+    "damage_level",
+    "access_difficulty",
+    "item_group",
+    "day_index",
+    "item_code",
+)
+DEFAULT_QRF_PARAMS: Dict[str, Any] = {
+    "n_estimators": 100,
+    "min_samples_leaf": 5,
+    "max_samples_leaf": None,
+    "random_state": 42,
+}
+
+_DEFAULT_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
 # ---------------------------------------------------------------------------
 # Constants & Documented Scales
@@ -720,3 +762,380 @@ def generate_synthetic_history(
                 )
 
     return history
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Day 2: Quantile Regression Forest (QRF) Training, Inference & Eval
+# ---------------------------------------------------------------------------
+
+
+def _load_qrf_dependencies():
+    """Lazily import numpy and RandomForestQuantileRegressor."""
+    if not HAS_QRF:
+        raise ImportError(
+            "QRF forecasting requires 'numpy' and 'quantile-forest'. "
+            "Install them locally or use baseline_fallback."
+        )
+    import numpy as np
+    from quantile_forest import RandomForestQuantileRegressor
+
+    return np, RandomForestQuantileRegressor
+
+
+def clear_model_cache() -> None:
+    """Clears the cached default trained QRF model bundle."""
+    _DEFAULT_MODEL_CACHE.clear()
+
+
+def _build_category_maps(
+    rows: Sequence[Dict[str, Any]],
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """
+    Build deterministic integer encodings from sorted catalog + row symbols.
+    Unknown values at prediction time map to -1 without crashing.
+    """
+    groups = sorted(
+        {str(e["item_group"]) for e in SPHERE_NORMS.values()}
+        | {str(r["item_group"]) for r in rows if r.get("item_group") is not None}
+    )
+    codes = sorted(
+        {str(c) for c in SPHERE_NORMS.keys()}
+        | {str(r["item_code"]) for r in rows if r.get("item_code") is not None}
+    )
+    return (
+        {grp: idx for idx, grp in enumerate(groups)},
+        {code: idx for idx, code in enumerate(codes)},
+    )
+
+
+def _encode_feature_row(
+    occupancy: float,
+    vulnerable_share: float,
+    damage_level: int,
+    access_difficulty: int,
+    item_group: str,
+    day_index: int,
+    item_code: str,
+    group_map: Dict[str, int],
+    code_map: Dict[str, int],
+) -> List[float]:
+    return [
+        float(max(0.0, occupancy)),
+        float(min(1.0, max(0.0, vulnerable_share))),
+        float(min(5, max(1, int(damage_level)))),
+        float(min(5, max(1, int(access_difficulty)))),
+        float(group_map.get(str(item_group), -1)),
+        float(max(0, int(day_index))),
+        float(code_map.get(str(item_code), -1)),
+    ]
+
+
+def _encode_rows(
+    rows: Sequence[Dict[str, Any]],
+    group_map: Dict[str, int],
+    code_map: Dict[str, int],
+):
+    np, _ = _load_qrf_dependencies()
+    X_list = [
+        _encode_feature_row(
+            occupancy=float(r["occupancy"]),
+            vulnerable_share=float(r["vulnerable_share"]),
+            damage_level=int(r["damage_level"]),
+            access_difficulty=int(r["access_difficulty"]),
+            item_group=str(r["item_group"]),
+            day_index=int(r["day_index"]),
+            item_code=str(r["item_code"]),
+            group_map=group_map,
+            code_map=code_map,
+        )
+        for r in rows
+    ]
+    y_list = [max(0.0, float(r["demand_qty"])) for r in rows]
+    return np.asarray(X_list, dtype=float), np.asarray(y_list, dtype=float)
+
+
+def train_qrf(
+    rows: Optional[List[Dict[str, Any]]] = None,
+    seed: int = 42,
+    n_estimators: int = 100,
+    min_samples_leaf: int = 5,
+    max_samples_leaf: Optional[int] = None,
+    use_cache: bool = True,
+) -> Dict[str, Any]:
+    """
+    Train a ``RandomForestQuantileRegressor`` on labeled demand history rows.
+
+    When ``rows is None``, generates the default synthetic history using
+    ``generate_synthetic_history(seed=seed)`` and caches the fitted bundle in
+    ``_DEFAULT_MODEL_CACHE`` when ``use_cache=True``.
+    """
+    cache_key = (seed, n_estimators, min_samples_leaf, max_samples_leaf)
+    if rows is None and use_cache and cache_key in _DEFAULT_MODEL_CACHE:
+        return _DEFAULT_MODEL_CACHE[cache_key]
+
+    np, RandomForestQuantileRegressor = _load_qrf_dependencies()
+
+    train_rows = generate_synthetic_history(seed=seed) if rows is None else list(rows)
+    if not train_rows:
+        raise ValueError("Cannot train QRF on an empty row list.")
+
+    t0 = time.perf_counter()
+    group_map, code_map = _build_category_maps(train_rows)
+    X_train, y_train = _encode_rows(train_rows, group_map, code_map)
+
+    model = RandomForestQuantileRegressor(
+        n_estimators=n_estimators,
+        min_samples_leaf=min_samples_leaf,
+        max_samples_leaf=max_samples_leaf,
+        random_state=seed,
+    )
+    model.fit(X_train, y_train)
+    train_seconds = time.perf_counter() - t0
+
+    bundle: Dict[str, Any] = {
+        "model": model,
+        "group_map": group_map,
+        "code_map": code_map,
+        "feature_names": QRF_FEATURE_NAMES,
+        "seed": seed,
+        "n_train_rows": len(train_rows),
+        "is_synthetic_trained": any(bool(r.get("is_synthetic", False)) for r in train_rows),
+        "hyperparams": {
+            "n_estimators": n_estimators,
+            "min_samples_leaf": min_samples_leaf,
+            "max_samples_leaf": max_samples_leaf,
+            "random_state": seed,
+        },
+        "training_time_seconds": train_seconds,
+    }
+
+    if rows is None and use_cache:
+        _DEFAULT_MODEL_CACHE[cache_key] = bundle
+    return bundle
+
+
+def forecast_demand(
+    occupancy: Optional[Union[int, float]],
+    vulnerable_share: float = 0.0,
+    damage_level: int = 1,
+    access_difficulty: int = 1,
+    item_group: Optional[str] = None,
+    day_index: int = 0,
+    item_code: str = "",
+    n_updates: int = 0,
+    *,
+    is_known_camp: bool = True,
+    model_bundle: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Predict daily demand quantiles ``{low, median, high, source, ...}`` for one camp-item.
+
+    Routing rules:
+    - Items missing from ``SPHERE_NORMS``, marked ``consumable == "N"``, or
+      lacking a ``planning_value_per_person_per_day`` return ``source="no_norm"``
+      with ``low=median=high=None`` (never inventing norms).
+    - ``occupancy <= 0`` (or ``None``) returns ``0.0`` across ``low/median/high``.
+    - ``n_updates < 3``, unknown camp (``is_known_camp=False``), or missing QRF
+      dependencies return ``source="baseline_fallback"`` with point estimate
+      ``occupancy * planning_value`` (``low = median = high``, ``interval_available=False``).
+    - Otherwise uses QRF quantiles ``[0.1, 0.5, 0.9]`` clamped to ``>= 0`` and
+      enforced monotonic ``low <= median <= high``.
+    """
+    norm_entry = SPHERE_NORMS.get(item_code)
+    if (
+        norm_entry is None
+        or norm_entry["consumable"] != "Y"
+        or norm_entry["planning_value_per_person_per_day"] is None
+    ):
+        return {
+            "low": None,
+            "median": None,
+            "high": None,
+            "source": "no_norm",
+            "is_synthetic_trained": False,
+            "interval_available": False,
+            "item_code": item_code,
+        }
+
+    clean_occ = 0.0 if occupancy is None else max(0.0, float(occupancy))
+    use_qrf = int(n_updates) >= COLD_START_MIN_UPDATES and bool(is_known_camp) and HAS_QRF
+
+    if clean_occ == 0.0:
+        return {
+            "low": 0.0,
+            "median": 0.0,
+            "high": 0.0,
+            "source": "qrf" if use_qrf else "baseline_fallback",
+            "is_synthetic_trained": bool(use_qrf),
+            "interval_available": bool(use_qrf),
+            "item_code": item_code,
+        }
+
+    if not use_qrf:
+        planning_val = float(norm_entry["planning_value_per_person_per_day"])
+        point_est = float(clean_occ * planning_val)
+        return {
+            "low": point_est,
+            "median": point_est,
+            "high": point_est,
+            "source": "baseline_fallback",
+            "is_synthetic_trained": False,
+            "interval_available": False,
+            "item_code": item_code,
+        }
+
+    np, _ = _load_qrf_dependencies()
+    bundle = model_bundle if model_bundle is not None else train_qrf()
+    resolved_group = str(norm_entry["item_group"]) if item_group is None else str(item_group)
+
+    X_row = np.asarray(
+        [
+            _encode_feature_row(
+                occupancy=clean_occ,
+                vulnerable_share=vulnerable_share,
+                damage_level=damage_level,
+                access_difficulty=access_difficulty,
+                item_group=resolved_group,
+                day_index=day_index,
+                item_code=item_code,
+                group_map=bundle["group_map"],
+                code_map=bundle["code_map"],
+            )
+        ],
+        dtype=float,
+    )
+    raw_preds = bundle["model"].predict(X_row, quantiles=list(QRF_QUANTILES))
+    q_vals = sorted(max(0.0, float(v)) for v in raw_preds[0])
+
+    return {
+        "low": q_vals[0],
+        "median": q_vals[1],
+        "high": q_vals[2],
+        "source": "qrf",
+        "is_synthetic_trained": bool(bundle.get("is_synthetic_trained", True)),
+        "interval_available": True,
+        "item_code": item_code,
+    }
+
+
+def _mean_pinball_loss(y_true, y_pred, quantile: float) -> float:
+    np, _ = _load_qrf_dependencies()
+    err = np.asarray(y_true, dtype=float) - np.asarray(y_pred, dtype=float)
+    loss = np.maximum(quantile * err, (quantile - 1.0) * err)
+    return float(np.mean(loss))
+
+
+def evaluate_models(
+    seed: int = 42,
+    rows: Optional[List[Dict[str, Any]]] = None,
+    holdout_fraction: float = 0.2,
+    n_estimators: int = 100,
+    min_samples_leaf: int = 5,
+    max_samples_leaf: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate QRF vs the Sphere point-estimate baseline using a camp-level split
+    (whole camps held out to prevent temporal leakage across days of one camp).
+
+    Note: For the baseline comparison, its single point estimate
+    (``occupancy * planning_value``) is treated as the prediction at every
+    quantile (0.1, 0.5, 0.9) when computing mean pinball loss.
+    """
+    if not (0.0 < holdout_fraction < 1.0):
+        raise ValueError("holdout_fraction must be between 0 and 1.")
+
+    np, _ = _load_qrf_dependencies()
+    dataset = generate_synthetic_history(seed=seed) if rows is None else list(rows)
+    if not dataset:
+        raise ValueError("Cannot evaluate on an empty dataset.")
+
+    all_camps = sorted({int(r["camp_id"]) for r in dataset})
+    if len(all_camps) < 2:
+        raise ValueError("Need at least 2 distinct camps for a camp-wise holdout split.")
+
+    rng = random.Random(seed)
+    shuffled_camps = list(all_camps)
+    rng.shuffle(shuffled_camps)
+
+    n_holdout = max(1, min(len(all_camps) - 1, int(round(len(all_camps) * holdout_fraction))))
+    holdout_camp_set = set(shuffled_camps[:n_holdout])
+    train_camp_set = set(shuffled_camps[n_holdout:])
+
+    train_rows = [r for r in dataset if int(r["camp_id"]) in train_camp_set]
+    holdout_rows = [r for r in dataset if int(r["camp_id"]) in holdout_camp_set]
+
+    bundle = train_qrf(
+        rows=train_rows,
+        seed=seed,
+        n_estimators=n_estimators,
+        min_samples_leaf=min_samples_leaf,
+        max_samples_leaf=max_samples_leaf,
+        use_cache=False,
+    )
+
+    X_hold, y_hold = _encode_rows(holdout_rows, bundle["group_map"], bundle["code_map"])
+    raw_qrf = bundle["model"].predict(X_hold, quantiles=list(QRF_QUANTILES))
+    qrf_clipped = np.maximum(0.0, np.asarray(raw_qrf, dtype=float))
+    qrf_sorted = np.sort(qrf_clipped, axis=1)
+
+    qrf_low = qrf_sorted[:, 0]
+    qrf_med = qrf_sorted[:, 1]
+    qrf_high = qrf_sorted[:, 2]
+
+    baseline_preds = np.asarray(
+        [
+            max(
+                0.0,
+                float(r["occupancy"])
+                * float(
+                    (SPHERE_NORMS.get(str(r["item_code"])) or {}).get(
+                        "planning_value_per_person_per_day"
+                    )
+                    or 0.0
+                ),
+            )
+            for r in holdout_rows
+        ],
+        dtype=float,
+    )
+
+    qrf_mae = float(np.mean(np.abs(y_hold - qrf_med)))
+    baseline_mae = float(np.mean(np.abs(y_hold - baseline_preds)))
+
+    qrf_pinball = {
+        "q10": _mean_pinball_loss(y_hold, qrf_low, 0.1),
+        "q50": _mean_pinball_loss(y_hold, qrf_med, 0.5),
+        "q90": _mean_pinball_loss(y_hold, qrf_high, 0.9),
+    }
+    qrf_pinball["mean"] = float(
+        (qrf_pinball["q10"] + qrf_pinball["q50"] + qrf_pinball["q90"]) / 3.0
+    )
+
+    # Baseline produces a point estimate only; treat that point estimate as every quantile.
+    baseline_pinball = {
+        "q10": _mean_pinball_loss(y_hold, baseline_preds, 0.1),
+        "q50": _mean_pinball_loss(y_hold, baseline_preds, 0.5),
+        "q90": _mean_pinball_loss(y_hold, baseline_preds, 0.9),
+    }
+    baseline_pinball["mean"] = float(
+        (baseline_pinball["q10"] + baseline_pinball["q50"] + baseline_pinball["q90"]) / 3.0
+    )
+
+    coverage_80 = float(np.mean((y_hold >= qrf_low) & (y_hold <= qrf_high)))
+
+    return {
+        "is_synthetic": any(bool(r.get("is_synthetic", False)) for r in dataset),
+        "split_strategy": "camp_wise_holdout",
+        "train_rows": len(train_rows),
+        "holdout_rows": len(holdout_rows),
+        "train_camps": len(train_camp_set),
+        "holdout_camps": len(holdout_camp_set),
+        "train_camp_ids": sorted(train_camp_set),
+        "holdout_camp_ids": sorted(holdout_camp_set),
+        "qrf_mae": qrf_mae,
+        "baseline_mae": baseline_mae,
+        "qrf_pinball_loss": qrf_pinball,
+        "baseline_pinball_loss": baseline_pinball,
+        "interval_coverage_80": coverage_80,
+        "training_time_seconds": bundle["training_time_seconds"],
+    }
