@@ -63,6 +63,7 @@ DEFAULT_QRF_PARAMS: Dict[str, Any] = {
 }
 
 _DEFAULT_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_BLENDED_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
 # ---------------------------------------------------------------------------
 # Constants & Documented Scales
@@ -783,8 +784,9 @@ def _load_qrf_dependencies():
 
 
 def clear_model_cache() -> None:
-    """Clears the cached default trained QRF model bundle."""
+    """Clears cached default and blended QRF model bundles."""
     _DEFAULT_MODEL_CACHE.clear()
+    _BLENDED_MODEL_CACHE.clear()
 
 
 def _build_category_maps(
@@ -1138,4 +1140,497 @@ def evaluate_models(
         "baseline_pinball_loss": baseline_pinball,
         "interval_coverage_80": coverage_80,
         "training_time_seconds": bundle["training_time_seconds"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Day 3: DB Pilot + Synthetic Blending, Cache & Camp-Item API Helper
+# ---------------------------------------------------------------------------
+
+FORECAST_CAMP_ITEM_CONTRACT_KEYS: Tuple[str, ...] = (
+    "low",
+    "median",
+    "high",
+    "source",
+    "interval_available",
+    "is_synthetic_trained",
+    "camp_id",
+    "disaster_id",
+    "item_id",
+    "item_code",
+    "n_updates",
+    "occupancy",
+    "training_rows",
+)
+
+
+def _row_get(row: Any, key: str, idx: int, default: Any = None) -> Any:
+    """Reads a field from either a dict-like cursor row or a tuple cursor row."""
+    if row is None:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return row[idx] if idx < len(row) else default
+
+
+def _safe_rollback(conn: Any) -> None:
+    try:
+        if conn is not None and hasattr(conn, "rollback"):
+            conn.rollback()
+    except Exception:
+        pass
+
+
+def load_training_data(
+    conn: Any = None,
+    disaster_id: Optional[int] = None,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+) -> Dict[str, Any]:
+    """
+    Blend labeled synthetic history rows (``is_synthetic=True``) with real pilot
+    rows from PostgreSQL (``is_synthetic=False``) when ``conn`` is provided.
+
+    Real Pilot Demand Proxy Note:
+    -----------------------------
+    Realized camp demand is not logged directly as a separate consumption table;
+    therefore, non-cancelled, non-draft, non-rejected ``request_items.qty_requested``
+    (summed per camp, item, and request date, and joined to the latest
+    ``camp_daily_updates`` row on or before that request date) is used as a proxy
+    for realized camp demand.
+
+    Only items present in ``SPHERE_NORMS`` with a numeric planning value and
+    camp snapshots with ``occupancy > 0`` are included. If ``conn`` is ``None``
+    or the database query fails, rolls back safely and returns synthetic-only
+    rows with ``real_data_error`` populated instead of raising.
+    """
+    synthetic_rows = generate_synthetic_history(
+        seed=seed, n_days=n_days, n_camps=n_camps
+    )
+    n_synthetic = len(synthetic_rows)
+
+    if conn is None:
+        return {
+            "rows": synthetic_rows,
+            "n_synthetic": n_synthetic,
+            "n_real": 0,
+            "n_real_camps": 0,
+            "has_real_data": False,
+            "real_data_error": None,
+        }
+
+    eligible_codes = [
+        e["item_code"] for e in get_core_forecast_items()
+    ]
+    real_rows: List[Dict[str, Any]] = []
+    real_camps: set[int] = set()
+    real_data_error: Optional[str] = None
+
+    query = """
+        WITH daily_req AS (
+            SELECT
+                r.disaster_id,
+                r.camp_id,
+                r.created_at::date AS req_date,
+                i.item_code,
+                i.group_code AS item_group,
+                SUM(ri.qty_requested) AS demand_qty
+            FROM requests r
+            JOIN request_items ri ON r.request_id = ri.request_id
+            JOIN items i ON ri.item_id = i.item_id
+            WHERE (%s IS NULL OR r.disaster_id = %s)
+              AND r.status <> 'cancelled'
+              AND r.is_draft = FALSE
+              AND ri.approval_status <> 'rejected'
+              AND i.item_code = ANY(%s)
+            GROUP BY r.disaster_id, r.camp_id, r.created_at::date, i.item_code, i.group_code
+        ),
+        disaster_anchor AS (
+            SELECT
+                d.disaster_id,
+                LEAST(
+                    COALESCE(d.started_at::date, MIN(cdu.update_date)),
+                    COALESCE(MIN(cdu.update_date), d.started_at::date)
+                ) AS start_date
+            FROM disasters d
+            LEFT JOIN camp_daily_updates cdu ON cdu.disaster_id = d.disaster_id
+            GROUP BY d.disaster_id, d.started_at
+        )
+        SELECT DISTINCT ON (dr.disaster_id, dr.camp_id, dr.req_date, dr.item_code)
+            dr.camp_id,
+            GREATEST(0, (dr.req_date - da.start_date)) AS day_index,
+            dr.item_code,
+            dr.item_group,
+            cdu.occupancy,
+            cdu.children_count,
+            cdu.elderly_count,
+            cdu.pregnant_count,
+            cdu.disabled_count,
+            cdu.damage_level,
+            cdu.access_difficulty,
+            dr.demand_qty,
+            cdu.update_date
+        FROM daily_req dr
+        JOIN camp_daily_updates cdu
+          ON cdu.disaster_id = dr.disaster_id
+         AND cdu.camp_id = dr.camp_id
+         AND cdu.update_date <= dr.req_date
+        JOIN disaster_anchor da
+          ON da.disaster_id = dr.disaster_id
+        WHERE cdu.occupancy > 0
+        ORDER BY dr.disaster_id, dr.camp_id, dr.req_date, dr.item_code, cdu.update_date DESC;
+    """
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query, (disaster_id, disaster_id, eligible_codes))
+            fetched = cur.fetchall()
+
+        for row in fetched:
+            occ = int(_row_get(row, "occupancy", 4, 0) or 0)
+            if occ <= 0:
+                continue
+
+            camp_id_val = int(_row_get(row, "camp_id", 0))
+            day_idx_val = max(0, int(_row_get(row, "day_index", 1, 0) or 0))
+            item_code_val = str(_row_get(row, "item_code", 2))
+            item_group_val = str(_row_get(row, "item_group", 3))
+            if item_code_val not in SPHERE_NORMS:
+                continue
+
+            vuln_total = (
+                int(_row_get(row, "children_count", 5, 0) or 0)
+                + int(_row_get(row, "elderly_count", 6, 0) or 0)
+                + int(_row_get(row, "pregnant_count", 7, 0) or 0)
+                + int(_row_get(row, "disabled_count", 8, 0) or 0)
+            )
+            vuln_share = round(min(1.0, max(0.0, vuln_total / float(occ))), 4)
+            dmg_lvl = min(5, max(1, int(_row_get(row, "damage_level", 9, 1) or 1)))
+            acc_diff = min(5, max(1, int(_row_get(row, "access_difficulty", 10, 1) or 1)))
+            demand_val = max(0, int(round(float(_row_get(row, "demand_qty", 11, 0) or 0))))
+
+            real_rows.append(
+                {
+                    "camp_id": camp_id_val,
+                    "day_index": day_idx_val,
+                    "item_code": item_code_val,
+                    "item_group": item_group_val,
+                    "occupancy": occ,
+                    "vulnerable_share": vuln_share,
+                    "damage_level": dmg_lvl,
+                    "access_difficulty": acc_diff,
+                    "demand_qty": demand_val,
+                    "is_synthetic": False,
+                }
+            )
+            real_camps.add(camp_id_val)
+    except Exception as exc:
+        _safe_rollback(conn)
+        real_rows = []
+        real_camps = set()
+        real_data_error = f"{type(exc).__name__}: {exc}"[:240]
+
+    blended_rows = synthetic_rows + real_rows
+    return {
+        "rows": blended_rows,
+        "n_synthetic": n_synthetic,
+        "n_real": len(real_rows),
+        "n_real_camps": len(real_camps),
+        "has_real_data": len(real_rows) > 0,
+        "real_data_error": real_data_error,
+    }
+
+
+def _get_real_data_count_signature(
+    conn: Any, disaster_id: Optional[int]
+) -> Tuple[int, int]:
+    """Cheap COUNT-based cache signature over camp_daily_updates and active request_items."""
+    if conn is None:
+        return (0, 0)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM camp_daily_updates
+                     WHERE (%s IS NULL OR disaster_id = %s)) AS n_updates_total,
+                    (SELECT COUNT(*) FROM requests r
+                     JOIN request_items ri ON r.request_id = ri.request_id
+                     WHERE (%s IS NULL OR r.disaster_id = %s)
+                       AND r.status <> 'cancelled'
+                       AND r.is_draft = FALSE
+                       AND ri.approval_status <> 'rejected') AS n_req_items_total;
+                """,
+                (disaster_id, disaster_id, disaster_id, disaster_id),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return (0, 0)
+        return (
+            int(_row_get(row, "n_updates_total", 0, 0) or 0),
+            int(_row_get(row, "n_req_items_total", 1, 0) or 0),
+        )
+    except Exception:
+        _safe_rollback(conn)
+        return (-1, -1)
+
+
+def get_blended_model(
+    conn: Any = None,
+    force: bool = False,
+    *,
+    disaster_id: Optional[int] = None,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+) -> Dict[str, Any]:
+    """
+    Return a cached QRF model bundle trained on blended synthetic + pilot rows.
+
+    Reuses the cached bundle unless ``force=True`` or the cheap COUNT-based
+    real-data signature changes.
+    """
+    count_sig = _get_real_data_count_signature(conn, disaster_id)
+    cache_key = (disaster_id, seed, n_days, n_camps)
+
+    if not force and cache_key in _BLENDED_MODEL_CACHE:
+        cached = _BLENDED_MODEL_CACHE[cache_key]
+        if cached.get("count_signature") == count_sig:
+            return cached
+
+    data = load_training_data(
+        conn=conn,
+        disaster_id=disaster_id,
+        seed=seed,
+        n_days=n_days,
+        n_camps=n_camps,
+    )
+    bundle = train_qrf(rows=data["rows"], seed=seed, use_cache=False)
+    bundle["n_synthetic"] = data["n_synthetic"]
+    bundle["n_real"] = data["n_real"]
+    bundle["n_real_camps"] = data["n_real_camps"]
+    bundle["has_real_data"] = data["has_real_data"]
+    bundle["real_data_error"] = data["real_data_error"]
+    bundle["is_synthetic_trained"] = data["n_synthetic"] > 0
+    bundle["count_signature"] = count_sig
+
+    _BLENDED_MODEL_CACHE[cache_key] = bundle
+    return bundle
+
+
+def load_camp_forecast_context(
+    conn: Any, disaster_id: int, camp_id: int
+) -> Dict[str, Any]:
+    """
+    Read a camp's existence, ``n_updates`` count, and latest feature snapshot
+    from ``camp_daily_updates`` (falling back to ``disaster_camps``).
+    Never raises for missing camps or DB errors.
+    """
+    default_ctx: Dict[str, Any] = {
+        "is_known_camp": False,
+        "n_updates": 0,
+        "occupancy": 0,
+        "vulnerable_share": 0.0,
+        "damage_level": 1,
+        "access_difficulty": 1,
+        "day_index": 0,
+    }
+    if conn is None:
+        return default_ctx
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT camp_id FROM camps WHERE camp_id = %s;", (camp_id,))
+            camp_row = cur.fetchone()
+            if camp_row is None:
+                return default_ctx
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n_updates
+                FROM camp_daily_updates
+                WHERE disaster_id = %s AND camp_id = %s;
+                """,
+                (disaster_id, camp_id),
+            )
+            cnt_row = cur.fetchone()
+            n_updates = int(_row_get(cnt_row, "n_updates", 0, 0) or 0)
+
+            cur.execute(
+                """
+                SELECT occupancy, children_count, elderly_count, pregnant_count,
+                       disabled_count, damage_level, access_difficulty, update_date
+                FROM camp_daily_updates
+                WHERE disaster_id = %s AND camp_id = %s
+                ORDER BY update_date DESC, update_id DESC
+                LIMIT 1;
+                """,
+                (disaster_id, camp_id),
+            )
+            snap = cur.fetchone()
+            update_date = _row_get(snap, "update_date", 7, None) if snap is not None else None
+
+            if snap is None:
+                cur.execute(
+                    """
+                    SELECT occupancy, children_count, elderly_count, pregnant_count,
+                           disabled_count, damage_level, access_difficulty
+                    FROM disaster_camps
+                    WHERE disaster_id = %s AND camp_id = %s;
+                    """,
+                    (disaster_id, camp_id),
+                )
+                snap = cur.fetchone()
+
+            day_index = max(0, n_updates - 1) if n_updates > 0 else 0
+            if update_date is not None:
+                cur.execute(
+                    "SELECT started_at::date AS start_date FROM disasters WHERE disaster_id = %s;",
+                    (disaster_id,),
+                )
+                d_row = cur.fetchone()
+                start_date = _row_get(d_row, "start_date", 0, None)
+                if start_date is not None and hasattr(update_date, "__sub__"):
+                    try:
+                        day_index = max(0, int((update_date - start_date).days))
+                    except Exception:
+                        pass
+
+        if snap is None:
+            return {
+                **default_ctx,
+                "is_known_camp": True,
+                "n_updates": n_updates,
+                "day_index": day_index,
+            }
+
+        occ = max(0, int(_row_get(snap, "occupancy", 0, 0) or 0))
+        vuln_total = (
+            int(_row_get(snap, "children_count", 1, 0) or 0)
+            + int(_row_get(snap, "elderly_count", 2, 0) or 0)
+            + int(_row_get(snap, "pregnant_count", 3, 0) or 0)
+            + int(_row_get(snap, "disabled_count", 4, 0) or 0)
+        )
+        vuln_share = (
+            round(min(1.0, max(0.0, vuln_total / float(occ))), 4) if occ > 0 else 0.0
+        )
+        dmg = min(5, max(1, int(_row_get(snap, "damage_level", 5, 1) or 1)))
+        acc = min(5, max(1, int(_row_get(snap, "access_difficulty", 6, 1) or 1)))
+
+        return {
+            "is_known_camp": True,
+            "n_updates": n_updates,
+            "occupancy": occ,
+            "vulnerable_share": vuln_share,
+            "damage_level": dmg,
+            "access_difficulty": acc,
+            "day_index": day_index,
+        }
+    except Exception:
+        _safe_rollback(conn)
+        return default_ctx
+
+
+def forecast_camp_item(
+    conn: Any,
+    disaster_id: int,
+    camp_id: int,
+    item_id: int,
+    *,
+    model_bundle: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Build a camp's current features from DB and forecast daily demand for one item.
+
+    STABLE CONTRACT FOR MEMBER B (Day 5 Anomaly Triage):
+    ----------------------------------------------------
+    Returns a dict with exact keys:
+      - ``low``: float | None
+      - ``median``: float | None
+      - ``high``: float | None
+      - ``source``: ``"qrf"`` | ``"baseline_fallback"`` | ``"no_norm"``
+      - ``interval_available``: bool (``True`` only when ``low..high`` are QRF bounds)
+      - ``is_synthetic_trained``: bool
+      - ``camp_id``: int
+      - ``disaster_id``: int
+      - ``item_id``: int
+      - ``item_code``: str
+      - ``n_updates``: int
+      - ``occupancy``: int
+      - ``training_rows``: ``{"synthetic": int, "real": int}``
+
+    Never raises for an unknown camp, unknown item, or missing DB history:
+    - Unknown camp -> ``source="baseline_fallback"`` with ``0.0`` bounds (if item has norm).
+    - Unknown / non-consumable / unstandardized item -> ``source="no_norm"`` with ``None`` bounds.
+    """
+    item_code = ""
+    item_group: Optional[str] = None
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT item_id, item_code, group_code
+                    FROM items
+                    WHERE item_id = %s;
+                    """,
+                    (item_id,),
+                )
+                i_row = cur.fetchone()
+            if i_row is not None:
+                item_code = str(_row_get(i_row, "item_code", 1, "") or "")
+                item_group = _row_get(i_row, "group_code", 2, None)
+        except Exception:
+            _safe_rollback(conn)
+
+    ctx = load_camp_forecast_context(conn, disaster_id, camp_id)
+
+    bundle = model_bundle
+    if bundle is None and HAS_QRF:
+        try:
+            bundle = get_blended_model(conn=conn, disaster_id=disaster_id)
+        except Exception:
+            bundle = None
+
+    if bundle is not None:
+        n_synth = int(bundle.get("n_synthetic", bundle.get("n_train_rows", 0)))
+        n_real = int(bundle.get("n_real", 0))
+    else:
+        n_synth = len(generate_synthetic_history())
+        n_real = 0
+
+    raw_forecast = forecast_demand(
+        occupancy=ctx["occupancy"],
+        vulnerable_share=ctx["vulnerable_share"],
+        damage_level=ctx["damage_level"],
+        access_difficulty=ctx["access_difficulty"],
+        item_group=item_group,
+        day_index=ctx["day_index"],
+        item_code=item_code,
+        n_updates=ctx["n_updates"],
+        is_known_camp=ctx["is_known_camp"],
+        model_bundle=bundle,
+    )
+
+    is_synth_trained = (
+        bool(bundle.get("is_synthetic_trained", False))
+        if (bundle is not None and raw_forecast["source"] == "qrf")
+        else bool(raw_forecast.get("is_synthetic_trained", False))
+    )
+
+    return {
+        "low": raw_forecast["low"],
+        "median": raw_forecast["median"],
+        "high": raw_forecast["high"],
+        "source": raw_forecast["source"],
+        "interval_available": bool(raw_forecast["interval_available"]),
+        "is_synthetic_trained": is_synth_trained,
+        "camp_id": int(camp_id),
+        "disaster_id": int(disaster_id),
+        "item_id": int(item_id),
+        "item_code": item_code,
+        "n_updates": int(ctx["n_updates"]),
+        "occupancy": int(ctx["occupancy"]),
+        "training_rows": {"synthetic": n_synth, "real": n_real},
     }

@@ -8,6 +8,7 @@ All tests run purely in-memory with Python stdlib and require NO DB connection.
 """
 
 import csv
+import datetime
 import math
 import os
 import random
@@ -16,25 +17,38 @@ import time
 import unittest
 from unittest.mock import patch
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+import config
+import deps
+from database import get_conn
+from deps import make_session_payload, serializer
 from engines import forecast_engine
 from engines.forecast_engine import (
     ACCESS_DIFFICULTY_SCALE,
     DAMAGE_LEVEL_SCALE,
+    FORECAST_CAMP_ITEM_CONTRACT_KEYS,
     HAS_QRF,
     SPHERE_FOOD_ENERGY_KCAL_PER_PERSON_PER_DAY,
     SPHERE_NORMS,
     SPHERE_WATER_RANGES_LITRES,
     VALID_NORM_STATUSES,
+    clear_model_cache,
     evaluate_models,
+    forecast_camp_item,
     forecast_demand,
     generate_synthetic_history,
+    get_blended_model,
     get_core_forecast_items,
+    load_training_data,
     train_qrf,
 )
+from routers import forecast_router
 
 REQUIRED_ROW_KEYS = {
     "camp_id",
@@ -430,6 +444,375 @@ class TestQRFEvaluation(unittest.TestCase):
         cov = self.metrics["interval_coverage_80"]
         self.assertGreaterEqual(cov, 0.65, f"80% interval coverage too low: {cov:.4f}")
         self.assertLessEqual(cov, 0.95, f"80% interval coverage too high: {cov:.4f}")
+
+
+class _FakeCursor:
+    """Minimal DB cursor stub responding to SQL pattern handlers."""
+
+    def __init__(self, handlers):
+        self._handlers = handlers
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        for pattern, fn in self._handlers:
+            if pattern in sql:
+                res = fn(sql, params)
+                self._rows = list(res) if res is not None else []
+                return
+        self._rows = []
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakeConn:
+    """Minimal DB connection stub tracking rollbacks and closes."""
+
+    def __init__(self, handlers):
+        self._handlers = handlers
+        self.rolled_back = False
+        self.closed = False
+
+    def cursor(self, cursor_factory=None):
+        return _FakeCursor(self._handlers)
+
+    def rollback(self):
+        self.rolled_back = True
+
+    def close(self):
+        self.closed = True
+
+
+class TestPilotBlendingAndCampForecast(unittest.TestCase):
+
+    def setUp(self):
+        clear_model_cache()
+
+    def tearDown(self):
+        clear_model_cache()
+
+    def test_load_training_data_none_conn_returns_synthetic_only(self):
+        res = load_training_data(conn=None)
+        self.assertGreater(res["n_synthetic"], 0)
+        self.assertEqual(res["n_real"], 0)
+        self.assertEqual(res["n_real_camps"], 0)
+        self.assertFalse(res["has_real_data"])
+        self.assertIsNone(res["real_data_error"])
+        self.assertEqual(len(res["rows"]), res["n_synthetic"])
+        self.assertTrue(all(r["is_synthetic"] is True for r in res["rows"]))
+
+    def test_load_training_data_blends_fake_conn_real_rows(self):
+        fake_pilot_rows = [
+            (10, 0, "FW01", "FW", 200, 30, 20, 5, 5, 3, 2, 540, datetime.date(2026, 12, 1)),
+            (11, 2, "FW02", "FW", 100, 150, 0, 0, 0, 4, 3, 55, datetime.date(2026, 12, 3)),
+        ]
+        conn = _FakeConn([("WITH daily_req AS", lambda _s, _p: fake_pilot_rows)])
+
+        res = load_training_data(conn=conn, disaster_id=1)
+        self.assertEqual(res["n_real"], 2)
+        self.assertEqual(res["n_real_camps"], 2)
+        self.assertTrue(res["has_real_data"])
+        self.assertIsNone(res["real_data_error"])
+        self.assertEqual(len(res["rows"]), res["n_synthetic"] + 2)
+
+        real_part = [r for r in res["rows"] if r["is_synthetic"] is False]
+        synth_part = [r for r in res["rows"] if r["is_synthetic"] is True]
+        self.assertEqual(len(real_part), 2)
+        self.assertEqual(len(synth_part), res["n_synthetic"])
+        for row in real_part:
+            self.assertGreaterEqual(row["vulnerable_share"], 0.0)
+            self.assertLessEqual(row["vulnerable_share"], 1.0)
+            self.assertGreater(row["occupancy"], 0)
+
+    def test_load_training_data_error_rolls_back_and_falls_back(self):
+        def _boom(_sql, _params):
+            raise RuntimeError("simulated DB failure")
+
+        conn = _FakeConn([("WITH daily_req AS", _boom)])
+        res = load_training_data(conn=conn, disaster_id=1)
+        self.assertTrue(conn.rolled_back)
+        self.assertEqual(res["n_real"], 0)
+        self.assertFalse(res["has_real_data"])
+        self.assertIsNotNone(res["real_data_error"])
+        self.assertIn("simulated DB failure", res["real_data_error"])
+        self.assertEqual(len(res["rows"]), res["n_synthetic"])
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_get_blended_model_caching_and_invalidation(self):
+        counts = {"sig": (0, 0), "real": []}
+
+        def _sig(_s, _p):
+            return [counts["sig"]]
+
+        def _pilot(_s, _p):
+            return list(counts["real"])
+
+        conn = _FakeConn([
+            ("n_updates_total", _sig),
+            ("WITH daily_req AS", _pilot),
+        ])
+
+        with patch.object(
+            forecast_engine, "train_qrf", wraps=forecast_engine.train_qrf
+        ) as spy_train:
+            b1 = get_blended_model(conn=conn, disaster_id=1)
+            b2 = get_blended_model(conn=conn, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 1)
+            self.assertIs(b1, b2)
+            self.assertEqual(b1["n_real"], 0)
+
+            # Real row count signature changes -> retrains once
+            counts["sig"] = (1, 1)
+            counts["real"] = [
+                (10, 0, "FW01", "FW", 150, 20, 10, 2, 3, 2, 2, 410, datetime.date(2026, 12, 1)),
+            ]
+            b3 = get_blended_model(conn=conn, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 2)
+            self.assertEqual(b3["n_real"], 1)
+
+            # Force retrain
+            b4 = get_blended_model(conn=conn, disaster_id=1, force=True)
+            self.assertEqual(spy_train.call_count, 3)
+            self.assertIsNot(b3, b4)
+
+    def _make_camp_item_conn(self, *, camp_exists=True, item_code="FW01", n_updates=0, occupancy=200):
+        def _item(_s, p):
+            if not item_code:
+                return []
+            return [(p[0], item_code, "FW")]
+
+        def _camp(_s, p):
+            return [(p[0],)] if camp_exists else []
+
+        def _cnt(_s, _p):
+            return [(n_updates,)]
+
+        def _snap(_s, _p):
+            if n_updates == 0 and occupancy == 0:
+                return []
+            return [(occupancy, 30, 20, 5, 5, 3, 2, datetime.date(2026, 12, 5))]
+
+        def _dc(_s, _p):
+            return [(occupancy, 30, 20, 5, 5, 3, 2)]
+
+        def _dis(_s, _p):
+            return [(datetime.date(2026, 12, 1),)]
+
+        return _FakeConn([
+            ("FROM items", _item),
+            ("SELECT camp_id FROM camps", _camp),
+            ("SELECT COUNT(*) AS n_updates", _cnt),
+            ("FROM camp_daily_updates", _snap),
+            ("FROM disaster_camps", _dc),
+            ("SELECT started_at::date", _dis),
+        ])
+
+    def test_forecast_camp_item_edge_cases_and_contract(self):
+        # Unknown camp -> clean baseline_fallback with 0s
+        c_unknown_camp = self._make_camp_item_conn(camp_exists=False, item_code="FW01")
+        r_uc = forecast_camp_item(c_unknown_camp, disaster_id=1, camp_id=999999, item_id=1)
+        self.assertEqual(set(r_uc.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+        self.assertEqual(r_uc["source"], "baseline_fallback")
+        self.assertEqual(r_uc["low"], 0.0)
+        self.assertEqual(r_uc["median"], 0.0)
+        self.assertEqual(r_uc["high"], 0.0)
+
+        # Unknown item -> clean no_norm with None bounds
+        c_unknown_item = self._make_camp_item_conn(camp_exists=True, item_code="")
+        r_ui = forecast_camp_item(c_unknown_item, disaster_id=1, camp_id=1, item_id=999999)
+        self.assertEqual(set(r_ui.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+        self.assertEqual(r_ui["source"], "no_norm")
+        self.assertIsNone(r_ui["low"])
+        self.assertIsNone(r_ui["median"])
+        self.assertIsNone(r_ui["high"])
+
+        # Cold start (n_updates < 3) -> baseline_fallback
+        c_cold = self._make_camp_item_conn(camp_exists=True, item_code="FW01", n_updates=2, occupancy=200)
+        r_cold = forecast_camp_item(c_cold, disaster_id=1, camp_id=1, item_id=1)
+        self.assertEqual(r_cold["source"], "baseline_fallback")
+        self.assertEqual(r_cold["median"], 200 * SPHERE_NORMS["FW01"]["planning_value_per_person_per_day"])
+        self.assertLessEqual(r_cold["low"], r_cold["median"])
+        self.assertLessEqual(r_cold["median"], r_cold["high"])
+
+        # Occupancy 0 -> 0/0/0
+        c_zero = self._make_camp_item_conn(camp_exists=True, item_code="FW01", n_updates=5, occupancy=0)
+        r_zero = forecast_camp_item(c_zero, disaster_id=1, camp_id=1, item_id=1)
+        self.assertEqual((r_zero["low"], r_zero["median"], r_zero["high"]), (0.0, 0.0, 0.0))
+
+    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    def test_forecast_camp_item_qrf_path(self):
+        c_qrf = self._make_camp_item_conn(camp_exists=True, item_code="FW01", n_updates=5, occupancy=220)
+        res = forecast_camp_item(c_qrf, disaster_id=1, camp_id=1, item_id=1)
+        self.assertEqual(set(res.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+        self.assertEqual(res["source"], "qrf")
+        self.assertTrue(res["interval_available"])
+        self.assertTrue(res["is_synthetic_trained"])
+        self.assertGreater(res["training_rows"]["synthetic"], 0)
+        self.assertLessEqual(res["low"], res["median"])
+        self.assertLessEqual(res["median"], res["high"])
+
+
+class TestForecastEndpointAndLiveSmoke(unittest.TestCase):
+
+    def setUp(self):
+        clear_model_cache()
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.app = FastAPI()
+        self.app.include_router(forecast_router.router)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        clear_model_cache()
+
+    def _build_fake_endpoint_conn(self, *, n_updates=4, occupancy=180):
+        def _active_d(_s, _p):
+            return [{"disaster_id": 1}]
+
+        def _camp(_s, p):
+            return [{"camp_id": p[0]}] if p[0] == 1 else []
+
+        def _item_single(_s, p):
+            if p[0] == 1:
+                return [{"item_id": 1, "item_code": "FW01", "name": "Drinking water (bottled or tanker)", "group_code": "FW", "unit": "litre", "item_type": "Consumable"}]
+            return []
+
+        def _items_all(_s, _p):
+            return [
+                {"item_id": 1, "item_code": "FW01", "name": "Drinking water (bottled or tanker)", "group_code": "FW", "unit": "litre", "item_type": "Consumable"},
+                {"item_id": 2, "item_code": "FW02", "name": "Rice", "group_code": "FW", "unit": "kg", "item_type": "Consumable"},
+            ]
+
+        def _cnt(_s, _p):
+            return [{"n_updates": n_updates}]
+
+        def _snap(_s, _p):
+            return [{
+                "occupancy": occupancy,
+                "children_count": 20,
+                "elderly_count": 15,
+                "pregnant_count": 5,
+                "disabled_count": 5,
+                "damage_level": 3,
+                "access_difficulty": 2,
+                "update_date": datetime.date(2026, 12, 4),
+            }]
+
+        def _dis(_s, _p):
+            return [{"start_date": datetime.date(2026, 12, 1)}]
+
+        def _sig(_s, _p):
+            return [{"n_updates_total": 0, "n_req_items_total": 0}]
+
+        return _FakeConn([
+            ("FROM disasters\n", _active_d),
+            ("SELECT disaster_id", _active_d),
+            ("SELECT camp_id FROM camps", _camp),
+            ("WHERE item_id = %s", _item_single),
+            ("item_code = ANY", _items_all),
+            ("SELECT COUNT(*) AS n_updates", _cnt),
+            ("FROM camp_daily_updates", _snap),
+            ("SELECT started_at::date", _dis),
+            ("n_updates_total", _sig),
+        ])
+
+    def test_endpoint_200_filter_404_and_auth_rules(self):
+        fake_conn = self._build_fake_endpoint_conn(n_updates=4, occupancy=180)
+        config.DEV_BYPASS_LOGIN = False
+
+        users_by_id = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": "Alappuzha"},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Officer", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None, "district": "Alappuzha"},
+            3: {"user_id": 3, "username": "donor1", "full_name": "Donor", "role": "donor", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": "Alappuzha"},
+        }
+
+        with (
+            patch.object(forecast_router, "get_conn", side_effect=lambda: fake_conn),
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: users_by_id.get(uid)),
+        ):
+            client = TestClient(self.app)
+
+            # Unauthenticated -> 401
+            self.assertEqual(client.get("/forecast/camp/1").status_code, 401)
+
+            # Donor -> 403
+            donor_tok = serializer.dumps(make_session_payload(users_by_id[3]))
+            client.cookies.set("session_user", donor_tok)
+            self.assertEqual(client.get("/forecast/camp/1").status_code, 403)
+
+            # Camp officer querying another camp -> 403; own camp -> 200
+            off_tok = serializer.dumps(make_session_payload(users_by_id[2]))
+            client.cookies.set("session_user", off_tok)
+            self.assertEqual(client.get("/forecast/camp/2").status_code, 403)
+            self.assertEqual(client.get("/forecast/camp/1").status_code, 200)
+
+            # Admin full payload + item_id filter + 404 checks
+            adm_tok = serializer.dumps(make_session_payload(users_by_id[1]))
+            client.cookies.set("session_user", adm_tok)
+
+            r_all = client.get("/forecast/camp/1")
+            self.assertEqual(r_all.status_code, 200)
+            body = r_all.json()
+            self.assertEqual(body["camp_id"], 1)
+            self.assertEqual(body["disaster_id"], 1)
+            self.assertEqual(body["occupancy"], 180)
+            self.assertEqual(body["n_updates"], 4)
+            self.assertEqual(len(body["items"]), 2)
+            self.assertIn("is_synthetic_trained", body["model"])
+            self.assertIn("training_rows", body["model"])
+            self.assertIn("has_real_data", body["model"])
+            for it in body["items"]:
+                self.assertLessEqual(it["low"], it["median"])
+                self.assertLessEqual(it["median"], it["high"])
+
+            r_one = client.get("/forecast/camp/1?item_id=1")
+            self.assertEqual(r_one.status_code, 200)
+            self.assertEqual(len(r_one.json()["items"]), 1)
+            self.assertEqual(r_one.json()["items"][0]["item_code"], "FW01")
+
+            self.assertEqual(client.get("/forecast/camp/999999").status_code, 404)
+            self.assertEqual(client.get("/forecast/camp/1?item_id=999999").status_code, 404)
+
+    def test_live_smoke_read_only_on_relief_phase2(self):
+        # Read-only check using existing seeded camp_id=1 and item_id=1 (FW01)
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT camp_id FROM camps ORDER BY camp_id ASC LIMIT 1;")
+                camp_id = cur.fetchone()[0]
+                cur.execute("SELECT item_id FROM items WHERE item_code = 'FW01';")
+                item_id = cur.fetchone()[0]
+
+            train_meta = load_training_data(conn=conn, disaster_id=1)
+            self.assertIsNone(train_meta["real_data_error"])
+            self.assertGreater(train_meta["n_synthetic"], 0)
+
+            item_res = forecast_camp_item(conn, disaster_id=1, camp_id=camp_id, item_id=item_id)
+            self.assertEqual(item_res["camp_id"], camp_id)
+            self.assertEqual(item_res["item_code"], "FW01")
+            self.assertIsNotNone(item_res["median"])
+            self.assertLessEqual(item_res["low"], item_res["median"])
+            self.assertLessEqual(item_res["median"], item_res["high"])
+        finally:
+            conn.close()
+
+        config.DEV_BYPASS_LOGIN = True
+        client = TestClient(self.app)
+        resp = client.get(f"/forecast/camp/{camp_id}?item_id={item_id}")
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertEqual(len(payload["items"]), 1)
+        row = payload["items"][0]
+        self.assertLessEqual(row["low"], row["median"])
+        self.assertLessEqual(row["median"], row["high"])
 
 
 if __name__ == "__main__":
