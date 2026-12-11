@@ -435,5 +435,504 @@ class TestDay1LiveDBIntegration(unittest.TestCase):
             conn.close()
 
 
+class TestDay2AuthAndOTP(unittest.TestCase):
+    """Unit tests for Day 2 auth, cookie security, OTP flows, and RBAC (DEV_BYPASS_LOGIN=False)."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        self.orig_smtp_host = config.SMTP_HOST
+        config.DEV_BYPASS_LOGIN = False
+        config.SMTP_HOST = ""
+        self.admin_cookie = serializer.dumps(
+            make_session_payload({"user_id": 1, "username": "admin1", "role": "admin"})
+        )
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+        self.donor_cookie = serializer.dumps(
+            make_session_payload({"user_id": 4, "username": "donor1", "role": "donor"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+        config.SMTP_HOST = self.orig_smtp_host
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    @patch("routers.auth_router.get_conn")
+    @patch("deps._resolve_user_from_db")
+    def test_login_sets_minimal_httponly_samesite_cookie_and_logout_clears_it(
+        self, mock_resolver, mock_get_conn
+    ):
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        pw_hash = hash_password("test1234")
+        mock_cur.fetchone.return_value = {
+            "user_id": 2,
+            "username": "officer1",
+            "full_name": "Officer One",
+            "password_hash": pw_hash,
+            "role": "camp_officer",
+            "district_id": 1,
+            "district": "Alappuzha",
+            "active": True,
+        }
+        mock_resolver.return_value = {
+            "user_id": 2,
+            "username": "officer1",
+            "full_name": "Officer One",
+            "role": "camp_officer",
+            "district_id": 1,
+            "district": "Alappuzha",
+            "disaster_id": 1,
+            "camp_id": 1,
+            "hub_id": None,
+        }
+
+        client = TestClient(app)
+        resp = client.post("/auth/login", json={"username": "officer1", "password": "test1234"})
+        self.assertEqual(resp.status_code, 200)
+
+        set_cookie = resp.headers.get("set-cookie", "")
+        self.assertIn("session_user=", set_cookie)
+        self.assertIn("httponly", set_cookie.lower())
+        self.assertIn("samesite=lax", set_cookie.lower())
+
+        cookie_val = client.cookies.get("session_user")
+        decoded = serializer.loads(cookie_val)
+        self.assertEqual(set(decoded.keys()), {"user_id", "username", "role"})
+        self.assertEqual(decoded["user_id"], 2)
+        self.assertEqual(decoded["username"], "officer1")
+        self.assertEqual(decoded["role"], "camp_officer")
+
+        me_resp = client.get("/auth/me")
+        self.assertEqual(me_resp.status_code, 200)
+        self.assertEqual(me_resp.json()["camp_id"], 1)
+
+        out_resp = client.post("/auth/logout")
+        self.assertEqual(out_resp.status_code, 200)
+        self.assertEqual(client.get("/auth/me").status_code, 401)
+
+    @patch("routers.auth_router.get_conn")
+    def test_wrong_password_returns_401_without_cookie(self, mock_get_conn):
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = {
+            "user_id": 1,
+            "username": "admin1",
+            "full_name": "Admin",
+            "password_hash": hash_password("correct-password"),
+            "role": "admin",
+            "district_id": None,
+            "district": None,
+            "active": True,
+        }
+
+        client = TestClient(app)
+        resp = client.post("/auth/login", json={"username": "admin1", "password": "wrong-password"})
+        self.assertEqual(resp.status_code, 401)
+        self.assertIsNone(client.cookies.get("session_user"))
+
+    @patch("routers.auth_router.get_conn")
+    @patch("deps._resolve_user_from_db", return_value=None)
+    def test_inactive_user_gets_401_on_login_and_me(self, _mock_resolver, mock_get_conn):
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = {
+            "user_id": 9,
+            "username": "inactive_user",
+            "full_name": "Inactive User",
+            "password_hash": hash_password("test1234"),
+            "role": "camp_officer",
+            "district_id": None,
+            "district": None,
+            "active": False,
+        }
+
+        client = TestClient(app)
+        login_resp = client.post("/auth/login", json={"username": "inactive_user", "password": "test1234"})
+        self.assertEqual(login_resp.status_code, 401)
+
+        stale_cookie = serializer.dumps(
+            make_session_payload({"user_id": 9, "username": "inactive_user", "role": "camp_officer"})
+        )
+        client.cookies.set("session_user", stale_cookie)
+        self.assertEqual(client.get("/auth/me").status_code, 401)
+        self.assertEqual(client.get("/admin/disasters").status_code, 401)
+
+    @patch("deps._resolve_user_from_db")
+    def test_wrong_role_gets_403_on_invite_and_ended_assignment_gives_camp_id_none(self, mock_resolver):
+        mock_resolver.side_effect = lambda uid: {
+            2: {
+                "user_id": 2,
+                "username": "officer1",
+                "full_name": "Officer",
+                "role": "camp_officer",
+                "disaster_id": 1,
+                "camp_id": None,
+                "hub_id": None,
+                "district": None,
+            },
+            4: {
+                "user_id": 4,
+                "username": "donor1",
+                "full_name": "Donor",
+                "role": "donor",
+                "disaster_id": 1,
+                "camp_id": None,
+                "hub_id": None,
+                "district": "Alappuzha",
+            },
+        }.get(uid)
+
+        client = TestClient(app)
+        for cookie in (self.officer_cookie, self.donor_cookie):
+            client.cookies.set("session_user", cookie)
+            resp = client.post(
+                "/admin/users/invite",
+                json={"username": "new_off", "full_name": "New Officer", "role": "camp_officer"},
+            )
+            self.assertEqual(resp.status_code, 403)
+
+        client.cookies.set("session_user", self.officer_cookie)
+        me_resp = client.get("/auth/me")
+        self.assertEqual(me_resp.status_code, 200)
+        self.assertIsNone(me_resp.json()["camp_id"])
+
+    @patch("routers.auth_router.smtplib.SMTP")
+    @patch("routers.auth_router.get_conn")
+    def test_smtp_delivery_hides_otp_from_response(self, mock_get_conn, mock_smtp):
+        config.SMTP_HOST = "smtp.example.local"
+        config.SMTP_PORT = 587
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            None,  # username free
+            {
+                "user_id": 20,
+                "username": "donor_smtp",
+                "full_name": "Donor SMTP",
+                "role": "donor",
+                "district_id": None,
+                "active": False,
+                "created_at": "2026-12-11T09:00:00Z",
+            },
+            {"otp_id": 50, "expires_at": "2026-12-11T09:15:00Z"},
+        ]
+
+        client = TestClient(app)
+        resp = client.post(
+            "/auth/register-donor",
+            json={
+                "username": "donor_smtp",
+                "password": "donorpass",
+                "full_name": "Donor SMTP",
+                "email": "donor@example.com",
+                "role": "admin",
+            },
+        )
+        self.assertEqual(resp.status_code, 201)
+        body = resp.json()
+        self.assertEqual(body["user"]["role"], "donor")
+        self.assertEqual(body["delivery"], "smtp")
+        self.assertNotIn("otp", body)
+        mock_smtp.return_value.__enter__.return_value.send_message.assert_called_once()
+
+    @patch("routers.auth_router.get_conn")
+    def test_expired_otp_and_lockout_mocked(self, mock_get_conn):
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+
+        # Expired OTP -> 400
+        mock_cur.fetchone.side_effect = [
+            {"user_id": 31, "username": "d_exp", "full_name": "D", "role": "donor", "district_id": None, "active": False},
+            {
+                "otp_id": 101,
+                "purpose": "donor_register",
+                "otp_hash": hash_password("123456"),
+                "expires_at": "2026-12-11T08:00:00Z",
+                "attempts": 0,
+                "is_expired": True,
+            },
+        ]
+        r_exp = client.post("/auth/verify-otp", json={"username": "d_exp", "otp_code": "123456"})
+        self.assertEqual(r_exp.status_code, 400)
+        self.assertIn("expired", r_exp.json()["detail"].lower())
+
+        # Attempts >= 5 -> 429 lockout even with matching OTP
+        mock_cur.fetchone.side_effect = [
+            {"user_id": 32, "username": "d_lock", "full_name": "D", "role": "donor", "district_id": None, "active": False},
+            {
+                "otp_id": 102,
+                "purpose": "donor_register",
+                "otp_hash": hash_password("654321"),
+                "expires_at": "2026-12-11T09:15:00Z",
+                "attempts": 5,
+                "is_expired": False,
+            },
+        ]
+        r_lock = client.post("/auth/verify-otp", json={"username": "d_lock", "otp_code": "654321"})
+        self.assertEqual(r_lock.status_code, 429)
+        self.assertIn("locked", r_lock.json()["detail"].lower())
+
+
+@unittest.skipUnless(_db_available(), "PostgreSQL database not reachable")
+class TestDay2AuthOTPLiveDB(unittest.TestCase):
+    """Live PostgreSQL auth, OTP, RBAC, and assignment tests with full rollback."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        self.orig_smtp_host = config.SMTP_HOST
+        config.DEV_BYPASS_LOGIN = False
+        config.SMTP_HOST = ""
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+        config.SMTP_HOST = self.orig_smtp_host
+
+    def _admin_cookie(self, conn) -> str:
+        seed_users(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id, username, role FROM users WHERE username = 'admin1';")
+            uid, uname, role = cur.fetchone()
+        return serializer.dumps(make_session_payload({"user_id": uid, "username": uname, "role": role}))
+
+    def test_donor_otp_registration_verification_and_login_flow(self):
+        conn = get_conn()
+        try:
+            proxy = _RollbackConnProxy(conn)
+            with patch("routers.auth_router.get_conn", return_value=proxy), patch("deps.get_conn", return_value=proxy):
+                client = TestClient(app)
+
+                # Even if caller passes role='admin', role is forced to 'donor'
+                reg_resp = client.post(
+                    "/auth/register-donor",
+                    json={
+                        "username": "day2_donor_otp",
+                        "password": "donor_secret",
+                        "full_name": "Day Two Donor",
+                        "email": "day2donor@example.com",
+                        "role": "admin",
+                    },
+                )
+                self.assertEqual(reg_resp.status_code, 201)
+                data = reg_resp.json()
+                self.assertEqual(data["user"]["role"], "donor")
+                self.assertFalse(data["user"]["active"])
+                self.assertEqual(data["delivery"], "demo")
+                otp_code = data["otp"]
+                self.assertRegex(otp_code, r"^\d{6}$")
+
+                # Only hash is stored in otp_tokens, never plaintext OTP
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT otp_hash, purpose, consumed_at FROM otp_tokens WHERE user_id = %s;",
+                        (data["user"]["user_id"],),
+                    )
+                    otp_hash, purpose, consumed_at = cur.fetchone()
+                    self.assertEqual(purpose, "donor_register")
+                    self.assertNotEqual(otp_hash, otp_code)
+                    self.assertNotIn(otp_code, otp_hash)
+                    self.assertIsNone(consumed_at)
+
+                # Unverified donor cannot log in yet (inactive -> 401)
+                pre_login = client.post(
+                    "/auth/login",
+                    json={"username": "day2_donor_otp", "password": "donor_secret"},
+                )
+                self.assertEqual(pre_login.status_code, 401)
+
+                # Verify OTP -> activates account
+                ver_resp = client.post(
+                    "/auth/verify-otp",
+                    json={"username": "day2_donor_otp", "otp_code": otp_code},
+                )
+                self.assertEqual(ver_resp.status_code, 200)
+                self.assertTrue(ver_resp.json()["user"]["active"])
+
+                # Now donor can log in and hit /auth/me
+                login_resp = client.post(
+                    "/auth/login",
+                    json={"username": "day2_donor_otp", "password": "donor_secret"},
+                )
+                self.assertEqual(login_resp.status_code, 200)
+                me_resp = client.get("/auth/me")
+                self.assertEqual(me_resp.status_code, 200)
+                self.assertEqual(me_resp.json()["role"], "donor")
+
+                # Wrong password fails with 401
+                bad_login = client.post(
+                    "/auth/login",
+                    json={"username": "day2_donor_otp", "password": "not-the-password"},
+                )
+                self.assertEqual(bad_login.status_code, 401)
+
+                # Donor gets 403 on admin-only invite route
+                forb = client.post(
+                    "/admin/users/invite",
+                    json={"username": "should_fail", "full_name": "Fail", "role": "camp_officer"},
+                )
+                self.assertEqual(forb.status_code, 403)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_officer_invite_otp_accept_and_login_flow(self):
+        conn = get_conn()
+        try:
+            proxy = _RollbackConnProxy(conn)
+            admin_cookie = self._admin_cookie(conn)
+            with patch("routers.auth_router.get_conn", return_value=proxy), patch("deps.get_conn", return_value=proxy):
+                client = TestClient(app)
+                client.cookies.set("session_user", admin_cookie)
+
+                inv_resp = client.post(
+                    "/admin/users/invite",
+                    json={
+                        "username": "day2_officer_otp",
+                        "full_name": "Day Two Officer",
+                        "role": "camp_officer",
+                        "email": "officer2@example.com",
+                    },
+                )
+                self.assertEqual(inv_resp.status_code, 201)
+                inv_data = inv_resp.json()
+                self.assertEqual(inv_data["user"]["role"], "camp_officer")
+                self.assertFalse(inv_data["user"]["active"])
+                otp_code = inv_data["otp"]
+                self.assertRegex(otp_code, r"^\d{6}$")
+
+                client.cookies.clear()
+                acc_resp = client.post(
+                    "/auth/accept-invite",
+                    json={
+                        "username": "day2_officer_otp",
+                        "otp_code": otp_code,
+                        "new_password": "officer_new_password",
+                    },
+                )
+                self.assertEqual(acc_resp.status_code, 200)
+                self.assertTrue(acc_resp.json()["user"]["active"])
+
+                login_resp = client.post(
+                    "/auth/login",
+                    json={"username": "day2_officer_otp", "password": "officer_new_password"},
+                )
+                self.assertEqual(login_resp.status_code, 200)
+                me_resp = client.get("/auth/me")
+                self.assertEqual(me_resp.status_code, 200)
+                self.assertEqual(me_resp.json()["role"], "camp_officer")
+                self.assertIsNone(me_resp.json()["camp_id"])
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_expired_otp_and_lockout_against_postgresql(self):
+        conn = get_conn()
+        try:
+            proxy = _RollbackConnProxy(conn)
+            with patch("routers.auth_router.get_conn", return_value=proxy), patch("deps.get_conn", return_value=proxy):
+                client = TestClient(app)
+
+                # 1. Expired OTP test
+                reg_exp = client.post(
+                    "/auth/register-donor",
+                    json={"username": "day2_exp_donor", "password": "pw1234", "full_name": "Exp Donor"},
+                )
+                self.assertEqual(reg_exp.status_code, 201)
+                exp_uid = reg_exp.json()["user"]["user_id"]
+                exp_otp = reg_exp.json()["otp"]
+
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE otp_tokens SET expires_at = now() - interval '1 minute' WHERE user_id = %s;",
+                        (exp_uid,),
+                    )
+
+                ver_exp = client.post(
+                    "/auth/verify-otp",
+                    json={"username": "day2_exp_donor", "otp_code": exp_otp},
+                )
+                self.assertEqual(ver_exp.status_code, 400)
+                self.assertIn("expired", ver_exp.json()["detail"].lower())
+
+                # 2. Lockout after >5 wrong OTP attempts
+                reg_lock = client.post(
+                    "/auth/register-donor",
+                    json={"username": "day2_lock_donor", "password": "pw1234", "full_name": "Lock Donor"},
+                )
+                self.assertEqual(reg_lock.status_code, 201)
+                lock_uid = reg_lock.json()["user"]["user_id"]
+                valid_otp = reg_lock.json()["otp"]
+                wrong_otp = "000000" if valid_otp != "000000" else "111111"
+
+                for _ in range(5):
+                    bad = client.post(
+                        "/auth/verify-otp",
+                        json={"username": "day2_lock_donor", "otp_code": wrong_otp},
+                    )
+                    self.assertEqual(bad.status_code, 400)
+
+                # 6th attempt even with valid OTP is locked out (429)
+                locked = client.post(
+                    "/auth/verify-otp",
+                    json={"username": "day2_lock_donor", "otp_code": valid_otp},
+                )
+                self.assertEqual(locked.status_code, 429)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT active FROM users WHERE user_id = %s;", (lock_uid,))
+                    self.assertFalse(cur.fetchone()[0])
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_inactive_user_gets_401_and_ended_assignment_gives_camp_id_none(self):
+        conn = get_conn()
+        try:
+            seed_users(conn)
+            proxy = _RollbackConnProxy(conn)
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_id FROM users WHERE username = 'officer1';")
+                officer_uid = cur.fetchone()[0]
+
+                # End all active assignments for officer1 -> should yield camp_id = None
+                cur.execute(
+                    """
+                    UPDATE camp_officer_assignments
+                    SET assigned_to = now() - interval '5 minutes'
+                    WHERE disaster_id = 1 AND user_id = %s AND assigned_to IS NULL;
+                    """,
+                    (officer_uid,),
+                )
+
+            with patch("routers.auth_router.get_conn", return_value=proxy), patch("deps.get_conn", return_value=proxy):
+                client = TestClient(app)
+                login_resp = client.post("/auth/login", json={"username": "officer1", "password": "test1234"})
+                self.assertEqual(login_resp.status_code, 200)
+
+                me_resp = client.get("/auth/me")
+                self.assertEqual(me_resp.status_code, 200)
+                self.assertIsNone(me_resp.json()["camp_id"])
+
+                # Deactivating the user -> both /auth/me and /auth/login return 401
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE users SET active = FALSE WHERE user_id = %s;", (officer_uid,))
+
+                self.assertEqual(client.get("/auth/me").status_code, 401)
+                self.assertEqual(
+                    client.post("/auth/login", json={"username": "officer1", "password": "test1234"}).status_code,
+                    401,
+                )
+            conn.rollback()
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
+

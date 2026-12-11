@@ -1,7 +1,7 @@
 """
 auth_router.py (Owner: Member A)
 ================================
-Phase 2 Day 1 admin routes for disaster lifecycle and temporary per-disaster assignments:
+Phase 2 Day 1 & Day 2 auth, OTP onboarding, disaster lifecycle, and temporary assignment routes:
   - GET  /admin/disasters
   - POST /admin/disasters
   - POST /admin/disasters/{disaster_id}/activate
@@ -9,8 +9,14 @@ Phase 2 Day 1 admin routes for disaster lifecycle and temporary per-disaster ass
   - GET/POST /admin/camp-hub-assign
   - GET/POST /admin/assign-officer
   - GET/POST /admin/assign-hub-coordinator
+  - POST /auth/login, POST /auth/logout, GET /auth/me
+  - POST /admin/users/invite, POST /auth/accept-invite
+  - POST /auth/register-donor, POST /auth/verify-otp
 """
 
+from email.message import EmailMessage
+import secrets
+import smtplib
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -19,8 +25,10 @@ from fastapi.responses import JSONResponse
 import psycopg2
 import psycopg2.extras
 
+import config
 from database import get_conn
-from deps import get_active_disaster_id, require_role
+from deps import get_active_disaster_id, get_current_user, make_session_payload, require_role, serializer
+from seed.seed_users import hash_password, verify_password
 
 router = APIRouter(tags=["admin-auth"])
 
@@ -601,3 +609,592 @@ async def assign_hub_coordinator(
         status_code=status.HTTP_201_CREATED,
         content=jsonable_encoder({"assignment": created, "previous_closed": previous_closed, **created}),
     )
+
+
+# ── Phase 2 Day 2: Auth, Session Cookie & OTP Onboarding ─────────────────────
+
+_INVITE_ROLES = ("admin", "camp_officer", "hub_coordinator")
+
+
+def _parse_required_text(payload: Dict[str, Any], field: str, min_len: int = 1, strip: bool = True) -> str:
+    """Extract and validate a required text field from JSON or form payloads."""
+    raw = payload.get(field)
+    if raw is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{field} is required.")
+    val = str(raw).strip() if strip else str(raw)
+    if not val or (strip and val == ""):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{field} is required.")
+    if len(val) < min_len:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field} must be at least {min_len} characters.",
+        )
+    return val
+
+
+def _parse_optional_text(payload: Dict[str, Any], field: str) -> Optional[str]:
+    """Return stripped optional text field or None when blank."""
+    raw = payload.get(field)
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    return val if val else None
+
+
+def _resolve_district_for_user(cur, payload: Dict[str, Any]) -> Optional[int]:
+    """Validate optional district_id or district name against districts table."""
+    district_id = _parse_optional_int(payload, "district_id")
+    if district_id is not None:
+        cur.execute("SELECT district_id FROM districts WHERE district_id = %s;", (district_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"District #{district_id} not found.")
+        return district_id
+
+    district_name = _parse_optional_text(payload, "district")
+    if district_name is not None:
+        cur.execute("SELECT district_id FROM districts WHERE LOWER(name) = LOWER(%s);", (district_name,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Unknown district '{district_name}'.",
+            )
+        return int(row["district_id"])
+    return None
+
+
+def _generate_otp_code() -> str:
+    """Generate a cryptographically random 6-digit OTP."""
+    return str(secrets.randbelow(900000) + 100000)
+
+
+def _smtp_enabled() -> bool:
+    """Return True when SMTP_HOST is configured."""
+    return bool((config.SMTP_HOST or "").strip())
+
+
+def _send_otp_via_smtp(target_email: str, otp_code: str, purpose: str, username: str) -> None:
+    """Send 6-digit OTP via configured SMTP server without logging the OTP."""
+    msg = EmailMessage()
+    msg["Subject"] = f"Kerala Relief Coordination OTP ({purpose})"
+    msg["From"] = config.SMTP_FROM
+    msg["To"] = target_email
+    msg.set_content(
+        f"Hello {username},\n\n"
+        f"Your 6-digit verification code is: {otp_code}\n"
+        f"This code expires in {config.OTP_EXPIRY_MINUTES} minutes.\n"
+    )
+
+    port = int(config.SMTP_PORT)
+    if port == 465:
+        with smtplib.SMTP_SSL(config.SMTP_HOST, port, timeout=10) as server:
+            if config.SMTP_USER:
+                server.login(config.SMTP_USER, config.SMTP_PASSWORD)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(config.SMTP_HOST, port, timeout=10) as server:
+            server.ehlo()
+            try:
+                server.starttls()
+                server.ehlo()
+            except smtplib.SMTPNotSupportedError:
+                pass
+            if config.SMTP_USER:
+                server.login(config.SMTP_USER, config.SMTP_PASSWORD)
+            server.send_message(msg)
+
+
+def _issue_otp_token(
+    cur,
+    user_id: int,
+    username: str,
+    purpose: str,
+    target_email: Optional[str],
+) -> tuple[Optional[str], str]:
+    """
+    Create and store a hashed 6-digit OTP in otp_tokens (15-min expiry).
+    Delivers via SMTP when SMTP_HOST is set; otherwise returns the OTP for local demo display only.
+    """
+    otp_code = _generate_otp_code()
+    otp_hash = hash_password(otp_code)
+
+    cur.execute(
+        """
+        INSERT INTO otp_tokens (user_id, purpose, target_email, otp_hash, expires_at)
+        VALUES (%s, %s, %s, %s, now() + make_interval(mins => %s))
+        RETURNING otp_id, expires_at;
+        """,
+        (user_id, purpose, target_email, otp_hash, config.OTP_EXPIRY_MINUTES),
+    )
+    cur.fetchone()
+
+    if _smtp_enabled():
+        try:
+            _send_otp_via_smtp(target_email or "", otp_code, purpose, username)
+        except (smtplib.SMTPException, OSError):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to deliver OTP email via SMTP.",
+            )
+        return None, "smtp"
+
+    return otp_code, "demo"
+
+
+def _lookup_user_for_otp(cur, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Find a user by username, user_id, or pending OTP target_email."""
+    username = _parse_optional_text(payload, "username")
+    if username:
+        cur.execute(
+            """
+            SELECT user_id, username, full_name, role, district_id, active
+            FROM users
+            WHERE username = %s;
+            """,
+            (username,),
+        )
+        user_row = cur.fetchone()
+        if not user_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        return dict(user_row)
+
+    user_id = _parse_optional_int(payload, "user_id")
+    if user_id is not None:
+        cur.execute(
+            """
+            SELECT user_id, username, full_name, role, district_id, active
+            FROM users
+            WHERE user_id = %s;
+            """,
+            (user_id,),
+        )
+        user_row = cur.fetchone()
+        if not user_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        return dict(user_row)
+
+    email = _parse_optional_text(payload, "email")
+    if email:
+        cur.execute(
+            """
+            SELECT u.user_id, u.username, u.full_name, u.role, u.district_id, u.active
+            FROM otp_tokens ot
+            JOIN users u ON ot.user_id = u.user_id
+            WHERE LOWER(ot.target_email) = LOWER(%s)
+              AND ot.consumed_at IS NULL
+            ORDER BY ot.created_at DESC, ot.otp_id DESC
+            LIMIT 1;
+            """,
+            (email,),
+        )
+        user_row = cur.fetchone()
+        if not user_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        return dict(user_row)
+
+    raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="username is required.")
+
+
+def _verify_and_consume_otp(
+    conn,
+    cur,
+    user_id: int,
+    otp_code: str,
+    purposes: tuple[str, ...],
+) -> Dict[str, Any]:
+    """
+    Validate the latest unconsumed OTP for user_id and purpose(s), enforcing expiry
+    and max attempts (lockout after config.OTP_MAX_ATTEMPTS failed attempts).
+    """
+    cur.execute(
+        """
+        SELECT otp_id, purpose, otp_hash, expires_at, attempts,
+               (expires_at <= now()) AS is_expired
+        FROM otp_tokens
+        WHERE user_id = %s
+          AND purpose = ANY(%s)
+          AND consumed_at IS NULL
+        ORDER BY created_at DESC, otp_id DESC
+        LIMIT 1
+        FOR UPDATE;
+        """,
+        (user_id, list(purposes)),
+    )
+    token_row = cur.fetchone()
+    if not token_row:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active OTP found.")
+
+    if token_row["is_expired"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="OTP has expired.")
+
+    attempts = int(token_row["attempts"] or 0)
+    if attempts >= config.OTP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="OTP is locked due to too many invalid attempts.",
+        )
+
+    if not verify_password(otp_code, token_row["otp_hash"]):
+        cur.execute(
+            "UPDATE otp_tokens SET attempts = attempts + 1 WHERE otp_id = %s;",
+            (token_row["otp_id"],),
+        )
+        conn.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid OTP.")
+
+    cur.execute(
+        """
+        UPDATE otp_tokens
+        SET consumed_at = now(), attempts = attempts + 1
+        WHERE otp_id = %s;
+        """,
+        (token_row["otp_id"],),
+    )
+    return dict(token_row)
+
+
+@router.post("/auth/login")
+async def login(request: Request):
+    """Verify username/password with bcrypt and set signed HttpOnly SameSite=Lax cookie."""
+    payload = await _read_payload(request)
+    username = _parse_required_text(payload, "username")
+    password = _parse_required_text(payload, "password", strip=False)
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT u.user_id, u.username, u.full_name, u.password_hash, u.role,
+                       u.district_id, d.name AS district, u.active
+                FROM users u
+                LEFT JOIN districts d ON u.district_id = d.district_id
+                WHERE u.username = %s;
+                """,
+                (username,),
+            )
+            user_row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if not user_row or not verify_password(password, user_row["password_hash"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+
+    if not user_row["active"]:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account is inactive.",
+        )
+
+    session_payload = make_session_payload(user_row)
+    signed_cookie = serializer.dumps(session_payload)
+    safe_user = {
+        "user_id": int(user_row["user_id"]),
+        "username": user_row["username"],
+        "full_name": user_row["full_name"],
+        "role": user_row["role"],
+        "district_id": user_row["district_id"],
+        "district": user_row["district"],
+    }
+
+    resp = JSONResponse(content=jsonable_encoder({"status": "ok", "user": safe_user}))
+    resp.set_cookie(
+        key="session_user",
+        value=signed_cookie,
+        httponly=True,
+        samesite="lax",
+        max_age=config.SESSION_MAX_AGE_SECONDS,
+    )
+    return resp
+
+
+@router.post("/auth/logout")
+def logout():
+    """Clear the signed session_user cookie."""
+    resp = JSONResponse(content={"status": "ok", "message": "Logged out successfully."})
+    resp.delete_cookie(key="session_user", httponly=True, samesite="lax")
+    return resp
+
+
+@router.get("/auth/me")
+def get_me(current_user: Optional[Dict[str, Any]] = Depends(get_current_user)):
+    """Return the currently authenticated user profile and live assignment context."""
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    return JSONResponse(content=jsonable_encoder(current_user))
+
+
+@router.post("/admin/users/invite", status_code=status.HTTP_201_CREATED)
+async def invite_user(
+    request: Request,
+    admin_user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """Invite an official (admin only), creating an inactive user and a 6-digit invite OTP."""
+    payload = await _read_payload(request)
+    username = _parse_required_text(payload, "username", min_len=3)
+    full_name = _parse_required_text(payload, "full_name", min_len=2)
+    role = _parse_required_text(payload, "role").lower()
+    email = _parse_optional_text(payload, "email")
+
+    if role not in _INVITE_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"role must be one of: {', '.join(_INVITE_ROLES)}.",
+        )
+    if _smtp_enabled() and not email:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="email is required when SMTP delivery is enabled.",
+        )
+
+    placeholder_hash = hash_password(secrets.token_urlsafe(32))
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT user_id FROM users WHERE username = %s;", (username,))
+            if cur.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Username '{username}' is already registered.",
+                )
+
+            district_id = _resolve_district_for_user(cur, payload)
+            cur.execute(
+                """
+                INSERT INTO users (username, full_name, password_hash, role, district_id, active)
+                VALUES (%s, %s, %s, %s, %s, FALSE)
+                RETURNING user_id, username, full_name, role, district_id, active, created_at;
+                """,
+                (username, full_name, placeholder_hash, role, district_id),
+            )
+            created_user = dict(cur.fetchone())
+            demo_otp, delivery = _issue_otp_token(
+                cur,
+                int(created_user["user_id"]),
+                created_user["username"],
+                "invite",
+                email,
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except psycopg2.IntegrityError:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Username '{username}' is already registered.",
+        )
+    finally:
+        conn.close()
+
+    body: Dict[str, Any] = {
+        "status": "ok",
+        "message": "Invite created. OTP sent via email." if delivery == "smtp" else "Invite created. Use demo OTP to activate.",
+        "user": created_user,
+        "delivery": delivery,
+        "expires_in_minutes": config.OTP_EXPIRY_MINUTES,
+    }
+    if demo_otp is not None:
+        body["otp"] = demo_otp
+
+    return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(body))
+
+
+@router.post("/auth/accept-invite")
+async def accept_invite(request: Request):
+    """Verify an official's 6-digit invite OTP, set their password, and activate the account."""
+    payload = await _read_payload(request)
+    otp_code = _parse_optional_text(payload, "otp_code") or _parse_optional_text(payload, "otp")
+    if not otp_code:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="otp_code is required.")
+
+    raw_pwd = payload.get("new_password") if payload.get("new_password") is not None else payload.get("password")
+    if raw_pwd is None or str(raw_pwd) == "":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="new_password is required.")
+    new_password = str(raw_pwd)
+    if len(new_password) < 4:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="new_password must be at least 4 characters.",
+        )
+    confirm_password = payload.get("confirm_password")
+    if confirm_password is not None and str(confirm_password) != new_password:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="confirm_password does not match new_password.",
+        )
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            user_row = _lookup_user_for_otp(cur, payload)
+            if user_row["active"]:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Account is already active.")
+
+            _verify_and_consume_otp(conn, cur, int(user_row["user_id"]), otp_code, ("invite",))
+            pwd_hash = hash_password(new_password)
+            cur.execute(
+                """
+                UPDATE users
+                SET password_hash = %s, active = TRUE
+                WHERE user_id = %s
+                RETURNING user_id, username, full_name, role, district_id, active;
+                """,
+                (pwd_hash, user_row["user_id"]),
+            )
+            activated_user = dict(cur.fetchone())
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return JSONResponse(
+        content=jsonable_encoder(
+            {
+                "status": "ok",
+                "message": "Invite accepted and account activated.",
+                "user": activated_user,
+            }
+        )
+    )
+
+
+@router.post("/auth/register-donor", status_code=status.HTTP_201_CREATED)
+async def register_donor(request: Request):
+    """Public donor registration creating an inactive donor account and a 6-digit OTP."""
+    payload = await _read_payload(request)
+    username = _parse_required_text(payload, "username", min_len=3)
+    password = _parse_required_text(payload, "password", min_len=4, strip=False)
+    full_name = _parse_required_text(payload, "full_name", min_len=2)
+    email = _parse_optional_text(payload, "email")
+
+    if _smtp_enabled() and not email:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="email is required when SMTP delivery is enabled.",
+        )
+
+    pwd_hash = hash_password(password)
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT user_id FROM users WHERE username = %s;", (username,))
+            if cur.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Username '{username}' is already registered.",
+                )
+
+            district_id = _resolve_district_for_user(cur, payload)
+            # Role is strictly forced to 'donor' regardless of payload input
+            cur.execute(
+                """
+                INSERT INTO users (username, full_name, password_hash, role, district_id, active)
+                VALUES (%s, %s, %s, 'donor', %s, FALSE)
+                RETURNING user_id, username, full_name, role, district_id, active, created_at;
+                """,
+                (username, full_name, pwd_hash, district_id),
+            )
+            created_user = dict(cur.fetchone())
+            demo_otp, delivery = _issue_otp_token(
+                cur,
+                int(created_user["user_id"]),
+                created_user["username"],
+                "donor_register",
+                email,
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except psycopg2.IntegrityError:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Username '{username}' is already registered.",
+        )
+    finally:
+        conn.close()
+
+    body: Dict[str, Any] = {
+        "status": "ok",
+        "message": (
+            "Donor registered. Verify the OTP sent to your email."
+            if delivery == "smtp"
+            else "Donor registered. Use demo OTP to verify account."
+        ),
+        "user": created_user,
+        "delivery": delivery,
+        "expires_in_minutes": config.OTP_EXPIRY_MINUTES,
+    }
+    if demo_otp is not None:
+        body["otp"] = demo_otp
+
+    return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(body))
+
+
+@router.post("/auth/verify-otp")
+async def verify_otp(request: Request):
+    """Verify a 6-digit OTP for donor registration (or login) and activate the account."""
+    payload = await _read_payload(request)
+    otp_code = _parse_optional_text(payload, "otp_code") or _parse_optional_text(payload, "otp")
+    if not otp_code:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="otp_code is required.")
+
+    raw_purpose = _parse_optional_text(payload, "purpose")
+    if raw_purpose is not None:
+        if raw_purpose == "invite":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Use /auth/accept-invite to verify invite OTP and set password.",
+            )
+        if raw_purpose not in ("donor_register", "login"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="purpose must be 'donor_register' or 'login'.",
+            )
+        purposes: tuple[str, ...] = (raw_purpose,)
+    else:
+        purposes = ("donor_register", "login")
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            user_row = _lookup_user_for_otp(cur, payload)
+            _verify_and_consume_otp(conn, cur, int(user_row["user_id"]), otp_code, purposes)
+            cur.execute(
+                """
+                UPDATE users
+                SET active = TRUE
+                WHERE user_id = %s
+                RETURNING user_id, username, full_name, role, district_id, active;
+                """,
+                (user_row["user_id"],),
+            )
+            verified_user = dict(cur.fetchone())
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return JSONResponse(
+        content=jsonable_encoder(
+            {
+                "status": "ok",
+                "message": "OTP verified successfully.",
+                "user": verified_user,
+            }
+        )
+    )
+
