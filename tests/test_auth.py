@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import psycopg2
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -933,6 +934,79 @@ class TestDay2AuthOTPLiveDB(unittest.TestCase):
             conn.close()
 
 
+class TestDay3HTML401Redirect(unittest.TestCase):
+    """Tests for HTML 401 redirect to /login?next=<local_path>&expired=1."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def test_html_401_redirects_to_login_with_local_next_and_api_keeps_401(self):
+        client = TestClient(app)
+
+        # HTML request -> 303 redirect to /login?next=...&expired=1
+        html_resp = client.get(
+            "/admin/disasters?tab=active",
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            follow_redirects=False,
+        )
+        self.assertEqual(html_resp.status_code, 303)
+        location = html_resp.headers.get("location", "")
+        self.assertEqual(location, "/login?next=/admin/disasters%3Ftab%3Dactive&expired=1")
+
+        # API / JSON requests still receive 401 JSON
+        api_default = client.get("/admin/disasters", follow_redirects=False)
+        self.assertEqual(api_default.status_code, 401)
+        api_json = client.get(
+            "/admin/disasters",
+            headers={"Accept": "application/json"},
+            follow_redirects=False,
+        )
+        self.assertEqual(api_json.status_code, 401)
+        api_format = client.get(
+            "/admin/disasters?format=json",
+            headers={"Accept": "text/html"},
+            follow_redirects=False,
+        )
+        self.assertEqual(api_format.status_code, 401)
+
+    def test_external_next_address_is_rejected(self):
+        from main import _sanitize_local_next_path
+
+        self.assertEqual(_sanitize_local_next_path("/camps/1?tab=needs"), "/camps/1?tab=needs")
+        self.assertEqual(_sanitize_local_next_path("https://evil.com/phish"), "/")
+        self.assertEqual(_sanitize_local_next_path("http://evil.com"), "/")
+        self.assertEqual(_sanitize_local_next_path("//evil.com/steal"), "/")
+        self.assertEqual(_sanitize_local_next_path("/\\evil.com"), "/")
+        self.assertEqual(_sanitize_local_next_path("javascript:alert(1)"), "/")
+        self.assertEqual(_sanitize_local_next_path(""), "/")
+
+        # Exercise http_exception_handler directly with a protocol-relative path
+        import asyncio
+        from starlette.exceptions import HTTPException as StarletteHTTPException
+        from main import http_exception_handler
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "path": "//evil.com/steal",
+            "query_string": b"",
+            "headers": [(b"accept", b"text/html")],
+        }
+        fake_req = Request(scope)
+        resp = asyncio.run(
+            http_exception_handler(fake_req, StarletteHTTPException(status_code=401, detail="Auth required"))
+        )
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.headers.get("location"), "/login?next=/&expired=1")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

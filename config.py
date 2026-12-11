@@ -10,9 +10,8 @@ load_dotenv(_BASE_DIR / ".env")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/relief_db")
 
-# Keep "true" until Member A merges auth_router (/auth/login) on Day 4;
-# unit tests and production (.env.example) set DEV_BYPASS_LOGIN=false.
-DEV_BYPASS_LOGIN = os.getenv("DEV_BYPASS_LOGIN", "true").lower() in ("true", "1", "yes")
+# Real authentication is enabled by default; set DEV_BYPASS_LOGIN=true only for explicit local bypass.
+DEV_BYPASS_LOGIN = os.getenv("DEV_BYPASS_LOGIN", "false").lower() in ("true", "1", "yes")
 DEV_FAKE_ROLE = os.getenv("DEV_FAKE_ROLE", "admin")
 DEV_FAKE_CAMP_ID = int(os.getenv("DEV_FAKE_CAMP_ID", "1")) if os.getenv("DEV_FAKE_CAMP_ID") else 1
 DEV_FAKE_HUB_ID = int(os.getenv("DEV_FAKE_HUB_ID", "1")) if os.getenv("DEV_FAKE_HUB_ID") else 1
