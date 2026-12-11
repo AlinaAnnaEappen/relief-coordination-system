@@ -22,16 +22,25 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# Mock database and deps if not available in environment
-if "database" not in sys.modules:
-    sys.modules["database"] = MagicMock()
-if "deps" not in sys.modules:
-    mock_deps = MagicMock()
-    mock_deps.get_current_user = lambda request: {"role": "admin", "camp_id": None}
-    mock_deps.require_role = lambda *roles: (lambda: {"role": "admin"})
-    sys.modules["deps"] = mock_deps
+# Import real database and deps when available so TestClient route tests use real require_role;
+# only fall back to mocks in isolated environments without dependencies.
+try:
+    import database  # noqa: F401
+    import deps  # noqa: F401
+except ImportError:
+    if "database" not in sys.modules:
+        sys.modules["database"] = MagicMock()
+    if "deps" not in sys.modules:
+        mock_deps = MagicMock()
+        mock_deps.get_current_user = lambda request: {"role": "admin", "camp_id": None}
+        mock_deps.require_role = lambda *roles: (lambda: {"role": "admin"})
+        sys.modules["deps"] = mock_deps
 
 import asyncio
+import config
+from fastapi.testclient import TestClient
+from main import app
+from deps import serializer, make_session_payload
 from routers.camps_router import (
     _validate_and_save_camp_update,
     get_camp_allocations,
@@ -529,6 +538,235 @@ class TestCampAssessmentEngineAndMigration004(unittest.TestCase):
             self.assertIn("ADD COLUMN IF NOT EXISTS", stmt.upper())
         for stmt in index_stmts:
             self.assertIn("CREATE INDEX IF NOT EXISTS", stmt.upper())
+
+
+class TestCampSetupAssessmentRoutes(unittest.TestCase):
+    """Route tests for /camps/{id}/update, /camps/{id}/setup, and PUT /camps/{id} with 8-Q assessment & checklist."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+        self.admin_cookie = serializer.dumps(
+            make_session_payload({"user_id": 1, "username": "admin1", "role": "admin"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _sample_camp(self, damage_override=False, damage_level=1):
+        return {
+            "camp_id": 1,
+            "name": "St. Mary HSS Camp",
+            "district_id": 4,
+            "district": "Alappuzha",
+            "lsg": "Ambalapuzha",
+            "village": "Ambalapuzha",
+            "camp_type": "School",
+            "disabled_friendly": True,
+            "address": "Near Boat Jetty",
+            "latitude": Decimal("9.498100"),
+            "longitude": Decimal("76.338800"),
+            "capacity": 500,
+            "occupancy": 200,
+            "children_count": 40,
+            "elderly_count": 30,
+            "pregnant_count": 5,
+            "disabled_count": 8,
+            "damage_level": damage_level,
+            "access_difficulty": 1,
+            "damage_override": damage_override,
+            "opening_checklist_json": None,
+            "damage_assessment_json": None,
+            "status": "open",
+            "last_supply_at": None,
+            "created_at": "2026-12-10 10:00:00",
+            "updated_at": "2026-12-10 10:00:00",
+        }
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    @patch("routers.camps_router.get_conn")
+    def test_full_8_answers_via_setup_and_put_computes_and_saves_levels(self, mock_get_conn):
+        """POST /camps/{id}/setup and PUT /camps/{id} with all 8 answers compute and persist assessment."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        base_camp = self._sample_camp(damage_override=False, damage_level=1)
+        mock_cur.fetchone.side_effect = [
+            base_camp,
+            {**base_camp, "occupancy": 180},
+            base_camp,  # apply_assessment FOR UPDATE read
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/camps/1/setup",
+            json={
+                "occupancy": 180,
+                "q1": 2, "q2": 2, "q3": 2, "q4": 2,  # Part A = 8
+                "q5": 2, "q6": 2, "q7": 2, "q8": 2,  # Part B = 8 -> Total 16 -> dmg=5, acc=5
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["damage_level"], 5)
+        self.assertEqual(body["access_difficulty"], 5)
+        self.assertEqual(body["assessment"]["scores"], {"part_a": 8, "part_b": 8, "total": 16, "tier": "Severe"})
+        self.assertTrue(mock_conn.commit.called)
+
+        # Also verify HTML form submission via POST /camps/{id}/update with fields q1..q8
+        mock_cur.fetchone.side_effect = [
+            base_camp,
+            {**base_camp, "occupancy": 180},
+            base_camp,
+        ]
+        resp_form = client.post(
+            "/camps/1/update",
+            data={
+                "occupancy": "180",
+                "q1": "0", "q2": "1", "q3": "0", "q4": "1",
+                "q5": "1", "q6": "0", "q7": "1", "q8": "0",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(resp_form.status_code, 303)
+
+    @patch("routers.camps_router.get_conn")
+    def test_partial_8_answers_return_422(self, mock_get_conn):
+        """Submitting fewer than all 8 answers returns 422 without guessing or committing."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = self._sample_camp()
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/camps/1/setup",
+            json={"occupancy": 180, "q1": 1, "q2": 1, "q3": 0},
+        )
+        self.assertEqual(resp.status_code, 422)
+        self.assertTrue(any("Missing assessment question" in e for e in resp.json()["errors"]))
+        mock_conn.commit.assert_not_called()
+
+    @patch("routers.camps_router.get_conn")
+    def test_officer_cannot_set_damage_override_or_manual_damage_when_answers_present(self, mock_get_conn):
+        """Officer sending damage_override=True and manual damage_level=5 is silently ignored."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        base_camp = self._sample_camp(damage_override=False, damage_level=1)
+        mock_cur.fetchone.side_effect = [
+            base_camp,
+            {**base_camp, "damage_override": False},
+            {**base_camp, "damage_override": False},  # apply_assessment FOR UPDATE sees damage_override=False
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/camps/1/setup",
+            json={
+                "occupancy": 150,
+                "damage_override": True,  # must be ignored for camp_officer
+                "damage_level": 5,        # must not override computed level=1 from all-zero q1..q8
+                "q1": 0, "q2": 0, "q3": 0, "q4": 0,
+                "q5": 0, "q6": 0, "q7": 0, "q8": 0,
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertFalse(body["damage_override"])
+        self.assertEqual(body["damage_level"], 1)
+
+    @patch("routers.camps_router.get_conn")
+    def test_admin_can_set_damage_override_and_preserve_manual_damage_level(self, mock_get_conn):
+        """Admin setting damage_override=True preserves manual damage_level even when 8 answers compute lower."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        base_camp = self._sample_camp(damage_override=False, damage_level=1)
+        mock_cur.fetchone.side_effect = [
+            base_camp,
+            {**base_camp, "damage_override": True, "damage_level": 5},
+            {**base_camp, "damage_override": True, "damage_level": 5},  # apply_assessment sees override=True, dmg=5
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+        resp = client.put(
+            "/camps/1",
+            json={
+                "occupancy": 150,
+                "damage_override": True,
+                "damage_level": 5,
+                "q1": 0, "q2": 0, "q3": 0, "q4": 0,
+                "q5": 0, "q6": 0, "q7": 0, "q8": 0,
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["damage_override"])
+        self.assertEqual(body["damage_level"], 5)
+        self.assertTrue(body["assessment"]["manual_damage_preserved"])
+
+    @patch("routers.camps_router.get_conn")
+    def test_no_answers_submitted_preserves_existing_update_behavior(self, mock_get_conn):
+        """Submitting /camps/{id}/update without q1..q8 keeps manual damage_level & access_difficulty."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        base_camp = self._sample_camp(damage_override=False, damage_level=1)
+        mock_cur.fetchone.side_effect = [
+            base_camp,
+            {**base_camp, "occupancy": 210, "damage_level": 3, "access_difficulty": 4},
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.put(
+            "/camps/1",
+            json={"occupancy": 210, "damage_level": 3, "access_difficulty": 4},
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["damage_level"], 3)
+        self.assertEqual(body["access_difficulty"], 4)
+        self.assertNotIn("assessment", body)
+
+    @patch("routers.camps_router.get_conn")
+    def test_opening_checklist_saved_and_non_object_returns_422(self, mock_get_conn):
+        """Dict opening checklist is saved; non-object checklist payloads return 422."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        base_camp = self._sample_camp()
+        checklist = {"water_available": True, "toilets_functional": True, "power_working": False}
+        mock_cur.fetchone.side_effect = [
+            base_camp,
+            {**base_camp, "opening_checklist_json": checklist},
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp_ok = client.post(
+            "/camps/1/setup",
+            json={"occupancy": 100, "opening_checklist": checklist},
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.json()["opening_checklist_json"], checklist)
+
+        # Non-object checklist (list) must fail with 422
+        mock_cur.fetchone.side_effect = None
+        mock_cur.fetchone.return_value = base_camp
+        resp_bad = client.post(
+            "/camps/1/setup",
+            json={"occupancy": 100, "opening_checklist": ["water_available"]},
+        )
+        self.assertEqual(resp_bad.status_code, 422)
+        self.assertTrue(any("JSON object" in e for e in resp_bad.json()["errors"]))
 
 
 if __name__ == "__main__":
