@@ -62,9 +62,12 @@ CREATE TABLE disaster_camps (
   elderly_count      INT NOT NULL DEFAULT 0 CHECK (elderly_count >= 0),
   pregnant_count     INT NOT NULL DEFAULT 0 CHECK (pregnant_count >= 0),
   disabled_count     INT NOT NULL DEFAULT 0 CHECK (disabled_count >= 0),
-  damage_level       INT NOT NULL DEFAULT 1 CHECK (damage_level BETWEEN 1 AND 5),
-  access_difficulty  INT NOT NULL DEFAULT 1 CHECK (access_difficulty BETWEEN 1 AND 5),
-  last_supply_at     TIMESTAMPTZ,
+  damage_level            INT NOT NULL DEFAULT 1 CHECK (damage_level BETWEEN 1 AND 5),
+  access_difficulty       INT NOT NULL DEFAULT 1 CHECK (access_difficulty BETWEEN 1 AND 5),
+  opening_checklist_json  JSONB,
+  damage_assessment_json  JSONB,
+  damage_override         BOOLEAN NOT NULL DEFAULT FALSE,
+  last_supply_at          TIMESTAMPTZ,
   inactive_flagged   BOOLEAN NOT NULL DEFAULT FALSE,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -391,5 +394,9 @@ CREATE INDEX idx_camp_daily_updates_date ON camp_daily_updates(disaster_id, camp
 CREATE INDEX idx_requests_camp           ON requests(disaster_id, camp_id, status);
 CREATE INDEX idx_alloc_camp              ON allocations(camp_id);
 CREATE INDEX idx_alloc_hub               ON allocations(hub_id);
-CREATE INDEX idx_scores_run              ON priority_scores(run_id, rank);
-CREATE INDEX idx_stock_batches_fefo      ON stock_batches(hub_id, item_id, expiry_date ASC NULLS LAST);
+CREATE INDEX idx_scores_run                      ON priority_scores(run_id, rank);
+CREATE INDEX idx_stock_batches_fefo              ON stock_batches(hub_id, item_id, expiry_date ASC NULLS LAST);
+CREATE INDEX idx_unlisted_requests_disaster_status ON unlisted_item_requests(disaster_id, status);
+CREATE INDEX idx_donations_disaster_status       ON donations(disaster_id, status);
+CREATE INDEX idx_allocations_run_camp            ON allocations(run_id, camp_id);
+CREATE INDEX idx_hub_transfers_disaster_status   ON hub_transfers(disaster_id, status);

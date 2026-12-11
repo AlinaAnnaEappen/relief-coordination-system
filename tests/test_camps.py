@@ -396,6 +396,141 @@ class TestCampAllocations(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 403)
 
 
+class TestCampAssessmentEngineAndMigration004(unittest.TestCase):
+    """Tests for engines/assessment_engine.py and migrations/004_scale_and_camp_assessment.sql."""
+
+    def test_all_zero_and_all_max_scores(self):
+        """All-zero answers yield 0 Minor; all-max answers yield 16 Severe."""
+        from engines.assessment_engine import score_assessment
+
+        zero_res = score_assessment(
+            {"q1": 0, "q2": 0, "q3": 0, "q4": 0, "q5": 0, "q6": 0, "q7": 0, "q8": 0}
+        )
+        self.assertEqual(zero_res, {"part_a": 0, "part_b": 0, "total": 0, "tier": "Minor"})
+
+        max_res = score_assessment(
+            {"q1": 2, "q2": 2, "q3": 2, "q4": 2, "q5": 2, "q6": 2, "q7": 2, "q8": 2}
+        )
+        self.assertEqual(max_res, {"part_a": 8, "part_b": 8, "total": 16, "tier": "Severe"})
+
+    def test_tier_boundaries_and_subtotals(self):
+        """Boundary totals (5, 6, 11, 12) and Part A/B subtotals are exact."""
+        from engines.assessment_engine import score_assessment
+
+        # total=5 (Part A=3, Part B=2) -> Minor
+        b5 = score_assessment(
+            {"q1": 2, "q2": 1, "q3": 0, "q4": 0, "q5": 1, "q6": 1, "q7": 0, "q8": 0}
+        )
+        self.assertEqual(b5, {"part_a": 3, "part_b": 2, "total": 5, "tier": "Minor"})
+
+        # total=6 (Part A=4, Part B=2) -> Moderate
+        b6 = score_assessment(
+            {"q1": 2, "q2": 0, "q3": 2, "q4": 0, "q5": 1, "q6": 1, "q7": 0, "q8": 0}
+        )
+        self.assertEqual(b6, {"part_a": 4, "part_b": 2, "total": 6, "tier": "Moderate"})
+
+        # total=11 (Part A=5, Part B=6) -> Moderate
+        b11 = score_assessment(
+            {"q1": 2, "q2": 2, "q3": 0, "q4": 1, "q5": 2, "q6": 2, "q7": 1, "q8": 1}
+        )
+        self.assertEqual(b11, {"part_a": 5, "part_b": 6, "total": 11, "tier": "Moderate"})
+
+        # total=12 (Part A=6, Part B=6) -> Severe
+        b12 = score_assessment(
+            {"q1": 2, "q2": 1, "q3": 2, "q4": 1, "q5": 2, "q6": 2, "q7": 1, "q8": 1}
+        )
+        self.assertEqual(b12, {"part_a": 6, "part_b": 6, "total": 12, "tier": "Severe"})
+
+    def test_missing_unknown_value_and_unknown_key_raise_value_error(self):
+        """Missing questions, invalid option scores (e.g. q3=1), and unknown keys raise ValueError."""
+        from engines.assessment_engine import score_assessment
+
+        valid = {"q1": 0, "q2": 1, "q3": 2, "q4": 1, "q5": 0, "q6": 1, "q7": 2, "q8": 1}
+
+        missing = {k: v for k, v in valid.items() if k != "q8"}
+        with self.assertRaises(ValueError):
+            score_assessment(missing)
+
+        bad_q3 = {**valid, "q3": 1}  # Q3 allows only 0 or 2
+        with self.assertRaises(ValueError):
+            score_assessment(bad_q3)
+
+        bad_val = {**valid, "q1": 5}
+        with self.assertRaises(ValueError):
+            score_assessment(bad_val)
+
+        unknown_key = {**valid, "q9": 1}
+        with self.assertRaises(ValueError):
+            score_assessment(unknown_key)
+
+    @patch("engines.assessment_engine.get_conn")
+    def test_apply_assessment_respects_damage_override(self, mock_get_conn):
+        """When damage_override is TRUE, manual damage_level is preserved across disaster_camps & camp_daily_updates."""
+        from engines.assessment_engine import apply_assessment
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.return_value = {
+            "camp_id": 1,
+            "occupancy": 120,
+            "children_count": 20,
+            "elderly_count": 15,
+            "pregnant_count": 2,
+            "disabled_count": 4,
+            "damage_level": 5,         # Manual admin override set to 5
+            "access_difficulty": 2,
+            "damage_override": True,
+        }
+
+        # Answers score total=0 (Minor -> computed damage_level=1), but override must preserve 5
+        result = apply_assessment(
+            disaster_id=1,
+            camp_id=1,
+            answers={"q1": 0, "q2": 0, "q3": 0, "q4": 0, "q5": 0, "q6": 0, "q7": 0, "q8": 0},
+            updated_by=2,
+        )
+
+        self.assertTrue(result["damage_override"])
+        self.assertTrue(result["manual_damage_preserved"])
+        self.assertEqual(result["computed_levels"]["damage_level"], 1)
+        self.assertEqual(result["applied_damage_level"], 5)
+
+        update_dc_params = mock_cur.execute.call_args_list[1][0][1]
+        self.assertEqual(update_dc_params[2], 5)  # disaster_camps.damage_level stays 5
+
+        upsert_daily_params = mock_cur.execute.call_args_list[2][0][1]
+        self.assertEqual(upsert_daily_params[7], 5)  # camp_daily_updates.damage_level stays 5
+        self.assertTrue(mock_conn.commit.called)
+
+    def test_migration_004_is_non_destructive_and_idempotent(self):
+        """004 SQL file has no DROP/TRUNCATE/DELETE and uses IF NOT EXISTS on every ALTER and CREATE INDEX."""
+        import re
+
+        sql_path = os.path.join(PROJECT_ROOT, "migrations", "004_scale_and_camp_assessment.sql")
+        with open(sql_path, encoding="utf-8") as fh:
+            sql_text = fh.read()
+
+        upper_sql = sql_text.upper()
+        for forbidden in ("DROP", "TRUNCATE", "DELETE"):
+            self.assertIsNone(
+                re.search(rf"\b{forbidden}\b", upper_sql),
+                f"Forbidden keyword {forbidden} found in 004 migration.",
+            )
+
+        # Verify every ALTER TABLE block has ADD COLUMN IF NOT EXISTS
+        statements = [s.strip() for s in sql_text.split(";") if s.strip()]
+        alter_stmts = [s for s in statements if "ALTER TABLE" in s.upper()]
+        index_stmts = [s for s in statements if "CREATE INDEX" in s.upper()]
+        self.assertTrue(len(alter_stmts) >= 3)
+        self.assertEqual(len(index_stmts), 4)
+        for stmt in alter_stmts:
+            self.assertIn("ADD COLUMN IF NOT EXISTS", stmt.upper())
+        for stmt in index_stmts:
+            self.assertIn("CREATE INDEX IF NOT EXISTS", stmt.upper())
+
+
 if __name__ == "__main__":
     unittest.main()
 

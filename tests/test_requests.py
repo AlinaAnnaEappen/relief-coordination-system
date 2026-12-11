@@ -470,5 +470,77 @@ class TestUnlistedItemRequests(unittest.TestCase):
         self.assertEqual(resp.status_code, 404)
 
 
+class TestAdminRequestRBACAndAbsurdQty(unittest.TestCase):
+    """Negative RBAC (403/401) and absurd/invalid quantity (422) tests for Day 2."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    @patch("routers.requests_router.get_conn")
+    def test_officer_forbidden_on_admin_override_and_approve_item(self, mock_get_conn):
+        """Real require_role rejects camp_officer with 403 on both admin request routes."""
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+
+        resp_override = client.post("/admin/requests/101/approve-override")
+        self.assertEqual(resp_override.status_code, 403)
+
+        resp_item = client.post("/admin/requests/approve-item/1", params={"decision": "approved"})
+        self.assertEqual(resp_item.status_code, 403)
+
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.requests_router.get_conn")
+    def test_unauthenticated_rejected_on_admin_override_and_approve_item(self, mock_get_conn):
+        """Unauthenticated calls receive 401 on both admin request routes."""
+        client = TestClient(app)
+
+        resp_override = client.post("/admin/requests/101/approve-override")
+        self.assertEqual(resp_override.status_code, 401)
+
+        resp_item = client.post("/admin/requests/approve-item/1", params={"decision": "approved"})
+        self.assertEqual(resp_item.status_code, 401)
+
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.requests_router.get_conn")
+    def test_create_request_rejects_absurd_zero_and_negative_qty_with_422(self, mock_get_conn):
+        """POST /requests returns 422 for qty = 100001, 0, and -1 without saving a request."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = {
+            "camp_id": 1,
+            "name": "St. Mary HSS Relief Camp",
+            "district": "Alappuzha",
+            "status": "open",
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+
+        for bad_qty in (100001, 0, -1):
+            resp = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 2, "qty": bad_qty}]},
+            )
+            self.assertEqual(resp.status_code, 422, f"Expected 422 for qty={bad_qty}")
+            self.assertTrue(resp.json().get("errors"))
+
+        mock_conn.commit.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
