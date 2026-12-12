@@ -20,9 +20,9 @@ from engines.allocation_engine import calculate_haversine_metres
 class TransferError(Exception):
     """Domain error raised for invalid hub transfer states, scopes, or permissions."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
-        self.code = str(code)
+        self.code = int(code)
         self.message = str(message)
 
 
@@ -150,7 +150,7 @@ def _resolve_active_disaster_id(cur, disaster_id: Optional[int]) -> int:
         )
         row = cur.fetchone()
         if not row:
-            raise TransferError("DISASTER_NOT_FOUND", "No disaster record found.")
+            raise TransferError(404, "No disaster record found.")
     else:
         cur.execute(
             """
@@ -162,11 +162,11 @@ def _resolve_active_disaster_id(cur, disaster_id: Optional[int]) -> int:
         )
         row = cur.fetchone()
         if not row:
-            raise TransferError("DISASTER_NOT_FOUND", f"Disaster #{disaster_id} not found.")
+            raise TransferError(404, f"Disaster #{disaster_id} not found.")
 
     if row["status"] != "active":
         raise TransferError(
-            "DISASTER_CLOSED",
+            400,
             f"Disaster #{row['disaster_id']} is closed and cannot process transfers.",
         )
     return int(row["disaster_id"])
@@ -341,17 +341,17 @@ def _fetch_locked_transfer(cur, transfer_id: int, disaster_id: Optional[int]) ->
     )
     row = cur.fetchone()
     if not row:
-        raise TransferError("TRANSFER_NOT_FOUND", f"Transfer #{transfer_id} not found.")
+        raise TransferError(404, f"Transfer #{transfer_id} not found.")
 
     if disaster_id is not None and int(row["disaster_id"]) != int(disaster_id):
         raise TransferError(
-            "DISASTER_MISMATCH",
+            400,
             f"Transfer #{transfer_id} belongs to disaster #{row['disaster_id']}, not #{disaster_id}.",
         )
 
     if row["disaster_status"] != "active":
         raise TransferError(
-            "DISASTER_CLOSED",
+            400,
             f"Disaster #{row['disaster_id']} is closed and cannot modify transfer #{transfer_id}.",
         )
 
@@ -360,7 +360,7 @@ def _fetch_locked_transfer(cur, transfer_id: int, disaster_id: Optional[int]) ->
         or int(row["to_hub_disaster_id"]) != int(row["disaster_id"])
     ):
         raise TransferError(
-            "CROSS_DISASTER_TRANSFER",
+            400,
             f"Transfer #{transfer_id} spans hubs outside disaster #{row['disaster_id']}.",
         )
 
@@ -374,22 +374,22 @@ def _authorize_hub_actor(
     actor_role: Optional[str],
     action_label: str,
 ) -> None:
-    if actor_role is not None and actor_role not in ("admin", "hub_coordinator"):
+    if actor_role is not None and actor_role != "hub_coordinator":
         raise TransferError(
-            "FORBIDDEN_ROLE",
+            403,
             f"Role '{actor_role}' is not permitted to {action_label} transfer #{transfer_id}.",
         )
 
     if actor_role == "hub_coordinator":
         if actor_hub_id is None or int(actor_hub_id) != int(expected_hub_id):
             raise TransferError(
-                "FORBIDDEN_HUB",
-                f"Only Hub #{expected_hub_id} coordinator or admin may {action_label} transfer #{transfer_id}.",
+                403,
+                f"Only Hub #{expected_hub_id} coordinator may {action_label} transfer #{transfer_id}.",
             )
     elif actor_role is None and actor_hub_id is not None:
         if int(actor_hub_id) != int(expected_hub_id):
             raise TransferError(
-                "FORBIDDEN_HUB",
+                403,
                 f"Only Hub #{expected_hub_id} coordinator may {action_label} transfer #{transfer_id}.",
             )
 
@@ -412,7 +412,7 @@ def dispatch_transfer(
 
             if row["from_hub_status"] != "active" or row["to_hub_status"] != "active":
                 raise TransferError(
-                    "HUB_INACTIVE",
+                    400,
                     f"Both source Hub #{row['from_hub_id']} and destination Hub #{row['to_hub_id']} "
                     f"must be active to dispatch transfer #{transfer_id}.",
                 )
@@ -427,12 +427,12 @@ def dispatch_transfer(
 
             if row["status"] == "dispatched":
                 raise TransferError(
-                    "INVALID_STATUS",
+                    409,
                     f"Transfer #{transfer_id} is already dispatched.",
                 )
             if row["status"] != "approved":
                 raise TransferError(
-                    "INVALID_STATUS",
+                    400,
                     f"Transfer #{transfer_id} cannot be dispatched from status '{row['status']}'.",
                 )
 
@@ -475,7 +475,7 @@ def confirm_transfer(
 
             if row["to_hub_status"] != "active":
                 raise TransferError(
-                    "HUB_INACTIVE",
+                    400,
                     f"Destination Hub #{row['to_hub_id']} is closed and cannot receive transfer #{transfer_id}.",
                 )
 
@@ -489,12 +489,12 @@ def confirm_transfer(
 
             if row["status"] == "completed":
                 raise TransferError(
-                    "ALREADY_COMPLETED",
+                    409,
                     f"Transfer #{transfer_id} is already completed.",
                 )
             if row["status"] != "dispatched":
                 raise TransferError(
-                    "INVALID_STATUS",
+                    400,
                     f"Transfer #{transfer_id} cannot be confirmed from status '{row['status']}'.",
                 )
 
