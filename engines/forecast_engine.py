@@ -1636,3 +1636,410 @@ def forecast_camp_item(
         "occupancy": int(ctx["occupancy"]),
         "training_rows": {"synthetic": n_synth, "real": n_real},
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Day 5: Vectorized Forecast-vs-Actual Aggregation for Dashboard
+# ---------------------------------------------------------------------------
+
+
+def _resolve_target_date(target_date: Any):
+    """Normalize target_date (None | date | datetime | ISO str) to datetime.date."""
+    from datetime import date as _date, datetime as _datetime
+
+    if target_date is None:
+        return _date.today()
+    if isinstance(target_date, _datetime):
+        return target_date.date()
+    if isinstance(target_date, _date):
+        return target_date
+    if isinstance(target_date, str):
+        return _date.fromisoformat(target_date.strip())
+    raise ValueError(f"Unsupported target_date value: {target_date!r}")
+
+
+def get_forecast_vs_actual(
+    conn: Any,
+    disaster_id: Optional[int],
+    target_date: Any = None,
+    *,
+    model_bundle: Optional[Dict[str, Any]] = None,
+    max_camps: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Compare total forecasted demand across open disaster camps against actual
+    requested quantities for ``target_date`` (per forecastable Sphere-norm item).
+
+    Proxy Disclosure:
+    -----------------
+    ``actual_requested`` sums ``request_items.qty_requested`` for non-cancelled,
+    non-draft, non-rejected requests created on ``target_date`` as a proxy for
+    camp consumption (actual consumption logs are not stored separately).
+
+    Efficiency:
+    -----------
+    Uses a fixed small number of SQL queries (3 data SELECTs + optional 1 cache
+    COUNT signature) independent of camp count, and executes a single vectorized
+    QRF ``predict`` call across all eligible ``(camp, item)`` rows. Never raises
+    for DB/model failures (returns zero totals with an ``"error"`` string).
+    """
+    try:
+        resolved_date = _resolve_target_date(target_date)
+    except Exception as exc:
+        from datetime import date as _date
+
+        return {
+            "disaster_id": int(disaster_id) if disaster_id is not None else 0,
+            "target_date": _date.today().isoformat(),
+            "items": [],
+            "totals": {
+                "forecast_low": 0.0,
+                "forecast_median": 0.0,
+                "forecast_high": 0.0,
+                "actual_requested": 0,
+                "n_open_camps": 0,
+            },
+            "model": {
+                "is_synthetic_trained": False,
+                "training_rows": {"synthetic": 0, "real": 0},
+                "has_real_data": False,
+            },
+            "error": f"{type(exc).__name__}: {exc}"[:240],
+        }
+
+    empty_model_meta = {
+        "is_synthetic_trained": False,
+        "training_rows": {"synthetic": 0, "real": 0},
+        "has_real_data": False,
+    }
+    if conn is None or disaster_id is None:
+        return {
+            "disaster_id": int(disaster_id) if disaster_id is not None else 0,
+            "target_date": resolved_date.isoformat(),
+            "items": [],
+            "totals": {
+                "forecast_low": 0.0,
+                "forecast_median": 0.0,
+                "forecast_high": 0.0,
+                "actual_requested": 0,
+                "n_open_camps": 0,
+            },
+            "model": empty_model_meta,
+        }
+
+    did = int(disaster_id)
+    eligible_codes = [e["item_code"] for e in get_core_forecast_items()]
+
+    try:
+        with conn.cursor() as cur:
+            # Query 1: Forecastable catalog items
+            cur.execute(
+                """
+                SELECT item_id, item_code, name, group_code, unit
+                FROM items
+                WHERE active = TRUE
+                  AND item_code = ANY(%s)
+                ORDER BY item_id ASC;
+                """,
+                (eligible_codes,),
+            )
+            item_rows = cur.fetchall()
+
+            # Query 2: Open camps + latest camp_daily_updates snapshot + update count
+            cur.execute(
+                """
+                WITH latest_updates AS (
+                    SELECT DISTINCT ON (camp_id)
+                        camp_id,
+                        occupancy,
+                        children_count,
+                        elderly_count,
+                        pregnant_count,
+                        disabled_count,
+                        damage_level,
+                        access_difficulty,
+                        update_date
+                    FROM camp_daily_updates
+                    WHERE disaster_id = %s
+                    ORDER BY camp_id, update_date DESC, update_id DESC
+                ),
+                update_counts AS (
+                    SELECT camp_id, COUNT(*) AS n_updates
+                    FROM camp_daily_updates
+                    WHERE disaster_id = %s
+                    GROUP BY camp_id
+                ),
+                d_start AS (
+                    SELECT started_at::date AS start_date
+                    FROM disasters
+                    WHERE disaster_id = %s
+                )
+                SELECT
+                    dc.camp_id,
+                    COALESCE(lu.occupancy, dc.occupancy, 0) AS occupancy,
+                    COALESCE(lu.children_count, dc.children_count, 0) AS children_count,
+                    COALESCE(lu.elderly_count, dc.elderly_count, 0) AS elderly_count,
+                    COALESCE(lu.pregnant_count, dc.pregnant_count, 0) AS pregnant_count,
+                    COALESCE(lu.disabled_count, dc.disabled_count, 0) AS disabled_count,
+                    COALESCE(lu.damage_level, dc.damage_level, 1) AS damage_level,
+                    COALESCE(lu.access_difficulty, dc.access_difficulty, 1) AS access_difficulty,
+                    COALESCE(uc.n_updates, 0) AS n_updates,
+                    lu.update_date,
+                    (SELECT start_date FROM d_start) AS start_date
+                FROM disaster_camps dc
+                LEFT JOIN latest_updates lu ON lu.camp_id = dc.camp_id
+                LEFT JOIN update_counts uc ON uc.camp_id = dc.camp_id
+                WHERE dc.disaster_id = %s
+                  AND dc.status = 'open'
+                ORDER BY dc.camp_id ASC;
+                """,
+                (did, did, did, did),
+            )
+            camp_rows = cur.fetchall()
+
+            # Query 3: Actual requested quantities for target_date
+            cur.execute(
+                """
+                SELECT
+                    ri.item_id,
+                    COALESCE(SUM(ri.qty_requested), 0) AS actual_requested
+                FROM requests r
+                JOIN request_items ri ON r.request_id = ri.request_id
+                WHERE r.disaster_id = %s
+                  AND r.created_at::date = %s
+                  AND r.status <> 'cancelled'
+                  AND r.is_draft = FALSE
+                  AND ri.approval_status <> 'rejected'
+                GROUP BY ri.item_id;
+                """,
+                (did, resolved_date),
+            )
+            actual_rows = cur.fetchall()
+
+        if max_camps is not None:
+            camp_rows = camp_rows[: max(0, int(max_camps))]
+
+        actual_by_item: Dict[int, int] = {}
+        for arow in actual_rows:
+            iid = int(_row_get(arow, "item_id", 0))
+            qty = max(0, int(_row_get(arow, "actual_requested", 1, 0) or 0))
+            actual_by_item[iid] = qty
+
+        # Resolve forecastable items strictly matching SPHERE_NORMS planning values
+        forecast_items: List[Dict[str, Any]] = []
+        for irow in item_rows:
+            code = str(_row_get(irow, "item_code", 1, "") or "")
+            norm_entry = SPHERE_NORMS.get(code)
+            if (
+                norm_entry is None
+                or norm_entry["consumable"] != "Y"
+                or norm_entry["planning_value_per_person_per_day"] is None
+            ):
+                continue
+            forecast_items.append(
+                {
+                    "item_id": int(_row_get(irow, "item_id", 0)),
+                    "item_code": code,
+                    "name": str(_row_get(irow, "name", 2, norm_entry["item_name"])),
+                    "item_group": str(
+                        _row_get(irow, "group_code", 3, norm_entry["item_group"])
+                    ),
+                    "unit": str(_row_get(irow, "unit", 4, norm_entry["unit"])),
+                    "planning_value": float(
+                        norm_entry["planning_value_per_person_per_day"]
+                    ),
+                }
+            )
+
+        bundle = model_bundle
+        if bundle is None and HAS_QRF and forecast_items and camp_rows:
+            bundle = get_blended_model(conn=conn, disaster_id=did)
+
+        if bundle is not None:
+            model_meta = {
+                "is_synthetic_trained": bool(bundle.get("is_synthetic_trained", True)),
+                "training_rows": {
+                    "synthetic": int(
+                        bundle.get("n_synthetic", bundle.get("n_train_rows", 0))
+                    ),
+                    "real": int(bundle.get("n_real", 0)),
+                },
+                "has_real_data": bool(bundle.get("has_real_data", False)),
+            }
+        else:
+            model_meta = dict(empty_model_meta)
+
+        n_items = len(forecast_items)
+        n_open_camps = len(camp_rows)
+        if n_items == 0:
+            return {
+                "disaster_id": did,
+                "target_date": resolved_date.isoformat(),
+                "items": [],
+                "totals": {
+                    "forecast_low": 0.0,
+                    "forecast_median": 0.0,
+                    "forecast_high": 0.0,
+                    "actual_requested": 0,
+                    "n_open_camps": n_open_camps,
+                },
+                "model": model_meta,
+            }
+
+        item_lows = [0.0] * n_items
+        item_meds = [0.0] * n_items
+        item_highs = [0.0] * n_items
+        qrf_camp_count = 0
+        baseline_camp_count = 0
+        qrf_camp_features: List[Tuple[float, float, int, int, int]] = []
+
+        can_use_qrf = HAS_QRF and bundle is not None
+        for crow in camp_rows:
+            occ = max(0, int(_row_get(crow, "occupancy", 1, 0) or 0))
+            n_upd = int(_row_get(crow, "n_updates", 8, 0) or 0)
+            use_qrf = can_use_qrf and n_upd >= COLD_START_MIN_UPDATES
+
+            if use_qrf:
+                qrf_camp_count += 1
+            else:
+                baseline_camp_count += 1
+
+            if occ <= 0:
+                continue
+
+            if not use_qrf:
+                occ_f = float(occ)
+                for idx, it in enumerate(forecast_items):
+                    val = occ_f * it["planning_value"]
+                    item_lows[idx] += val
+                    item_meds[idx] += val
+                    item_highs[idx] += val
+                continue
+
+            vuln_total = (
+                int(_row_get(crow, "children_count", 2, 0) or 0)
+                + int(_row_get(crow, "elderly_count", 3, 0) or 0)
+                + int(_row_get(crow, "pregnant_count", 4, 0) or 0)
+                + int(_row_get(crow, "disabled_count", 5, 0) or 0)
+            )
+            vuln_share = round(min(1.0, max(0.0, vuln_total / float(occ))), 4)
+            dmg = min(5, max(1, int(_row_get(crow, "damage_level", 6, 1) or 1)))
+            acc = min(5, max(1, int(_row_get(crow, "access_difficulty", 7, 1) or 1)))
+
+            day_idx = max(0, n_upd - 1) if n_upd > 0 else 0
+            update_date = _row_get(crow, "update_date", 9, None)
+            start_date = _row_get(crow, "start_date", 10, None)
+            if update_date is not None and start_date is not None:
+                try:
+                    day_idx = max(0, int((update_date - start_date).days))
+                except Exception:
+                    pass
+
+            qrf_camp_features.append((float(occ), vuln_share, dmg, acc, day_idx))
+
+        if qrf_camp_features and bundle is not None:
+            np, _ = _load_qrf_dependencies()
+            group_map = bundle["group_map"]
+            code_map = bundle["code_map"]
+            item_encoded = [
+                (
+                    float(group_map.get(it["item_group"], -1)),
+                    float(code_map.get(it["item_code"], -1)),
+                )
+                for it in forecast_items
+            ]
+
+            X_rows: List[List[float]] = []
+            append_x = X_rows.append
+            for occ_f, vuln_share, dmg, acc, day_idx in qrf_camp_features:
+                dmg_f = float(dmg)
+                acc_f = float(acc)
+                day_f = float(day_idx)
+                for grp_f, code_f in item_encoded:
+                    append_x(
+                        [occ_f, vuln_share, dmg_f, acc_f, grp_f, day_f, code_f]
+                    )
+
+            X_mat = np.asarray(X_rows, dtype=float)
+            raw_preds = bundle["model"].predict(X_mat, quantiles=list(QRF_QUANTILES))
+            clipped = np.maximum(0.0, np.asarray(raw_preds, dtype=float))
+            sorted_q = np.sort(clipped, axis=1)
+            reshaped = sorted_q.reshape(len(qrf_camp_features), n_items, 3)
+            qrf_sums = reshaped.sum(axis=0)
+
+            for idx in range(n_items):
+                item_lows[idx] += float(qrf_sums[idx, 0])
+                item_meds[idx] += float(qrf_sums[idx, 1])
+                item_highs[idx] += float(qrf_sums[idx, 2])
+
+        items_out: List[Dict[str, Any]] = []
+        total_low = 0.0
+        total_med = 0.0
+        total_high = 0.0
+        total_actual = 0
+
+        for idx, it in enumerate(forecast_items):
+            lo, md, hi = sorted(
+                (
+                    max(0.0, float(item_lows[idx])),
+                    max(0.0, float(item_meds[idx])),
+                    max(0.0, float(item_highs[idx])),
+                )
+            )
+            lo_r = round(lo, 4)
+            md_r = round(md, 4)
+            hi_r = round(hi, 4)
+            act = int(actual_by_item.get(it["item_id"], 0))
+
+            total_low += lo_r
+            total_med += md_r
+            total_high += hi_r
+            total_actual += act
+
+            items_out.append(
+                {
+                    "item_id": it["item_id"],
+                    "item_code": it["item_code"],
+                    "name": it["name"],
+                    "unit": it["unit"],
+                    "forecast_low": lo_r,
+                    "forecast_median": md_r,
+                    "forecast_high": hi_r,
+                    "actual_requested": act,
+                    "n_camps": n_open_camps,
+                    "camps_by_source": {
+                        "qrf": qrf_camp_count,
+                        "baseline_fallback": baseline_camp_count,
+                    },
+                }
+            )
+
+        return {
+            "disaster_id": did,
+            "target_date": resolved_date.isoformat(),
+            "items": items_out,
+            "totals": {
+                "forecast_low": round(total_low, 4),
+                "forecast_median": round(total_med, 4),
+                "forecast_high": round(total_high, 4),
+                "actual_requested": int(total_actual),
+                "n_open_camps": n_open_camps,
+            },
+            "model": model_meta,
+        }
+    except Exception as exc:
+        _safe_rollback(conn)
+        return {
+            "disaster_id": did,
+            "target_date": resolved_date.isoformat(),
+            "items": [],
+            "totals": {
+                "forecast_low": 0.0,
+                "forecast_median": 0.0,
+                "forecast_high": 0.0,
+                "actual_requested": 0,
+                "n_open_camps": 0,
+            },
+            "model": empty_model_meta,
+            "error": f"{type(exc).__name__}: {exc}"[:240],
+        }
