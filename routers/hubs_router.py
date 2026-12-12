@@ -9,6 +9,10 @@ Manages permanent government offices and per-disaster relief hub activations:
   - POST /hubs/activate          : Activate an existing government office as a hub (admin)
   - POST /hubs/{hub_id}/deactivate : Deactivate a hub in the active disaster (admin)
   - GET  /hubs/{hub_id}          : Hub metadata / redirect to inventory
+  - GET  /transfers              : Paginated list of disaster hub transfers (any logged-in role)
+  - POST /transfers/suggest      : Suggest rebalancing transfers (admin)
+  - POST /transfers/{transfer_id}/dispatch : Mark approved transfer dispatched (source hub_coordinator)
+  - POST /transfers/{transfer_id}/confirm  : Confirm receipt of dispatched transfer (dest hub_coordinator)
 """
 
 from decimal import Decimal
@@ -23,6 +27,14 @@ import psycopg2.extras
 
 from database import get_conn
 from deps import require_role, get_active_disaster_id
+from engines.transfer_engine import (
+    TransferError,
+    confirm_transfer,
+    dispatch_transfer,
+    suggest_transfers,
+)
+
+VALID_TRANSFER_STATUSES = ("suggested", "approved", "dispatched", "completed", "cancelled")
 
 router = APIRouter(tags=["hubs"])
 
@@ -394,3 +406,135 @@ async def get_hub_details(
         return JSONResponse(content=jsonable_encoder(item))
 
     return RedirectResponse(url=f"/stock?hub_id={hub_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/transfers/suggest")
+async def suggest_hub_transfers(
+    user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """Compute surplus-to-deficit hub transfer suggestions for the active disaster (admin only)."""
+    conn = get_conn()
+    try:
+        created = suggest_transfers(conn, disaster_id=None)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(created))
+    except TransferError as err:
+        raise HTTPException(status_code=err.code, detail=err.message)
+    finally:
+        conn.close()
+
+
+@router.get("/transfers")
+async def list_transfers(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=50),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    format: Optional[str] = Query(None),
+    user: Dict[str, Any] = Depends(require_role()),
+):
+    """Paginated list of hub-to-hub transfers for the active disaster (any logged-in role)."""
+    if status_filter is not None and status_filter not in VALID_TRANSFER_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid transfer status '{status_filter}'. Allowed: {', '.join(VALID_TRANSFER_STATUSES)}.",
+        )
+
+    offset = (page - 1) * per_page
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = get_active_disaster_id(cur)
+            params: list[Any] = [disaster_id]
+            status_clause = ""
+            if status_filter is not None:
+                status_clause = "AND ht.status = %s"
+                params.append(status_filter)
+
+            params.extend([per_page, offset])
+            cur.execute(
+                f"""
+                SELECT ht.transfer_id, ht.disaster_id, ht.from_hub_id, ht.to_hub_id,
+                       ht.item_id, ht.qty, ht.status, ht.reason,
+                       ht.suggested_at, ht.approved_by, ht.approved_at,
+                       ht.dispatched_by, ht.dispatched_at, ht.completed_by, ht.completed_at,
+                       fo.name AS from_hub_name,
+                       t_o.name AS to_hub_name,
+                       i.item_code, i.name AS item_name, i.unit
+                FROM hub_transfers ht
+                JOIN disaster_hubs fh ON ht.from_hub_id = fh.hub_id
+                JOIN offices fo ON fh.office_id = fo.office_id
+                JOIN disaster_hubs th ON ht.to_hub_id = th.hub_id
+                JOIN offices t_o ON th.office_id = t_o.office_id
+                JOIN items i ON ht.item_id = i.item_id
+                WHERE ht.disaster_id = %s
+                  {status_clause}
+                ORDER BY ht.suggested_at DESC, ht.transfer_id DESC
+                LIMIT %s OFFSET %s;
+                """,
+                tuple(params),
+            )
+            transfers = _serialize_rows(cur.fetchall())
+    finally:
+        conn.close()
+
+    if format == "json":
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(transfers))
+
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content=jsonable_encoder(
+            {
+                "disaster_id": disaster_id,
+                "page": page,
+                "per_page": per_page,
+                "status": status_filter,
+                "transfers": transfers,
+            }
+        ),
+    )
+
+
+@router.post("/transfers/{transfer_id}/dispatch")
+async def dispatch_hub_transfer(
+    transfer_id: int,
+    user: Dict[str, Any] = Depends(require_role("hub_coordinator")),
+):
+    """Mark an approved transfer as dispatched (source hub coordinator only)."""
+    conn = get_conn()
+    try:
+        updated = dispatch_transfer(
+            conn,
+            transfer_id=transfer_id,
+            user_id=user.get("user_id"),
+            actor_hub_id=user.get("hub_id"),
+            actor_role=user.get("role"),
+            disaster_id=user.get("disaster_id"),
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(updated))
+    except TransferError as err:
+        raise HTTPException(status_code=err.code, detail=err.message)
+    finally:
+        conn.close()
+
+
+@router.post("/transfers/{transfer_id}/confirm")
+async def confirm_hub_transfer(
+    transfer_id: int,
+    user: Dict[str, Any] = Depends(require_role("hub_coordinator")),
+):
+    """Confirm receipt of a dispatched transfer at the destination hub (destination hub coordinator only)."""
+    conn = get_conn()
+    try:
+        updated = confirm_transfer(
+            conn,
+            transfer_id=transfer_id,
+            user_id=user.get("user_id"),
+            actor_hub_id=user.get("hub_id"),
+            actor_role=user.get("role"),
+            disaster_id=user.get("disaster_id"),
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(updated))
+    except TransferError as err:
+        raise HTTPException(status_code=err.code, detail=err.message)
+    finally:
+        conn.close()
+
