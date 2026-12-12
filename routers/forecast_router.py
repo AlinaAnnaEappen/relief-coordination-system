@@ -15,11 +15,11 @@ import psycopg2.extras
 from database import get_conn
 from deps import get_active_disaster_id, require_role
 from engines.forecast_engine import (
-    HAS_QRF,
     forecast_demand,
     get_blended_model,
     get_core_forecast_items,
     load_camp_forecast_context,
+    qrf_usable,
 )
 
 router = APIRouter(prefix="/forecast", tags=["forecast"])
@@ -97,8 +97,11 @@ def get_camp_forecast(
         ctx = load_camp_forecast_context(conn, active_disaster_id, camp_id)
 
         bundle = None
-        if HAS_QRF:
-            bundle = get_blended_model(conn=conn, disaster_id=active_disaster_id)
+        if qrf_usable():
+            try:
+                bundle = get_blended_model(conn=conn, disaster_id=active_disaster_id)
+            except Exception:
+                bundle = None
 
         items_out: List[Dict[str, Any]] = []
         for it in target_items:

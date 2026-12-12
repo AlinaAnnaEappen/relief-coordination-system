@@ -929,6 +929,71 @@ class TestQRFImportGuard(unittest.TestCase):
                     self.assertEqual(fci_res["median"], 180 * expected_fw01_unit)
                     self.assertFalse(fci_res["interval_available"])
 
+    def test_endpoint_blocked_qrf_import_returns_200_baseline_fallback(self):
+        original_bypass = config.DEV_BYPASS_LOGIN
+        app = FastAPI()
+        app.include_router(forecast_router.router)
+        admin_user = {
+            "user_id": 1,
+            "username": "admin1",
+            "full_name": "Admin",
+            "role": "admin",
+            "disaster_id": 1,
+            "camp_id": None,
+            "hub_id": None,
+            "district": "Alappuzha",
+        }
+        fake_conn = TestForecastEndpointAndLiveSmoke()._build_fake_endpoint_conn(
+            n_updates=6, occupancy=180
+        )
+
+        try:
+            config.DEV_BYPASS_LOGIN = False
+            with _simulate_blocked_qrf_import(
+                lambda pkg: OSError(1114, f"Application Control blocked {pkg}")
+            ):
+                self.assertFalse(qrf_usable())
+                with (
+                    patch.object(forecast_router, "get_conn", side_effect=lambda: fake_conn),
+                    patch.object(
+                        deps,
+                        "_resolve_user_from_db",
+                        side_effect=lambda uid: admin_user if uid == 1 else None,
+                    ),
+                ):
+                    client = TestClient(app)
+                    client.cookies.set(
+                        "session_user",
+                        serializer.dumps(make_session_payload(admin_user)),
+                    )
+                    resp = client.get("/forecast/camp/1")
+
+                self.assertEqual(resp.status_code, 200)
+                body = resp.json()
+                self.assertEqual(body["camp_id"], 1)
+                self.assertEqual(body["n_updates"], 6)
+                self.assertFalse(body["model"]["is_synthetic_trained"])
+                self.assertEqual(
+                    body["model"]["training_rows"], {"synthetic": 0, "real": 0}
+                )
+                self.assertEqual(len(body["items"]), 2)
+                for it in body["items"]:
+                    expected = (
+                        180.0
+                        * SPHERE_NORMS[it["item_code"]][
+                            "planning_value_per_person_per_day"
+                        ]
+                    )
+                    self.assertEqual(it["source"], "baseline_fallback")
+                    self.assertFalse(it["interval_available"])
+                    self.assertEqual(it["low"], expected)
+                    self.assertEqual(it["median"], expected)
+                    self.assertEqual(it["high"], expected)
+        finally:
+            config.DEV_BYPASS_LOGIN = original_bypass
+            _reset_qrf_probe()
+            clear_model_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
