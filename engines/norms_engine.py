@@ -17,7 +17,12 @@ from typing import Any, Dict, Iterable, List
 # ---------------------------------------------------------------------------
 from engines.forecast_engine import SPHERE_NORMS
 
-PUBLISHED_NORM_STATUSES = ("PUBLISHED_SPHERE_2018",)
+AUTO_DRAFT_ELIGIBLE_STATUSES = (
+    "PUBLISHED_SPHERE_2018",
+    "PUBLISHED_NDMA",
+    "PUBLISHED_KERALA_STD",
+    "DERIVED",
+)
 
 
 def _get_norm_table() -> Dict[str, Dict[str, Any]]:
@@ -112,13 +117,13 @@ def compute_daily_draft_items(
             continue
 
         norm_status = norm.get("norm_status")
-        if norm_status not in PUBLISHED_NORM_STATUSES:
+        if norm_status not in AUTO_DRAFT_ELIGIBLE_STATUSES:
             skipped_items.append({
                 "item_id": item_id,
                 "item_code": item_code,
                 "item_type": item_type,
                 "norm_status": norm_status,
-                "reason": f"Skipped unverified norm_status='{norm_status}' ({norm.get('source', '')})",
+                "reason": f"Excluded norm_status='{norm_status}' ({norm.get('source', '')})",
             })
             continue
 

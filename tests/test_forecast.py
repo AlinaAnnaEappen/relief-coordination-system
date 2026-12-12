@@ -151,7 +151,9 @@ class TestSphereNormsCatalog(unittest.TestCase):
             {
                 "PUBLISHED_SPHERE_2018",
                 "PUBLISHED_NDMA",
-                "PLACEHOLDER_PENDING_DDMA",
+                "PUBLISHED_KERALA_STD",
+                "DERIVED",
+                "TEAM_ASSUMPTION",
                 "officer_requested",
             },
         )
@@ -194,9 +196,9 @@ class TestSphereNormsCatalog(unittest.TestCase):
         self.assertEqual(SPHERE_FOOD_ENERGY_KCAL_PER_PERSON_PER_DAY, 2100)
 
         fw01 = SPHERE_NORMS["FW01"]
-        self.assertEqual(fw01["norm_status"], "PUBLISHED_SPHERE_2018")
+        self.assertEqual(fw01["norm_status"], "PUBLISHED_KERALA_STD")
         self.assertEqual(fw01["consumable"], "Y")
-        self.assertEqual(fw01["planning_value_per_person_per_day"], 2.5)
+        self.assertEqual(fw01["planning_value_per_person_per_day"], 3.0)
         self.assertEqual(fw01["published_components"]["drinking_water_l"], (2.5, 3.0))
         self.assertEqual(fw01["published_components"]["basic_hygiene_l"], (2.0, 6.0))
         self.assertEqual(fw01["published_components"]["basic_cooking_l"], (3.0, 6.0))
@@ -285,7 +287,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
                 n_updates=10,
             )
         self.assertEqual(res["source"], "baseline_fallback")
-        self.assertEqual(res["median"], 120 * 2.5)
+        self.assertEqual(res["median"], 120 * 3.0)
 
     @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
     def test_cold_start_threshold_and_sources(self):
@@ -352,7 +354,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
             is_known_camp=False,
         )
         self.assertEqual(unknown_camp["source"], "baseline_fallback")
-        self.assertEqual(unknown_camp["median"], 250.0)
+        self.assertEqual(unknown_camp["median"], 300.0)
 
         unknown_group = forecast_demand(
             occupancy=100,

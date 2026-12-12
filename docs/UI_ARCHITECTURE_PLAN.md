@@ -249,7 +249,7 @@
 #### Page 18: Priority Ranking View (`admin_priority.html`)
 - **Routes:** `GET /priority/latest`, `POST /priority/run`
 - **Roles:** `admin`
-- **Sections:** Last Run Timestamp + **Placeholder SAW Weights Disclosure** (`Occ`, `Vuln`, `Dmg`, `Access`, `Supply` pending DDMA confirmation) + District Filter + `50/page` Pagination.
+- **Sections:** Last Run Timestamp + **Team-Set SAW Weights Disclosure** (`Vulnerable 0.25`, `People 0.20`, `Damage 0.20`, `Access 0.15`, `Time 0.10`, `Escalation 0.10` — set by project team; no DDMA visit; see `docs/ASSUMPTIONS_AND_SOURCES.md`) + District Filter + `50/page` Pagination.
 - **Listed Columns:** Rank #, Camp Name, District, Total SAW Score (`0–100`), Criteria Sub-Scores, Tie-break fields (`Occupancy`, `Wait Time`), Emergency flag badge.
 - **Buttons:** `"Recalculate Priority Ranking"`, `"Export / View JSON"`.
 
