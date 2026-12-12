@@ -18,6 +18,7 @@ from routers.priority_router import router as priority_router
 from routers.hubs_router import router as hubs_router
 from routers.stock_router import router as stock_router
 from routers.allocation_router import router as allocation_router
+from routers.donors_router import router as donors_router
 
 app = FastAPI(
     title="Priority-Based Disaster Relief Allocation Platform",
@@ -75,6 +76,7 @@ app.include_router(priority_router)
 app.include_router(hubs_router)
 app.include_router(stock_router)
 app.include_router(allocation_router)
+app.include_router(donors_router)
 
 # Mount static assets if directory exists
 _static_dir = Path(__file__).resolve().parent / "static"
