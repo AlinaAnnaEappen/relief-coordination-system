@@ -381,15 +381,6 @@ class TestTransferEnginePostgres(unittest.TestCase):
                     self.skipTest("No districts seeded; reference data required for live transfer test")
                 district_id = int(dist_row[0])
 
-                cur.execute("SELECT office_id FROM offices ORDER BY office_id LIMIT 2;")
-                office_rows = cur.fetchall()
-                if not office_rows:
-                    self.skipTest("No offices seeded; reference data required for live transfer test")
-                if len(office_rows) < 2:
-                    self.skipTest("At least two offices required in offices table for live transfer test")
-                office_a = int(office_rows[0][0])
-                office_b = int(office_rows[1][0])
-
                 cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 1;")
                 item_row = cur.fetchone()
                 if not item_row:
@@ -401,6 +392,33 @@ class TestTransferEnginePostgres(unittest.TestCase):
                 if not u_row:
                     self.skipTest("No users seeded; reference data required for live transfer test")
                 user_id = int(u_row[0])
+
+                # Insert two isolated offices inside the same transaction (rolled back at end)
+                office_a_name = f"Test Depot A {uuid.uuid4().hex[:8]}"
+                office_b_name = f"Test Depot B {uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    """
+                    INSERT INTO offices (name, office_type, district_id, latitude, longitude, active)
+                    VALUES (%s, 'Depot', %s, 9.498100, 76.338800, TRUE)
+                    RETURNING office_id;
+                    """,
+                    (office_a_name, district_id),
+                )
+                office_a_row = cur.fetchone()
+                self.assertIsNotNone(office_a_row)
+                office_a = int(office_a_row[0])
+
+                cur.execute(
+                    """
+                    INSERT INTO offices (name, office_type, district_id, latitude, longitude, active)
+                    VALUES (%s, 'Depot', %s, 9.591600, 76.522200, TRUE)
+                    RETURNING office_id;
+                    """,
+                    (office_b_name, district_id),
+                )
+                office_b_row = cur.fetchone()
+                self.assertIsNotNone(office_b_row)
+                office_b = int(office_b_row[0])
 
                 # 2. Temporarily close existing active disaster (rolled back at end)
                 cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
