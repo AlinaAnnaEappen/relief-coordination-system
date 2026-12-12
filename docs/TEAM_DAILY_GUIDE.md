@@ -401,7 +401,7 @@ Every member fixes their module's scaling bottleneck inside Phase 2:
 * **Done When:** Zero failing B edge cases.
 
 #### Member C — `c-p2-eval-check`
-* **Tasks:** Verify deterministic `random_state=42` in QRF forecasting and confirm A's `admin_priority.html` displays district filters, pagination, and DDMA placeholder disclosure clearly.
+* **Tasks:** Verify deterministic `random_state=42` in QRF forecasting and confirm A's `admin_priority.html` displays district filters, pagination, and team-assumption / sourced norms & weights disclosure clearly (the team is not consulting DDMA).
 * **Exact Files:** `engines/forecast_engine.py`, `tests/test_forecast.py`
 * **Step-by-step:** Add repeat-prediction invariance test and click-verify `admin_priority.html`.
 * **Dependencies:** Pairs with A on `admin_priority.html`.
