@@ -9,12 +9,13 @@ Manages permanent government offices and per-disaster relief hub activations:
   - POST /hubs/activate          : Activate an existing government office as a hub (admin)
   - POST /hubs/{hub_id}/deactivate : Deactivate a hub in the active disaster (admin)
   - GET  /hubs/{hub_id}          : Hub metadata / redirect to inventory
-  - GET  /transfers              : Paginated list of disaster hub transfers (any logged-in role)
+  - GET  /transfers              : Paginated list of disaster hub transfers (admin, hub_coordinator)
   - POST /transfers/suggest      : Suggest rebalancing transfers (admin)
   - POST /transfers/{transfer_id}/dispatch : Mark approved transfer dispatched (source hub_coordinator)
   - POST /transfers/{transfer_id}/confirm  : Confirm receipt of dispatched transfer (dest hub_coordinator)
 """
 
+import math
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -429,9 +430,15 @@ async def list_transfers(
     per_page: int = Query(50, ge=1, le=50),
     status_filter: Optional[str] = Query(None, alias="status"),
     format: Optional[str] = Query(None),
-    user: Dict[str, Any] = Depends(require_role()),
+    user: Dict[str, Any] = Depends(require_role("admin", "hub_coordinator")),
 ):
-    """Paginated list of hub-to-hub transfers for the active disaster (any logged-in role)."""
+    """
+    Paginated list of hub-to-hub transfers for the active disaster (admin, hub_coordinator).
+
+    Returns a JSON object (both by default and when ``?format=json`` is set) with shape:
+    ``{disaster_id, total_count, total_pages, page, per_page, status, transfers}``.
+    ``total_pages`` is ``max(1, ceil(total_count / per_page))``.
+    """
     if status_filter is not None and status_filter not in VALID_TRANSFER_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -443,13 +450,26 @@ async def list_transfers(
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             disaster_id = get_active_disaster_id(cur)
-            params: list[Any] = [disaster_id]
+            base_params: list[Any] = [disaster_id]
             status_clause = ""
             if status_filter is not None:
                 status_clause = "AND ht.status = %s"
-                params.append(status_filter)
+                base_params.append(status_filter)
 
-            params.extend([per_page, offset])
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS total_count
+                FROM hub_transfers ht
+                WHERE ht.disaster_id = %s
+                  {status_clause};
+                """,
+                tuple(base_params),
+            )
+            count_row = cur.fetchone()
+            total_count = int(count_row["total_count"]) if count_row else 0
+            total_pages = max(1, math.ceil(total_count / per_page))
+
+            query_params = list(base_params) + [per_page, offset]
             cur.execute(
                 f"""
                 SELECT ht.transfer_id, ht.disaster_id, ht.from_hub_id, ht.to_hub_id,
@@ -470,27 +490,22 @@ async def list_transfers(
                 ORDER BY ht.suggested_at DESC, ht.transfer_id DESC
                 LIMIT %s OFFSET %s;
                 """,
-                tuple(params),
+                tuple(query_params),
             )
             transfers = _serialize_rows(cur.fetchall())
     finally:
         conn.close()
 
-    if format == "json":
-        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(transfers))
-
-    return JSONResponse(
-        status_code=status.HTTP_200_OK,
-        content=jsonable_encoder(
-            {
-                "disaster_id": disaster_id,
-                "page": page,
-                "per_page": per_page,
-                "status": status_filter,
-                "transfers": transfers,
-            }
-        ),
-    )
+    payload = {
+        "disaster_id": disaster_id,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "page": page,
+        "per_page": per_page,
+        "status": status_filter,
+        "transfers": transfers,
+    }
+    return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(payload))
 
 
 @router.post("/transfers/{transfer_id}/dispatch")
@@ -507,7 +522,7 @@ async def dispatch_hub_transfer(
             user_id=user.get("user_id"),
             actor_hub_id=user.get("hub_id"),
             actor_role=user.get("role"),
-            disaster_id=user.get("disaster_id"),
+            disaster_id=None,
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(updated))
     except TransferError as err:
@@ -530,7 +545,7 @@ async def confirm_hub_transfer(
             user_id=user.get("user_id"),
             actor_hub_id=user.get("hub_id"),
             actor_role=user.get("role"),
-            disaster_id=user.get("disaster_id"),
+            disaster_id=None,
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(updated))
     except TransferError as err:

@@ -374,7 +374,7 @@ def _authorize_hub_actor(
     actor_role: Optional[str],
     action_label: str,
 ) -> None:
-    if actor_role is not None and actor_role not in ("admin", "hub_coordinator"):
+    if actor_role is not None and actor_role != "hub_coordinator":
         raise TransferError(
             403,
             f"Role '{actor_role}' is not permitted to {action_label} transfer #{transfer_id}.",
@@ -384,7 +384,7 @@ def _authorize_hub_actor(
         if actor_hub_id is None or int(actor_hub_id) != int(expected_hub_id):
             raise TransferError(
                 403,
-                f"Only Hub #{expected_hub_id} coordinator or admin may {action_label} transfer #{transfer_id}.",
+                f"Only Hub #{expected_hub_id} coordinator may {action_label} transfer #{transfer_id}.",
             )
     elif actor_role is None and actor_hub_id is not None:
         if int(actor_hub_id) != int(expected_hub_id):

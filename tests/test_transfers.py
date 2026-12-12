@@ -273,6 +273,16 @@ class TestTransferLifecycleMocked(unittest.TestCase):
             dispatch_transfer(conn2, transfer_id=10, user_id=4, actor_role="camp_officer")
         self.assertEqual(ctx2.exception.code, 403)
 
+        conn3, _ = self._mock_conn(fetchone_seq=[self._sample_transfer(from_hub_id=1)])
+        with self.assertRaises(TransferError) as ctx3:
+            dispatch_transfer(conn3, transfer_id=10, user_id=1, actor_role="admin")
+        self.assertEqual(ctx3.exception.code, 403)
+
+        conn4, _ = self._mock_conn(fetchone_seq=[self._sample_transfer(status="dispatched", to_hub_id=2)])
+        with self.assertRaises(TransferError) as ctx4:
+            confirm_transfer(conn4, transfer_id=10, user_id=1, actor_role="admin")
+        self.assertEqual(ctx4.exception.code, 403)
+
     def test_dispatch_transfer_rejects_invalid_statuses(self):
         expected_codes = {
             "suggested": 400,
@@ -691,6 +701,108 @@ class TestTransferRoutesMocked(unittest.TestCase):
         mock_suggest.assert_called_once_with(conn, disaster_id=None)
         conn.close.assert_called_once()
 
+    def test_route_no_session_get_transfers_returns_401(self):
+        app.dependency_overrides[get_current_user] = lambda: None
+        resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_route_camp_officer_get_transfers_returns_403(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 2,
+            "username": "officer1",
+            "role": "camp_officer",
+            "camp_id": 1,
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 403)
+
+    def test_route_donor_get_transfers_returns_403(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 5,
+            "username": "donor1",
+            "role": "donor",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 403)
+
+    def test_route_admin_get_transfers_returns_200_with_total_count(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 1,
+            "username": "admin1",
+            "role": "admin",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        sample_row = {
+            "transfer_id": 10,
+            "disaster_id": 1,
+            "from_hub_id": 1,
+            "to_hub_id": 2,
+            "item_id": 5,
+            "qty": 25,
+            "status": "suggested",
+            "reason": "Rebalance",
+            "suggested_at": datetime(2026, 12, 10, tzinfo=timezone.utc),
+            "approved_by": None,
+            "approved_at": None,
+            "dispatched_by": None,
+            "dispatched_at": None,
+            "completed_by": None,
+            "completed_at": None,
+            "from_hub_name": "Hub A",
+            "to_hub_name": "Hub B",
+            "item_code": "FW02",
+            "item_name": "Rice",
+            "unit": "kg",
+        }
+        conn1, _ = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": 75}],
+            fetchall_seq=[[sample_row]],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn1):
+            resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["total_count"], 75)
+        self.assertEqual(body["total_pages"], 2)
+        self.assertEqual(body["page"], 1)
+        self.assertEqual(body["per_page"], 50)
+        self.assertIsNone(body["status"])
+        self.assertEqual(len(body["transfers"]), 1)
+        conn1.close.assert_called_once()
+
+        conn2, _ = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": 75}],
+            fetchall_seq=[[sample_row]],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn2):
+            resp_json = self.client.get("/transfers?format=json")
+        self.assertEqual(resp_json.status_code, 200)
+        body_json = resp_json.json()
+        self.assertIsInstance(body_json, dict)
+        self.assertEqual(body_json["total_count"], 75)
+        self.assertEqual(body_json["total_pages"], 2)
+        self.assertEqual(body_json["page"], 1)
+        self.assertEqual(body_json["per_page"], 50)
+        self.assertIsNone(body_json["status"])
+        self.assertEqual(len(body_json["transfers"]), 1)
+        conn2.close.assert_called_once()
+
+    def test_route_admin_dispatch_returns_403(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 1,
+            "username": "admin1",
+            "role": "admin",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        resp = self.client.post("/transfers/1/dispatch")
+        self.assertEqual(resp.status_code, 403)
+
 
 @unittest.skipUnless(_db_available(), "Phase 2 database schema not applied or PostgreSQL not reachable")
 class TestTransferRoutesLive(unittest.TestCase):
@@ -815,11 +927,20 @@ class TestTransferRoutesLive(unittest.TestCase):
             with patch("routers.hubs_router.get_conn", return_value=test_conn):
                 resp_json = self.client.get("/transfers?page=9999&format=json")
                 self.assertEqual(resp_json.status_code, 200)
-                self.assertEqual(resp_json.json(), [])
+                body_json = resp_json.json()
+                self.assertIsInstance(body_json, dict)
+                self.assertEqual(body_json["transfers"], [])
+                self.assertEqual(body_json["page"], 9999)
+                self.assertEqual(body_json["per_page"], 50)
+                self.assertIn("total_count", body_json)
+                self.assertGreaterEqual(body_json["total_pages"], 1)
 
                 resp_default = self.client.get("/transfers?page=9999")
                 self.assertEqual(resp_default.status_code, 200)
-                self.assertEqual(resp_default.json()["transfers"], [])
+                body_default = resp_default.json()
+                self.assertEqual(body_default["transfers"], [])
+                self.assertIn("total_count", body_default)
+                self.assertGreaterEqual(body_default["total_pages"], 1)
         finally:
             real_conn.rollback()
             real_conn.close()
