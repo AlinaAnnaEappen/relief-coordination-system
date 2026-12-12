@@ -43,6 +43,8 @@ HAS_QRF: bool = (
     importlib.util.find_spec("numpy") is not None
     and importlib.util.find_spec("quantile_forest") is not None
 )
+_QRF_USABLE: Optional[bool] = None
+_QRF_UNAVAILABLE_REASON: Optional[str] = None
 
 QRF_QUANTILES: Tuple[float, float, float] = (0.1, 0.5, 0.9)
 COLD_START_MIN_UPDATES: int = 3
@@ -772,15 +774,65 @@ def generate_synthetic_history(
 # ---------------------------------------------------------------------------
 
 
+def _reset_qrf_probe() -> None:
+    """Reset cached QRF availability probe state (intended for tests)."""
+    global _QRF_USABLE, _QRF_UNAVAILABLE_REASON
+    _QRF_USABLE = None
+    _QRF_UNAVAILABLE_REASON = None
+
+
+def qrf_unavailable_reason() -> Optional[str]:
+    """Return a short reason string if QRF libraries cannot be imported/used, else None."""
+    if not HAS_QRF:
+        return _QRF_UNAVAILABLE_REASON or (
+            "QRF dependencies (numpy / quantile-forest) not found via find_spec"
+        )
+    return _QRF_UNAVAILABLE_REASON
+
+
+def qrf_usable() -> bool:
+    """Probe whether numpy, scikit-learn, and quantile-forest actually import cleanly.
+
+    Unlike HAS_QRF (which only calls importlib.util.find_spec), this performs a
+    real lazy import on first call and catches ImportError, OSError (e.g. Windows
+    Application Control DLL blocks), RuntimeError, or any other Exception.
+    Result is cached for the lifetime of the process unless _reset_qrf_probe()
+    is called.
+    """
+    global _QRF_USABLE, _QRF_UNAVAILABLE_REASON
+    if not HAS_QRF:
+        return False
+    if _QRF_USABLE is not None:
+        return _QRF_USABLE
+    try:
+        import numpy  # noqa: F401
+        import sklearn  # noqa: F401
+        from quantile_forest import RandomForestQuantileRegressor  # noqa: F401
+    except Exception as exc:
+        _QRF_USABLE = False
+        _QRF_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"[:240]
+        return False
+    _QRF_USABLE = True
+    _QRF_UNAVAILABLE_REASON = None
+    return True
+
+
 def _load_qrf_dependencies():
     """Lazily import numpy and RandomForestQuantileRegressor."""
-    if not HAS_QRF:
+    global _QRF_USABLE, _QRF_UNAVAILABLE_REASON
+    if not qrf_usable():
         raise ImportError(
-            "QRF forecasting requires 'numpy' and 'quantile-forest'. "
-            "Install them locally or use baseline_fallback."
+            f"QRF forecasting libraries unavailable ({qrf_unavailable_reason()})."
         )
-    import numpy as np
-    from quantile_forest import RandomForestQuantileRegressor
+    try:
+        import numpy as np
+        from quantile_forest import RandomForestQuantileRegressor
+    except Exception as exc:
+        _QRF_USABLE = False
+        _QRF_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"[:240]
+        raise ImportError(
+            f"QRF forecasting libraries unavailable ({_QRF_UNAVAILABLE_REASON})."
+        ) from exc
 
     return np, RandomForestQuantileRegressor
 
@@ -962,7 +1014,7 @@ def forecast_demand(
         }
 
     clean_occ = 0.0 if occupancy is None else max(0.0, float(occupancy))
-    use_qrf = int(n_updates) >= COLD_START_MIN_UPDATES and bool(is_known_camp) and HAS_QRF
+    use_qrf = int(n_updates) >= COLD_START_MIN_UPDATES and bool(is_known_camp) and qrf_usable()
 
     if clean_occ == 0.0:
         return {
@@ -975,7 +1027,7 @@ def forecast_demand(
             "item_code": item_code,
         }
 
-    if not use_qrf:
+    def _baseline_result() -> Dict[str, Any]:
         planning_val = float(norm_entry["planning_value_per_person_per_day"])
         point_est = float(clean_occ * planning_val)
         return {
@@ -988,8 +1040,14 @@ def forecast_demand(
             "item_code": item_code,
         }
 
-    np, _ = _load_qrf_dependencies()
-    bundle = model_bundle if model_bundle is not None else train_qrf()
+    if not use_qrf:
+        return _baseline_result()
+
+    try:
+        np, _ = _load_qrf_dependencies()
+        bundle = model_bundle if model_bundle is not None else train_qrf()
+    except (ImportError, OSError, RuntimeError):
+        return _baseline_result()
     resolved_group = str(norm_entry["item_group"]) if item_group is None else str(item_group)
 
     X_row = np.asarray(
@@ -1589,7 +1647,7 @@ def forecast_camp_item(
     ctx = load_camp_forecast_context(conn, disaster_id, camp_id)
 
     bundle = model_bundle
-    if bundle is None and HAS_QRF:
+    if bundle is None and qrf_usable():
         try:
             bundle = get_blended_model(conn=conn, disaster_id=disaster_id)
         except Exception:
@@ -1852,8 +1910,11 @@ def get_forecast_vs_actual(
             )
 
         bundle = model_bundle
-        if bundle is None and HAS_QRF and forecast_items and camp_rows:
-            bundle = get_blended_model(conn=conn, disaster_id=did)
+        if bundle is None and qrf_usable() and forecast_items and camp_rows:
+            try:
+                bundle = get_blended_model(conn=conn, disaster_id=did)
+            except Exception:
+                bundle = None
 
         if bundle is not None:
             model_meta = {
@@ -1893,7 +1954,7 @@ def get_forecast_vs_actual(
         baseline_camp_count = 0
         qrf_camp_features: List[Tuple[float, float, int, int, int]] = []
 
-        can_use_qrf = HAS_QRF and bundle is not None
+        can_use_qrf = qrf_usable() and bundle is not None
         for crow in camp_rows:
             occ = max(0, int(_row_get(crow, "occupancy", 1, 0) or 0))
             n_upd = int(_row_get(crow, "n_updates", 8, 0) or 0)

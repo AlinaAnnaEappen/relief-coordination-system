@@ -6,6 +6,8 @@ Unit, contract, scale, auth, and live read-only smoke tests for
 ``engines/forecast_engine.py``.
 """
 
+import builtins
+from contextlib import contextmanager
 from datetime import date, datetime
 import os
 import sys
@@ -27,10 +29,13 @@ from engines.forecast_engine import (
     FORECAST_CAMP_ITEM_CONTRACT_KEYS,
     HAS_QRF,
     SPHERE_NORMS,
+    _reset_qrf_probe,
     clear_model_cache,
     get_blended_model,
     get_core_forecast_items,
     get_forecast_vs_actual,
+    qrf_unavailable_reason,
+    qrf_usable,
 )
 from routers import dashboard_router
 
@@ -466,7 +471,7 @@ class TestForecastVsActualEngine(unittest.TestCase):
         self.assertIn("simulated SQL timeout", res_err["error"])
         self.assertEqual(res_err["totals"]["forecast_median"], 0.0)
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_get_forecast_vs_actual_totals_cold_start_zero_occ_and_fixed_queries(self):
         bundle = get_blended_model(conn=None, disaster_id=1)
         items_catalog = [
@@ -507,7 +512,7 @@ class TestForecastVsActualEngine(unittest.TestCase):
             min_baseline = 100.0 * SPHERE_NORMS[code]["planning_value_per_person_per_day"]
             self.assertGreaterEqual(row["forecast_median"], min_baseline)
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_get_forecast_vs_actual_1000_open_camps_scale(self):
         bundle = get_blended_model(conn=None, disaster_id=1)
         items_catalog = _sample_catalog_rows()
@@ -576,6 +581,124 @@ class TestDashboardLiveSmoke(unittest.TestCase):
         self.assertLess(len(body["map_geojson"]["features"]), 100)
         for feat in body["map_geojson"]["features"]:
             self.assertFalse(feat["properties"].get("standby", False))
+
+
+@contextmanager
+def _simulate_blocked_qrf_import(exc_factory):
+    real_import = builtins.__import__
+
+    def _blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
+        top = (name or "").split(".", 1)[0]
+        if top in ("quantile_forest", "sklearn"):
+            raise exc_factory(name)
+        return real_import(name, globals, locals, fromlist, level)
+
+    clear_model_cache()
+    _reset_qrf_probe()
+    try:
+        with patch.object(builtins, "__import__", side_effect=_blocked_import):
+            yield
+    finally:
+        _reset_qrf_probe()
+        clear_model_cache()
+
+
+class TestDashboardBlockedQRFGuard(unittest.TestCase):
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.app = FastAPI()
+        self.app.include_router(dashboard_router.router)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        _reset_qrf_probe()
+        clear_model_cache()
+
+    def _make_full_dashboard_conn(self):
+        base = TestDashboardRouterAndGeoJSON()._make_populated_conn()
+        extra_handlers = [
+            (
+                "FROM items",
+                lambda _s, _p: [
+                    {"item_id": 1, "item_code": "FW01", "name": "Water", "group_code": "FW", "unit": "litre"},
+                    {"item_id": 2, "item_code": "FW02", "name": "Rice", "group_code": "FW", "unit": "kg"},
+                ],
+            ),
+            (
+                "WITH latest_updates AS",
+                lambda _s, _p: [
+                    {
+                        "camp_id": 10,
+                        "occupancy": 200,
+                        "children_count": 20,
+                        "elderly_count": 10,
+                        "pregnant_count": 5,
+                        "disabled_count": 5,
+                        "damage_level": 4,
+                        "access_difficulty": 2,
+                        "n_updates": 6,
+                        "update_date": date(2026, 12, 6),
+                        "start_date": date(2026, 12, 1),
+                    }
+                ],
+            ),
+            ("SUM(ri.qty_requested)", lambda _s, _p: [{"item_id": 1, "actual_requested": 450}]),
+        ]
+        return _FakeDashConn(extra_handlers + base._handlers)
+
+    def test_blocked_qrf_imports_fall_back_to_baseline_and_dashboard_returns_200(self):
+        admin_user = {
+            "user_id": 1,
+            "username": "admin_guard",
+            "role": "admin",
+            "hub_id": None,
+            "camp_id": None,
+            "is_active": True,
+        }
+        expected_fw01 = 200.0 * SPHERE_NORMS["FW01"]["planning_value_per_person_per_day"]
+        expected_fw02 = 200.0 * SPHERE_NORMS["FW02"]["planning_value_per_person_per_day"]
+        expected_total = round(expected_fw01 + expected_fw02, 4)
+
+        cases = [
+            ("ImportError", lambda pkg: ImportError(f"DLL load failed importing {pkg}")),
+            ("OSError", lambda pkg: OSError(1114, f"Blocked DLL load for {pkg}")),
+        ]
+        for label, exc_factory in cases:
+            with self.subTest(blocked_with=label):
+                with _simulate_blocked_qrf_import(exc_factory):
+                    self.assertFalse(qrf_usable())
+                    self.assertIsNotNone(qrf_unavailable_reason())
+
+                    fva_res = get_forecast_vs_actual(
+                        self._make_full_dashboard_conn(),
+                        disaster_id=1,
+                        target_date="2026-12-14",
+                    )
+                    self.assertNotIn("error", fva_res)
+                    self.assertEqual(fva_res["totals"]["forecast_median"], expected_total)
+                    self.assertFalse(fva_res["model"]["is_synthetic_trained"])
+                    by_code = {it["item_code"]: it for it in fva_res["items"]}
+                    self.assertEqual(by_code["FW01"]["camps_by_source"], {"qrf": 0, "baseline_fallback": 1})
+                    self.assertEqual(by_code["FW01"]["forecast_median"], expected_fw01)
+
+                    config.DEV_BYPASS_LOGIN = False
+                    with (
+                        patch.object(dashboard_router, "get_conn", side_effect=self._make_full_dashboard_conn),
+                        patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: admin_user if uid == 1 else None),
+                    ):
+                        client = TestClient(self.app)
+                        tok = serializer.dumps(make_session_payload(admin_user))
+                        client.cookies.set("session_user", tok)
+                        resp = client.get("/dashboard?format=json")
+                    self.assertEqual(resp.status_code, 200)
+                    body = resp.json()
+                    self.assertNotIn("error", body["forecast_vs_actual"])
+                    self.assertEqual(
+                        body["forecast_vs_actual"]["totals"]["forecast_median"],
+                        expected_total,
+                    )
+                    self.assertFalse(body["model"]["is_synthetic_trained"])
 
 
 if __name__ == "__main__":

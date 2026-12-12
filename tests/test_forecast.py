@@ -7,6 +7,8 @@ demand history generator in ``engines/forecast_engine.py``.
 All tests run purely in-memory with Python stdlib and require NO DB connection.
 """
 
+import builtins
+from contextlib import contextmanager
 import csv
 import datetime
 import math
@@ -38,6 +40,7 @@ from engines.forecast_engine import (
     SPHERE_NORMS,
     SPHERE_WATER_RANGES_LITRES,
     VALID_NORM_STATUSES,
+    _reset_qrf_probe,
     clear_model_cache,
     evaluate_models,
     forecast_camp_item,
@@ -46,6 +49,8 @@ from engines.forecast_engine import (
     get_blended_model,
     get_core_forecast_items,
     load_training_data,
+    qrf_unavailable_reason,
+    qrf_usable,
     train_qrf,
 )
 from routers import forecast_router
@@ -289,7 +294,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
         self.assertEqual(res["source"], "baseline_fallback")
         self.assertEqual(res["median"], 120 * 3.0)
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_cold_start_threshold_and_sources(self):
         for n_upd in (0, 1, 2):
             res = forecast_demand(
@@ -319,7 +324,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
             self.assertTrue(res["interval_available"])
             self.assertTrue(res["is_synthetic_trained"])
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_qrf_quantile_monotonicity_and_non_negativity(self):
         rng = random.Random(123)
         core_items = get_core_forecast_items()
@@ -340,7 +345,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
             self.assertLessEqual(res["low"], res["median"])
             self.assertLessEqual(res["median"], res["high"])
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_unknown_camp_group_and_item_handled_cleanly(self):
         unknown_camp = forecast_demand(
             occupancy=100,
@@ -384,7 +389,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
         self.assertEqual(unknown_item["source"], "no_norm")
         self.assertIsNone(unknown_item["median"])
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_qrf_determinism_and_repeatability(self):
         b1 = train_qrf(seed=42, use_cache=False)
         b2 = train_qrf(seed=42, use_cache=False)
@@ -394,7 +399,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
         self.assertEqual(p1, p2)
         self.assertEqual(p2, p3)
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_monotonic_occupancy_sanity(self):
         low_occ = forecast_demand(50, 0.25, 2, 2, "FW", 5, "FW01", n_updates=5)
         high_occ = forecast_demand(400, 0.25, 2, 2, "FW", 5, "FW01", n_updates=5)
@@ -402,7 +407,7 @@ class TestQRFAndFallbackForecast(unittest.TestCase):
         self.assertGreater(high_occ["median"], low_occ["median"])
 
 
-@unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+@unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
 class TestQRFEvaluation(unittest.TestCase):
 
     @classmethod
@@ -548,7 +553,7 @@ class TestPilotBlendingAndCampForecast(unittest.TestCase):
         self.assertIn("simulated DB failure", res["real_data_error"])
         self.assertEqual(len(res["rows"]), res["n_synthetic"])
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_get_blended_model_caching_and_invalidation(self):
         counts = {"sig": (0, 0), "real": []}
 
@@ -650,7 +655,7 @@ class TestPilotBlendingAndCampForecast(unittest.TestCase):
         r_zero = forecast_camp_item(c_zero, disaster_id=1, camp_id=1, item_id=1)
         self.assertEqual((r_zero["low"], r_zero["median"], r_zero["high"]), (0.0, 0.0, 0.0))
 
-    @unittest.skipUnless(HAS_QRF, "quantile-forest / numpy not installed")
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
     def test_forecast_camp_item_qrf_path(self):
         c_qrf = self._make_camp_item_conn(camp_exists=True, item_code="FW01", n_updates=5, occupancy=220)
         res = forecast_camp_item(c_qrf, disaster_id=1, camp_id=1, item_id=1)
@@ -815,6 +820,114 @@ class TestForecastEndpointAndLiveSmoke(unittest.TestCase):
         row = payload["items"][0]
         self.assertLessEqual(row["low"], row["median"])
         self.assertLessEqual(row["median"], row["high"])
+
+
+@contextmanager
+def _simulate_blocked_qrf_import(exc_factory):
+    """Simulate a blocked ML library import (e.g. AppControl DLL block)."""
+    real_import = builtins.__import__
+
+    def _blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
+        top = (name or "").split(".", 1)[0]
+        if top in ("quantile_forest", "sklearn"):
+            raise exc_factory(name)
+        return real_import(name, globals, locals, fromlist, level)
+
+    clear_model_cache()
+    _reset_qrf_probe()
+    try:
+        with patch.object(builtins, "__import__", side_effect=_blocked_import):
+            yield
+    finally:
+        _reset_qrf_probe()
+        clear_model_cache()
+
+
+class TestQRFImportGuard(unittest.TestCase):
+
+    def test_contract_keys_constant_unchanged(self):
+        self.assertEqual(
+            FORECAST_CAMP_ITEM_CONTRACT_KEYS,
+            (
+                "low",
+                "median",
+                "high",
+                "source",
+                "interval_available",
+                "is_synthetic_trained",
+                "camp_id",
+                "disaster_id",
+                "item_id",
+                "item_code",
+                "n_updates",
+                "occupancy",
+                "training_rows",
+            ),
+        )
+        self.assertEqual(len(FORECAST_CAMP_ITEM_CONTRACT_KEYS), 13)
+
+    def test_blocked_import_and_os_error_fallbacks(self):
+        def _fake_camp_item_conn(occupancy=180, n_updates=6):
+            return TestPilotBlendingAndCampForecast()._make_camp_item_conn(
+                camp_exists=True,
+                item_code="FW01",
+                n_updates=n_updates,
+                occupancy=occupancy,
+            )
+
+        cases = [
+            (
+                "ImportError",
+                lambda pkg: ImportError(f"DLL load failed while importing {pkg}"),
+                "DLL load failed",
+            ),
+            (
+                "OSError",
+                lambda pkg: OSError(1114, f"Application Control blocked {pkg}"),
+                "Application Control blocked",
+            ),
+        ]
+
+        expected_fw01_unit = SPHERE_NORMS["FW01"]["planning_value_per_person_per_day"]
+        for label, exc_factory, expected_substr in cases:
+            with self.subTest(blocked_with=label):
+                with _simulate_blocked_qrf_import(exc_factory):
+                    self.assertFalse(qrf_usable())
+                    reason = qrf_unavailable_reason()
+                    self.assertIsNotNone(reason)
+                    self.assertIn(expected_substr, reason)
+
+                    # Direct model training callers must still receive ImportError
+                    with self.assertRaises(ImportError):
+                        get_blended_model(conn=None, disaster_id=1)
+
+                    # forecast_demand falls back cleanly with n_updates >= 3
+                    fd_res = forecast_demand(
+                        occupancy=150,
+                        vulnerable_share=0.25,
+                        damage_level=3,
+                        access_difficulty=2,
+                        item_group="FW",
+                        day_index=5,
+                        item_code="FW01",
+                        n_updates=5,
+                    )
+                    self.assertEqual(fd_res["source"], "baseline_fallback")
+                    self.assertFalse(fd_res["interval_available"])
+                    self.assertEqual(fd_res["median"], 150 * expected_fw01_unit)
+                    self.assertEqual(fd_res["low"], fd_res["median"])
+                    self.assertEqual(fd_res["high"], fd_res["median"])
+
+                    # forecast_camp_item keeps the exact 13-key contract and falls back
+                    conn = _fake_camp_item_conn(occupancy=180, n_updates=6)
+                    fci_res = forecast_camp_item(conn, disaster_id=1, camp_id=1, item_id=1)
+                    self.assertEqual(
+                        set(fci_res.keys()),
+                        set(FORECAST_CAMP_ITEM_CONTRACT_KEYS),
+                    )
+                    self.assertEqual(fci_res["source"], "baseline_fallback")
+                    self.assertEqual(fci_res["median"], 180 * expected_fw01_unit)
+                    self.assertFalse(fci_res["interval_available"])
 
 
 if __name__ == "__main__":
