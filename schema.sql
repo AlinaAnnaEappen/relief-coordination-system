@@ -320,6 +320,17 @@ CREATE TABLE stock_batches (
   received_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE hub_transfer_batches (
+  transfer_batch_id SERIAL PRIMARY KEY,
+  transfer_id       INT NOT NULL REFERENCES hub_transfers(transfer_id),
+  batch_id          INT NOT NULL REFERENCES stock_batches(batch_id),
+  donation_id       INT REFERENCES donations(donation_id),
+  expiry_date       DATE,
+  qty               INT NOT NULL CHECK (qty > 0),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (transfer_id, batch_id)
+);
+
 CREATE TABLE priority_runs (
   run_id        SERIAL PRIMARY KEY,
   disaster_id   INT NOT NULL REFERENCES disasters(disaster_id) ON DELETE CASCADE,
@@ -400,3 +411,4 @@ CREATE INDEX idx_unlisted_requests_disaster_status ON unlisted_item_requests(dis
 CREATE INDEX idx_donations_disaster_status       ON donations(disaster_id, status);
 CREATE INDEX idx_allocations_run_camp            ON allocations(run_id, camp_id);
 CREATE INDEX idx_hub_transfers_disaster_status   ON hub_transfers(disaster_id, status);
+CREATE INDEX idx_hub_transfer_batches_transfer_id ON hub_transfer_batches(transfer_id);
