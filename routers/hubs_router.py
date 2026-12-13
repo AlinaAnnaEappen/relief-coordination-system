@@ -445,6 +445,14 @@ async def list_transfers(
             detail=f"Invalid transfer status '{status_filter}'. Allowed: {', '.join(VALID_TRANSFER_STATUSES)}.",
         )
 
+    role = user.get("role")
+    user_hub_id = user.get("hub_id")
+    if role == "hub_coordinator" and user_hub_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Hub coordinator account is not currently assigned to an active hub.",
+        )
+
     offset = (page - 1) * per_page
     conn = get_conn()
     try:
@@ -456,12 +464,18 @@ async def list_transfers(
                 status_clause = "AND ht.status = %s"
                 base_params.append(status_filter)
 
+            hub_clause = ""
+            if role == "hub_coordinator":
+                hub_clause = "AND (ht.from_hub_id = %s OR ht.to_hub_id = %s)"
+                base_params.extend([int(user_hub_id), int(user_hub_id)])
+
             cur.execute(
                 f"""
                 SELECT COUNT(*) AS total_count
                 FROM hub_transfers ht
                 WHERE ht.disaster_id = %s
-                  {status_clause};
+                  {status_clause}
+                  {hub_clause};
                 """,
                 tuple(base_params),
             )
@@ -487,6 +501,7 @@ async def list_transfers(
                 JOIN items i ON ht.item_id = i.item_id
                 WHERE ht.disaster_id = %s
                   {status_clause}
+                  {hub_clause}
                 ORDER BY ht.suggested_at DESC, ht.transfer_id DESC
                 LIMIT %s OFFSET %s;
                 """,

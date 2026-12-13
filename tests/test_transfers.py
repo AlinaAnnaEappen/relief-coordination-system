@@ -821,6 +821,77 @@ class TestTransferRoutesMocked(unittest.TestCase):
         resp = self.client.post("/transfers/1/dispatch")
         self.assertEqual(resp.status_code, 403)
 
+    def test_route_hub_coordinator_without_hub_id_dispatch_returns_403(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 4,
+            "username": "coord_unassigned",
+            "role": "hub_coordinator",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        conn, _ = self._mock_conn(fetchone_seq=[self._sample_transfer(from_hub_id=1, to_hub_id=2, status="approved")])
+        with patch("routers.hubs_router.get_conn", return_value=conn):
+            resp = self.client.post("/transfers/1/dispatch")
+        self.assertEqual(resp.status_code, 403)
+        conn.close.assert_called_once()
+
+    def test_route_hub_coordinator_without_hub_id_confirm_returns_403(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 4,
+            "username": "coord_unassigned",
+            "role": "hub_coordinator",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        conn, _ = self._mock_conn(fetchone_seq=[self._sample_transfer(from_hub_id=1, to_hub_id=2, status="dispatched")])
+        with patch("routers.hubs_router.get_conn", return_value=conn):
+            resp = self.client.post("/transfers/1/confirm")
+        self.assertEqual(resp.status_code, 403)
+        conn.close.assert_called_once()
+
+    def test_route_hub_coordinator_without_hub_id_get_transfers_returns_403(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 4,
+            "username": "coord_unassigned",
+            "role": "hub_coordinator",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        with patch("routers.hubs_router.get_conn") as mock_get_conn:
+            resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 403)
+        mock_get_conn.assert_not_called()
+
+    def test_route_hub_coordinator_get_transfers_filters_by_hub_id_in_count_and_select(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 4,
+            "username": "coord_hub2",
+            "role": "hub_coordinator",
+            "hub_id": 2,
+            "disaster_id": 1,
+        }
+        conn, cur = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": 1}],
+            fetchall_seq=[[]],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn):
+            resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["total_count"], 1)
+        conn.close.assert_called_once()
+
+        self.assertEqual(len(cur.execute.call_args_list), 3)
+        count_sql, count_params = cur.execute.call_args_list[1].args
+        select_sql, select_params = cur.execute.call_args_list[2].args
+        self.assertIn("COUNT(*)", count_sql)
+        self.assertIn("ht.from_hub_id = %s OR ht.to_hub_id = %s", count_sql)
+        self.assertIn(2, count_params)
+        self.assertEqual(count_params, (1, 2, 2))
+        self.assertIn("FROM hub_transfers ht", select_sql)
+        self.assertIn("ht.from_hub_id = %s OR ht.to_hub_id = %s", select_sql)
+        self.assertIn(2, select_params)
+        self.assertEqual(select_params, (1, 2, 2, 50, 0))
+
 
 @unittest.skipUnless(_db_available(), "Phase 2 database schema not applied or PostgreSQL not reachable")
 class TestTransferRoutesLive(unittest.TestCase):
