@@ -270,7 +270,7 @@ def get_latest_priority(
     request: Request,
     district: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    per_page: int = Query(50, ge=1, le=200),
+    per_page: int = Query(50, ge=1, le=50),
     user: Dict[str, Any] = Depends(require_role("admin")),
 ):
     """
@@ -281,7 +281,7 @@ def get_latest_priority(
     run_meta = None
     scores_list: List[Dict[str, Any]] = []
     district_clean = district.strip() if district is not None and district.strip() else None
-    total = 0
+    total_count = 0
 
     try:
         with conn.cursor() as cur:
@@ -330,7 +330,7 @@ def get_latest_priority(
                     """,
                     (run_meta["run_id"], *district_params),
                 )
-                total = int(cur.fetchone()[0])
+                total_count = int(cur.fetchone()[0])
 
                 offset = (page - 1) * per_page
                 cur.execute(
@@ -395,11 +395,12 @@ def get_latest_priority(
     finally:
         conn.close()
 
-    total_pages = math.ceil(total / per_page) if total > 0 else 0
+    total_pages = max(1, math.ceil(total_count / per_page))
     pagination = {
         "page": page,
         "per_page": per_page,
-        "total": total,
+        "total": total_count,
+        "total_count": total_count,
         "total_pages": total_pages,
         "district": district_clean,
     }
@@ -417,12 +418,25 @@ def get_latest_priority(
                 "scores": scores_list,
                 "configured_weights": configured_weights,
                 "time_cap": time_cap,
+                "total_count": total_count,
+                "total_pages": total_pages,
+                "page": page,
+                "per_page": per_page,
                 "pagination": pagination,
                 "district": district_clean,
             },
         )
 
-    return {"run": run_meta, "ranking": scores_list, "pagination": pagination}
+    return {
+        "run": run_meta,
+        "ranking": scores_list,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "page": page,
+        "per_page": per_page,
+        "district": district_clean,
+        "pagination": pagination,
+    }
 
 
 @router.get("", include_in_schema=False)

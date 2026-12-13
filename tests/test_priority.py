@@ -564,8 +564,18 @@ class TestPriorityLatestPaginationDistrictAndOverride(unittest.TestCase):
             self.assertEqual(r1.status_code, 200)
             d1 = r1.json()
             self.assertEqual(len(d1["ranking"]), 50)
+            self.assertEqual(d1["total_count"], 125)
+            self.assertEqual(d1["total_pages"], 3)
+            self.assertEqual(d1["page"], 1)
+            self.assertEqual(d1["per_page"], 50)
+            self.assertIsNone(d1["district"])
             self.assertEqual(d1["pagination"], {
-                "page": 1, "per_page": 50, "total": 125, "total_pages": 3, "district": None
+                "page": 1,
+                "per_page": 50,
+                "total": 125,
+                "total_count": 125,
+                "total_pages": 3,
+                "district": None,
             })
 
             # Page 2 and partial last Page 3 -> collect all pages and compare to full ordered list
@@ -584,17 +594,23 @@ class TestPriorityLatestPaginationDistrictAndOverride(unittest.TestCase):
             expected_ids = [r["camp_id"] for r in self.dataset]
             self.assertEqual(collected_ids, expected_ids)
 
-            # Page beyond last -> 200 with empty list, valid pagination
+            # Page beyond last -> 200 with empty list, valid top-level and alias pagination
             r4 = client.get("/priority/latest?page=4&per_page=50", headers=headers)
             self.assertEqual(r4.status_code, 200)
-            self.assertEqual(r4.json()["ranking"], [])
-            self.assertEqual(r4.json()["pagination"]["total"], 125)
-            self.assertEqual(r4.json()["pagination"]["total_pages"], 3)
+            d4 = r4.json()
+            self.assertEqual(d4["ranking"], [])
+            self.assertEqual(d4["total_count"], 125)
+            self.assertEqual(d4["total_pages"], 3)
+            self.assertEqual(d4["page"], 4)
+            self.assertEqual(d4["per_page"], 50)
+            self.assertEqual(d4["pagination"]["total"], 125)
+            self.assertEqual(d4["pagination"]["total_count"], 125)
+            self.assertEqual(d4["pagination"]["total_pages"], 3)
 
-            # Validation errors -> 422
+            # Validation errors -> 422 (per_page capped at 50)
             self.assertEqual(client.get("/priority/latest?page=0", headers=headers).status_code, 422)
             self.assertEqual(client.get("/priority/latest?per_page=0", headers=headers).status_code, 422)
-            self.assertEqual(client.get("/priority/latest?per_page=201", headers=headers).status_code, 422)
+            self.assertEqual(client.get("/priority/latest?per_page=51", headers=headers).status_code, 422)
 
     def test_latest_district_filter_by_name_case_insensitive_id_and_unknown(self):
         config.DEV_BYPASS_LOGIN = True
@@ -603,29 +619,81 @@ class TestPriorityLatestPaginationDistrictAndOverride(unittest.TestCase):
         with patch.object(priority_router, "get_conn", side_effect=self._client_with_dataset):
             client = TestClient(app)
 
-            # Mixed-case district name
-            r_name = client.get("/priority/latest?district=aLaPpUzHa&per_page=100", headers=headers)
-            self.assertEqual(r_name.status_code, 200)
-            body_name = r_name.json()
+            # Mixed-case district name (per_page capped at 50; 63 matching rows -> 2 pages)
+            r_name_p1 = client.get("/priority/latest?district=aLaPpUzHa&per_page=50&page=1", headers=headers)
+            r_name_p2 = client.get("/priority/latest?district=aLaPpUzHa&per_page=50&page=2", headers=headers)
+            self.assertEqual(r_name_p1.status_code, 200)
+            self.assertEqual(r_name_p2.status_code, 200)
+            body_name = r_name_p1.json()
+            self.assertEqual(body_name["total_count"], 63)
+            self.assertEqual(body_name["total_pages"], 2)
+            self.assertEqual(body_name["district"], "aLaPpUzHa")
             self.assertEqual(body_name["pagination"]["total"], 63)
+            self.assertEqual(body_name["pagination"]["total_count"], 63)
             self.assertEqual(body_name["pagination"]["district"], "aLaPpUzHa")
-            self.assertTrue(all(x["district"] == "Alappuzha" for x in body_name["ranking"]))
+            name_rows = body_name["ranking"] + r_name_p2.json()["ranking"]
+            self.assertEqual(len(name_rows), 63)
+            self.assertTrue(all(x["district"] == "Alappuzha" for x in name_rows))
 
             # Integer district_id=1 (Alappuzha)
-            r_id = client.get("/priority/latest?district=1&per_page=100", headers=headers)
-            self.assertEqual(r_id.status_code, 200)
-            self.assertEqual(r_id.json()["pagination"]["total"], 63)
+            r_id_p1 = client.get("/priority/latest?district=1&per_page=50&page=1", headers=headers)
+            r_id_p2 = client.get("/priority/latest?district=1&per_page=50&page=2", headers=headers)
+            self.assertEqual(r_id_p1.status_code, 200)
+            self.assertEqual(r_id_p2.status_code, 200)
+            self.assertEqual(r_id_p1.json()["total_count"], 63)
+            self.assertEqual(r_id_p1.json()["district"], "1")
+            id_rows = r_id_p1.json()["ranking"] + r_id_p2.json()["ranking"]
             self.assertEqual(
-                [x["camp_id"] for x in r_id.json()["ranking"]],
-                [x["camp_id"] for x in body_name["ranking"]],
+                [x["camp_id"] for x in id_rows],
+                [x["camp_id"] for x in name_rows],
             )
 
-            # Unknown district -> 200 empty list, total=0
+            # Unknown district -> 200 empty list, total_count=0, total_pages=1
             r_unk = client.get("/priority/latest?district=Atlantis", headers=headers)
             self.assertEqual(r_unk.status_code, 200)
-            self.assertEqual(r_unk.json()["ranking"], [])
-            self.assertEqual(r_unk.json()["pagination"]["total"], 0)
-            self.assertEqual(r_unk.json()["pagination"]["total_pages"], 0)
+            b_unk = r_unk.json()
+            self.assertEqual(b_unk["ranking"], [])
+            self.assertEqual(b_unk["total_count"], 0)
+            self.assertEqual(b_unk["total_pages"], 1)
+            self.assertEqual(b_unk["district"], "Atlantis")
+            self.assertEqual(b_unk["pagination"]["total"], 0)
+            self.assertEqual(b_unk["pagination"]["total_count"], 0)
+            self.assertEqual(b_unk["pagination"]["total_pages"], 1)
+
+    def test_latest_total_pages_formula_and_zero_count(self):
+        config.DEV_BYPASS_LOGIN = True
+        headers = {"Accept": "application/json"}
+
+        # Empty run / 0 rows -> total_count=0, total_pages=1
+        empty_conn = _FakePriorityConn(_FakePriorityCursor([], run_meta=None))
+        with patch.object(priority_router, "get_conn", return_value=empty_conn):
+            r_empty = TestClient(app).get("/priority/latest", headers=headers)
+        self.assertEqual(r_empty.status_code, 200)
+        b_empty = r_empty.json()
+        self.assertEqual(b_empty["ranking"], [])
+        self.assertEqual(b_empty["total_count"], 0)
+        self.assertEqual(b_empty["total_pages"], 1)
+        self.assertEqual(b_empty["page"], 1)
+        self.assertEqual(b_empty["per_page"], 50)
+        self.assertIsNone(b_empty["district"])
+        self.assertEqual(b_empty["pagination"]["total_count"], 0)
+        self.assertEqual(b_empty["pagination"]["total"], 0)
+        self.assertEqual(b_empty["pagination"]["total_pages"], 1)
+
+        # Formula examples: (12, 5)->3, (100, 50)->2, (101, 50)->3
+        for total_rows, per_page, expected_pages in ((12, 5, 3), (100, 50, 2), (101, 50, 3)):
+            subset = self.dataset[:total_rows]
+            subset_conn = _FakePriorityConn(_FakePriorityCursor(subset, run_meta=self.run_meta))
+            with patch.object(priority_router, "get_conn", return_value=subset_conn):
+                resp = TestClient(app).get(f"/priority/latest?per_page={per_page}", headers=headers)
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["total_count"], total_rows)
+            self.assertEqual(body["total_pages"], expected_pages)
+            self.assertEqual(body["per_page"], per_page)
+            self.assertEqual(body["pagination"]["total_count"], total_rows)
+            self.assertEqual(body["pagination"]["total"], total_rows)
+            self.assertEqual(body["pagination"]["total_pages"], expected_pages)
 
     def test_damage_override_and_assessment_tier_context_and_output(self):
         # Pure helper check
@@ -705,7 +773,15 @@ class TestPriorityLatestPaginationDistrictAndOverride(unittest.TestCase):
             body = resp.json()
             self.assertIn("run", body)
             self.assertIn("ranking", body)
+            self.assertIn("total_count", body)
+            self.assertIn("total_pages", body)
+            self.assertIn("page", body)
+            self.assertIn("per_page", body)
+            self.assertIn("district", body)
             self.assertIn("pagination", body)
+            self.assertEqual(body["pagination"]["total"], body["total_count"])
+            self.assertEqual(body["pagination"]["total_count"], body["total_count"])
+            self.assertEqual(body["pagination"]["total_pages"], body["total_pages"])
             first = body["ranking"][0]
             for expected_key in (
                 "rank", "score", "breakdown", "camp_id", "name", "district",
@@ -715,9 +791,20 @@ class TestPriorityLatestPaginationDistrictAndOverride(unittest.TestCase):
             self.assertTrue(first["damage_override"])
             self.assertEqual(first["assessment_tier"], "Severe")
 
-            # HTML Accept still renders template cleanly
-            html_resp = client.get("/priority/latest", headers={"Accept": "text/html"})
-            self.assertEqual(html_resp.status_code, 200)
+            # HTML Accept still renders template cleanly with top-level pagination context
+            with patch.object(
+                priority_router.templates,
+                "TemplateResponse",
+                wraps=priority_router.templates.TemplateResponse,
+            ) as spy_tpl:
+                html_resp = client.get("/priority/latest", headers={"Accept": "text/html"})
+                self.assertEqual(html_resp.status_code, 200)
+                tpl_ctx = spy_tpl.call_args.kwargs["context"]
+                self.assertEqual(tpl_ctx["total_count"], 125)
+                self.assertEqual(tpl_ctx["total_pages"], 3)
+                self.assertEqual(tpl_ctx["page"], 1)
+                self.assertEqual(tpl_ctx["per_page"], 50)
+                self.assertIsNone(tpl_ctx["district"])
 
 
 if __name__ == "__main__":
