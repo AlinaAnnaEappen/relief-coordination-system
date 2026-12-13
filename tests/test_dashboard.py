@@ -9,6 +9,7 @@ Unit, contract, scale, auth, and live read-only smoke tests for
 import builtins
 from contextlib import contextmanager
 from datetime import date, datetime
+import math
 import os
 import sys
 import time
@@ -23,6 +24,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 import config
+from database import get_conn
 import deps
 from deps import make_session_payload, serializer
 from engines.forecast_engine import (
@@ -570,17 +572,105 @@ class TestDashboardLiveSmoke(unittest.TestCase):
         t0 = time.perf_counter()
         resp = client.get("/dashboard?format=json")
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        print(f"[LIVE_SMOKE] GET /dashboard?format=json elapsed: {elapsed_ms:.2f} ms")
 
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         for k in ("disaster", "kpis", "triage", "forecast_vs_actual", "map_geojson", "model"):
             self.assertIn(k, body)
         self.assertEqual(body["map_geojson"]["type"], "FeatureCollection")
-        # Open-only default across 6,377 seeded camps keeps feature count small
-        self.assertLess(len(body["map_geojson"]["features"]), 100)
-        for feat in body["map_geojson"]["features"]:
-            self.assertFalse(feat["properties"].get("standby", False))
+
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM camps;")
+                total_camps = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    SELECT disaster_id
+                    FROM disasters
+                    ORDER BY (status = 'active') DESC, disaster_id DESC
+                    LIMIT 1;
+                    """
+                )
+                d_row = cur.fetchone()
+                active_did = int(d_row[0]) if d_row is not None else None
+
+                if active_did is None:
+                    expected_open_camps = 0
+                    expected_active_hubs = 0
+                else:
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM disaster_camps dc
+                        JOIN camps c ON dc.camp_id = c.camp_id
+                        WHERE dc.disaster_id = %s
+                          AND dc.status = 'open'
+                          AND c.latitude IS NOT NULL
+                          AND c.longitude IS NOT NULL;
+                        """,
+                        (active_did,),
+                    )
+                    expected_open_camps = int(cur.fetchone()[0])
+
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM disaster_hubs dh
+                        JOIN offices o ON dh.office_id = o.office_id
+                        WHERE dh.disaster_id = %s
+                          AND dh.status = 'active'
+                          AND o.latitude IS NOT NULL
+                          AND o.longitude IS NOT NULL;
+                        """,
+                        (active_did,),
+                    )
+                    expected_active_hubs = int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+        expected_total = expected_open_camps + expected_active_hubs
+        endpoint_did = body["disaster"]["disaster_id"] if body["disaster"] else None
+        self.assertEqual(endpoint_did, active_did)
+
+        features = body["map_geojson"]["features"]
+        print(
+            f"[LIVE_SMOKE] GET /dashboard?format=json "
+            f"open_camps={expected_open_camps}, active_hubs={expected_active_hubs}, "
+            f"features={len(features)}, total_camps={total_camps}, elapsed={elapsed_ms:.2f} ms"
+        )
+
+        self.assertEqual(len(features), expected_total)
+        self.assertLessEqual(len(features), expected_total)
+
+        camp_features = []
+        hub_features = []
+        for feat in features:
+            props = feat["properties"]
+            self.assertFalse(props.get("standby", False))
+            coords = (feat.get("geometry") or {}).get("coordinates")
+            self.assertIsNotNone(coords)
+            self.assertEqual(len(coords), 2)
+            self.assertIsNotNone(coords[0])
+            self.assertIsNotNone(coords[1])
+            self.assertTrue(math.isfinite(float(coords[0])))
+            self.assertTrue(math.isfinite(float(coords[1])))
+
+            kind = props.get("kind")
+            if kind == "camp":
+                self.assertEqual(props.get("status"), "open")
+                camp_features.append(feat)
+            elif kind == "hub":
+                self.assertEqual(props.get("status"), "active")
+                hub_features.append(feat)
+            else:
+                self.fail(f"Unexpected GeoJSON feature kind: {kind!r}")
+
+        self.assertEqual(len(camp_features), expected_open_camps)
+        self.assertEqual(len(hub_features), expected_active_hubs)
+        if expected_open_camps < total_camps:
+            self.assertLess(len(camp_features), total_camps)
 
 
 @contextmanager
