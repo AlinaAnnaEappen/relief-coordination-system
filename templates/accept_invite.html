@@ -1,0 +1,244 @@
+{% extends "base.html" %}
+
+{% block title %}Activate Official Invite — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="max-w-md mx-auto my-4 sm:my-10">
+  <div class="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8">
+    <div class="mb-6">
+      <h1 class="text-2xl font-bold text-slate-900">Activate Invited Account</h1>
+      <p class="text-sm text-slate-600 mt-1">
+        Enter the 6-digit invite code from your administrator and choose a password.
+      </p>
+    </div>
+
+    <div id="invite-error"
+         class="hidden mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+         role="alert"></div>
+
+    <div id="invite-success"
+         class="hidden mb-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 space-y-3"
+         role="status">
+      <p id="invite-success-text" class="font-semibold"></p>
+      <a href="/login"
+         class="inline-flex items-center justify-center w-full min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-semibold transition">
+        Go to Sign In
+      </a>
+    </div>
+
+    <form id="accept-invite-form" method="post" action="/auth/accept-invite" class="space-y-4" novalidate>
+      <div>
+        <label for="invite-username" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Username or Invited Email
+        </label>
+        <input type="text"
+               id="invite-username"
+               name="username"
+               required
+               autocomplete="username"
+               placeholder="Enter your invited username or email"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <div>
+        <label for="otp-code" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          6-Digit Invite Code
+        </label>
+        <input type="text"
+               id="otp-code"
+               name="otp_code"
+               required
+               inputmode="numeric"
+               pattern="[0-9]{6}"
+               maxlength="6"
+               autocomplete="one-time-code"
+               placeholder="123456"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base tracking-widest font-mono focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+        <p class="text-xs text-slate-500 mt-1">
+          The code expires after {{ otp_expiry_minutes | default(15) }} minutes.
+        </p>
+      </div>
+
+      <div>
+        <label for="new-password" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          New Password
+        </label>
+        <input type="password"
+               id="new-password"
+               name="new_password"
+               required
+               minlength="4"
+               autocomplete="new-password"
+               placeholder="At least 4 characters"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <div>
+        <label for="confirm-password" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Confirm Password
+        </label>
+        <input type="password"
+               id="confirm-password"
+               name="confirm_password"
+               required
+               minlength="4"
+               autocomplete="new-password"
+               placeholder="Re-enter your new password"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <button type="submit"
+              id="invite-submit"
+              class="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm sm:text-base font-semibold transition">
+        Verify &amp; Activate Account
+      </button>
+    </form>
+
+    <div class="mt-5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs sm:text-sm text-slate-700">
+      Didn't get a code? Ask your administrator to send a new invite.
+    </div>
+
+    <div class="mt-5 pt-4 border-t border-slate-200 text-sm text-center">
+      <a href="/login" class="inline-flex items-center justify-center min-h-[44px] text-sky-700 hover:text-sky-800 font-semibold">
+        Already activated? Back to Sign In
+      </a>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    function friendlyInviteError(status, detail) {
+      const msg = (detail || "").toLowerCase();
+      if (status === 401) {
+        return "You need to sign in or verify your invite details to continue.";
+      }
+      if (status === 403) {
+        return "You do not have permission to activate this invite.";
+      }
+      if (status === 404) {
+        return "No invited account matched that username or email.";
+      }
+      if (status === 409) {
+        return "This account conflicts with an existing active account.";
+      }
+      if (status === 429) {
+        return "Too many wrong attempts — this code is locked. Ask your administrator to send a new invite.";
+      }
+      if (msg.includes("expired")) {
+        return "This 6-digit code has expired. Ask your administrator to send a new invite.";
+      }
+      if (msg.includes("invalid otp")) {
+        return "That 6-digit code doesn't match. Check the digits and try again.";
+      }
+      if (msg.includes("no active otp")) {
+        return "No active invite code was found for that account. Ask your administrator for a new invite.";
+      }
+      if (msg.includes("already active")) {
+        return "This account is already active. You can sign in directly.";
+      }
+      if (msg.includes("confirm_password")) {
+        return "The two passwords do not match.";
+      }
+      if (msg.includes("at least 4")) {
+        return "Your new password must be at least 4 characters long.";
+      }
+      return detail || "Could not activate your account. Please check your details and try again.";
+    }
+
+    const form = document.getElementById("accept-invite-form");
+    const errBox = document.getElementById("invite-error");
+    const successBox = document.getElementById("invite-success");
+    const successText = document.getElementById("invite-success-text");
+    const submitBtn = document.getElementById("invite-submit");
+
+    function showError(text) {
+      errBox.textContent = text;
+      errBox.classList.remove("hidden");
+      successBox.classList.add("hidden");
+    }
+
+    function clearError() {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    form.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      clearError();
+
+      const identifier = document.getElementById("invite-username").value.trim();
+      const otpCode = document.getElementById("otp-code").value.trim();
+      const newPassword = document.getElementById("new-password").value;
+      const confirmPassword = document.getElementById("confirm-password").value;
+
+      if (!identifier) {
+        showError("Please enter your username or invited email.");
+        return;
+      }
+      if (!/^\d{6}$/.test(otpCode)) {
+        showError("Please enter the 6-digit numeric invite code.");
+        return;
+      }
+      if (newPassword.length < 4) {
+        showError("Your new password must be at least 4 characters long.");
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        showError("The two passwords do not match.");
+        return;
+      }
+
+      const payload = {
+        otp_code: otpCode,
+        new_password: newPassword,
+        confirm_password: confirmPassword,
+      };
+      if (identifier.includes("@")) {
+        payload.email = identifier;
+      } else {
+        payload.username = identifier;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Verifying...";
+
+      try {
+        const res = await fetch("/auth/accept-invite", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+          },
+          body: JSON.stringify(payload),
+        });
+
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_err) {
+          data = {};
+        }
+
+        if (!res.ok) {
+          showError(friendlyInviteError(res.status, data.detail));
+          return;
+        }
+
+        form.classList.add("hidden");
+        const uname = (data.user && data.user.username) ? data.user.username : identifier;
+        successText.textContent = "Account activated for " + uname + ". You can now sign in with your new password.";
+        successBox.classList.remove("hidden");
+      } catch (_err) {
+        showError("Unable to reach the server. Please check your connection and try again.");
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Verify & Activate Account";
+      }
+    });
+  })();
+</script>
+{% endblock %}

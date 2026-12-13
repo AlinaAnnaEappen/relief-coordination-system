@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+
+{% block title %}Sign In — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="max-w-md mx-auto my-4 sm:my-10">
+  <div class="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8">
+    <div class="mb-6">
+      <h1 class="text-2xl font-bold text-slate-900">Sign In</h1>
+      <p class="text-sm text-slate-600 mt-1">
+        Enter your username and password to access the relief coordination platform.
+      </p>
+    </div>
+
+    {% if session_expired %}
+      <div id="session-expired-notice"
+           class="mb-5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900"
+           role="alert">
+        Session expired — please sign in again.
+      </div>
+    {% endif %}
+
+    <div id="login-error"
+         class="hidden mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+         role="alert"></div>
+
+    <form id="login-form" method="post" action="/auth/login" class="space-y-4" novalidate>
+      <input type="hidden" id="next-url" name="next" value="{{ next_url }}">
+
+      <div>
+        <label for="username" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Username
+        </label>
+        <input type="text"
+               id="username"
+               name="username"
+               required
+               autocomplete="username"
+               placeholder="Enter your username"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <div>
+        <label for="password" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Password
+        </label>
+        <input type="password"
+               id="password"
+               name="password"
+               required
+               autocomplete="current-password"
+               placeholder="Enter your password"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <button type="submit"
+              id="login-submit"
+              class="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm sm:text-base font-semibold transition">
+        Sign In
+      </button>
+    </form>
+
+    <div class="mt-6 pt-5 border-t border-slate-200 space-y-2.5 text-sm">
+      <a href="/auth/accept-invite"
+         class="flex items-center justify-between min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 font-medium transition">
+        <span>Invited official? Activate account with code</span>
+        <span class="text-sky-600 font-semibold">&rarr;</span>
+      </a>
+      <a href="/auth/register-donor"
+         class="flex items-center justify-between min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 font-medium transition">
+        <span>Want to donate supplies? Donor sign up</span>
+        <span class="text-sky-600 font-semibold">&rarr;</span>
+      </a>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const ROLE_HOME = {
+      admin: "/camps",
+      camp_officer: "/camps",
+      hub_coordinator: "/stock",
+      donor: "/items",
+    };
+
+    function safeLocalNext(raw) {
+      if (!raw || typeof raw !== "string") return "";
+      if (!raw.startsWith("/")) return "";
+      if (raw.startsWith("//") || raw.startsWith("/\\") || raw.includes("\\")) return "";
+      if (/[\r\n]/.test(raw)) return "";
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return "";
+      return raw;
+    }
+
+    function friendlyLoginError(status, detail) {
+      const msg = (detail || "").toLowerCase();
+      if (status === 401) {
+        if (msg.includes("inactive")) {
+          return "Your account is not active yet. Finish verifying your 6-digit code or contact an administrator.";
+        }
+        return "Wrong username or password. Please check and try again.";
+      }
+      if (status === 403) {
+        return "You do not have permission to sign in to that area.";
+      }
+      if (status === 409) {
+        return "There was a conflict with your account state. Please contact an administrator.";
+      }
+      if (status === 429) {
+        return "Too many attempts right now. Please wait a few minutes and try again.";
+      }
+      if (status === 422) {
+        return "Please enter both your username and password.";
+      }
+      return detail || "Could not sign in right now. Please try again.";
+    }
+
+    const form = document.getElementById("login-form");
+    const errBox = document.getElementById("login-error");
+    const submitBtn = document.getElementById("login-submit");
+    const nextInput = document.getElementById("next-url");
+
+    function showError(text) {
+      errBox.textContent = text;
+      errBox.classList.remove("hidden");
+    }
+
+    function clearError() {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    form.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      clearError();
+
+      const username = document.getElementById("username").value.trim();
+      const password = document.getElementById("password").value;
+      if (!username || !password) {
+        showError("Please enter both your username and password.");
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Signing in...";
+
+      try {
+        const res = await fetch("/auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+          },
+          body: JSON.stringify({ username: username, password: password }),
+        });
+
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_err) {
+          data = {};
+        }
+
+        if (!res.ok) {
+          showError(friendlyLoginError(res.status, data.detail));
+          return;
+        }
+
+        const role = (data.user && data.user.role) || "";
+        const roleHome = ROLE_HOME[role] || "/camps";
+        const candidateNext = safeLocalNext(nextInput ? nextInput.value : "");
+        const target = (candidateNext && candidateNext !== "/") ? candidateNext : roleHome;
+        window.location.assign(target);
+      } catch (_err) {
+        showError("Unable to reach the server. Please check your connection and try again.");
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Sign In";
+      }
+    });
+  })();
+</script>
+{% endblock %}

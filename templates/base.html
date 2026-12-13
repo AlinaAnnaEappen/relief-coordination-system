@@ -1,15 +1,280 @@
-{# TEMPORARY - DO NOT COMMIT #}
+{% set nav_user = current_user if current_user is defined and current_user else (user if user is defined and user else none) %}
+{% set nav_role = nav_user.role if nav_user else none %}
+{% set nav_disaster = active_disaster if active_disaster is defined and active_disaster else none %}
+{% set req_path = request.url.path if request is defined and request else '' %}
+{% if nav_role == 'admin' %}
+  {% set home_url = '/camps' %}
+{% elif nav_role == 'camp_officer' %}
+  {% set home_url = '/camps' %}
+{% elif nav_role == 'hub_coordinator' %}
+  {% set home_url = '/stock' %}
+{% elif nav_role == 'donor' %}
+  {% set home_url = '/items' %}
+{% else %}
+  {% set home_url = '/login' %}
+{% endif %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Relief Coordination System</title>
-  <style>
-    body { font-family: sans-serif; margin: 2em; line-height: 1.5; }
-  </style>
+  <title>{% block title %}Kerala Relief Coordination System{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/static/style.css">
+  {% block extra_head %}{% endblock %}
 </head>
-<body>
-  {% block content %}{% endblock %}
+<body class="min-h-screen flex flex-col bg-slate-50 text-slate-900 overflow-x-hidden antialiased">
+
+  {# ── Top Navigation Shell ────────────────────────────────────────────── #}
+  <header class="bg-slate-900 text-white shadow-sm sticky top-0 z-40">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6">
+      <div class="flex items-center justify-between h-16 gap-3">
+
+        {# Left: Brand + Active Disaster Pill #}
+        <div class="flex items-center gap-3 min-w-0">
+          <a href="{{ home_url }}" class="flex items-center gap-2 font-bold text-base sm:text-lg tracking-tight text-white hover:text-sky-200 truncate">
+            <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-sky-600 text-white text-sm font-extrabold shrink-0">KR</span>
+            <span class="truncate">Kerala Relief</span>
+          </a>
+          {% if nav_disaster %}
+            <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 shrink-0">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+              {{ nav_disaster.name }}
+            </span>
+          {% endif %}
+        </div>
+
+        {# Center: Desktop Role-Scoped Links (only pages that exist today) #}
+        <nav class="hidden md:flex items-center gap-1 text-sm font-medium" aria-label="Primary navigation">
+          {% if nav_role == 'admin' %}
+            <a href="/camps" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Camps</a>
+            <a href="/priority/latest" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/priority') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Priority</a>
+            <a href="/allocation/latest" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocation</a>
+            <a href="/requests" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/requests') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Requests</a>
+            <a href="/hubs" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hubs</a>
+            <a href="/stock" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
+            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+          {% elif nav_role == 'camp_officer' %}
+            {% if nav_user.camp_id %}
+              <a href="/camps/{{ nav_user.camp_id }}/update" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps/') and req_path.endswith('/update') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
+              <a href="/camps/{{ nav_user.camp_id }}/allocations" class="px-3 py-2 rounded-md transition {% if req_path.endswith('/allocations') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Supplies Coming</a>
+            {% else %}
+              <a href="/camps" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
+              <a href="/allocation" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
+            {% endif %}
+            <a href="/requests" class="px-3 py-2 rounded-md transition {% if req_path == '/requests' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Requests</a>
+            <a href="/requests/new" class="px-3 py-2 rounded-md transition {% if req_path == '/requests/new' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">New Request</a>
+            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+          {% elif nav_role == 'hub_coordinator' %}
+            <a href="/stock" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
+            <a href="/hubs" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Active Hubs</a>
+            <a href="/allocation" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
+            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+          {% elif nav_role == 'donor' %}
+            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+          {% else %}
+            <a href="/login" class="px-3 py-2 rounded-md transition {% if req_path == '/login' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Sign In</a>
+            <a href="/auth/accept-invite" class="px-3 py-2 rounded-md transition {% if req_path == '/auth/accept-invite' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Activate Invite</a>
+            <a href="/auth/register-donor" class="px-3 py-2 rounded-md transition {% if req_path == '/auth/register-donor' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Donor Sign Up</a>
+            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+          {% endif %}
+        </nav>
+
+        {# Right: Emergency (camp_officer only) + User Badge + Sign Out + Mobile Menu Button #}
+        <div class="flex items-center gap-2 shrink-0">
+          {% if nav_role == 'camp_officer' %}
+            <a href="/requests/new?emergency=1"
+               class="inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow-sm transition">
+              <span>Emergency</span>
+            </a>
+          {% endif %}
+
+          {% if nav_user %}
+            <div class="hidden sm:flex items-center gap-2 bg-slate-800/90 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs">
+              <span class="font-semibold text-slate-100 max-w-[140px] truncate">{{ nav_user.full_name or nav_user.username }}</span>
+              <span class="px-2 py-0.5 rounded-full font-semibold bg-sky-500/20 text-sky-200">
+                {% if nav_role == 'camp_officer' %}
+                  {% if nav_user.camp_id %}Camp #{{ nav_user.camp_id }}{% else %}Unassigned Camp{% endif %}
+                {% elif nav_role == 'hub_coordinator' %}
+                  {% if nav_user.hub_id %}Hub #{{ nav_user.hub_id }}{% else %}Unassigned Hub{% endif %}
+                {% elif nav_role == 'admin' %}
+                  Admin
+                {% elif nav_role == 'donor' %}
+                  Donor
+                {% else %}
+                  {{ nav_role }}
+                {% endif %}
+              </span>
+            </div>
+            <button type="button"
+                    onclick="window.reliefSignOut()"
+                    class="hidden md:inline-flex items-center justify-center px-3 min-h-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-100 transition">
+              Sign Out
+            </button>
+          {% endif %}
+
+          <button type="button"
+                  id="mobile-menu-btn"
+                  aria-expanded="false"
+                  aria-controls="mobile-nav"
+                  aria-label="Toggle navigation menu"
+                  class="md:hidden inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-100">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    {# ── Mobile Navigation Drawer (375px safe, >=44px targets) ─────────── #}
+    <div id="mobile-nav" class="hidden md:hidden border-t border-slate-800 bg-slate-900 px-4 py-3 space-y-1.5">
+      {% if nav_disaster %}
+        <div class="px-3 py-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 rounded-lg">
+          Active Disaster: {{ nav_disaster.name }}
+        </div>
+      {% endif %}
+
+      {% if nav_user %}
+        <div class="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-800/80 text-xs mb-2">
+          <span class="font-semibold text-white truncate">{{ nav_user.full_name or nav_user.username }}</span>
+          <span class="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 font-semibold shrink-0">
+            {% if nav_role == 'camp_officer' %}
+              {% if nav_user.camp_id %}Camp #{{ nav_user.camp_id }}{% else %}Unassigned Camp{% endif %}
+            {% elif nav_role == 'hub_coordinator' %}
+              {% if nav_user.hub_id %}Hub #{{ nav_user.hub_id }}{% else %}Unassigned Hub{% endif %}
+            {% elif nav_role == 'admin' %}
+              Admin
+            {% elif nav_role == 'donor' %}
+              Donor
+            {% else %}
+              {{ nav_role }}
+            {% endif %}
+          </span>
+        </div>
+      {% endif %}
+
+      {% if nav_role == 'admin' %}
+        <a href="/camps" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Camps</a>
+        <a href="/priority/latest" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Priority</a>
+        <a href="/allocation/latest" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Allocation</a>
+        <a href="/requests" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Requests</a>
+        <a href="/hubs" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Hubs</a>
+        <a href="/stock" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Hub Cockpit</a>
+        <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
+      {% elif nav_role == 'camp_officer' %}
+        {% if nav_user.camp_id %}
+          <a href="/camps/{{ nav_user.camp_id }}/update" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">My Camp</a>
+          <a href="/camps/{{ nav_user.camp_id }}/allocations" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Supplies Coming</a>
+        {% else %}
+          <a href="/camps" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">My Camp</a>
+          <a href="/allocation" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Allocations</a>
+        {% endif %}
+        <a href="/requests" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">My Requests</a>
+        <a href="/requests/new" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">New Request</a>
+        <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
+        <a href="/requests/new?emergency=1" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-bold bg-red-600 text-white hover:bg-red-700">Emergency Request</a>
+      {% elif nav_role == 'hub_coordinator' %}
+        <a href="/stock" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Hub Cockpit</a>
+        <a href="/hubs" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Active Hubs</a>
+        <a href="/allocation" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Allocations</a>
+        <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
+      {% elif nav_role == 'donor' %}
+        <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
+      {% else %}
+        <a href="/login" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Sign In</a>
+        <a href="/auth/accept-invite" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Activate Invite</a>
+        <a href="/auth/register-donor" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Donor Sign Up</a>
+        <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
+      {% endif %}
+
+      {% if nav_user %}
+        <button type="button"
+                onclick="window.reliefSignOut()"
+                class="w-full flex items-center justify-center min-h-[44px] px-3 rounded-lg text-sm font-semibold bg-slate-800 border border-slate-700 text-slate-100 hover:bg-slate-700 mt-2">
+          Sign Out
+        </button>
+      {% endif %}
+    </div>
+  </header>
+
+  {# ── Global Query Banners ────────────────────────────────────────────── #}
+  {% if request is defined and request %}
+    {% set q_saved = request.query_params.get('saved') %}
+    {% set q_expired = request.query_params.get('expired') %}
+    {% set q_error = request.query_params.get('error') %}
+    {% if q_saved == '1' or (q_expired == '1' and req_path != '/login') or q_error %}
+      <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 pt-4 space-y-2">
+        {% if q_saved == '1' %}
+          <div class="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900" role="status">
+            Changes saved successfully.
+          </div>
+        {% endif %}
+        {% if q_expired == '1' and req_path != '/login' %}
+          <div class="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900" role="alert">
+            Your session expired — please sign in again.
+          </div>
+        {% endif %}
+        {% if q_error %}
+          <div class="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900" role="alert">
+            {{ q_error }}
+          </div>
+        {% endif %}
+      </div>
+    {% endif %}
+  {% endif %}
+
+  {# ── Main Content ────────────────────────────────────────────────────── #}
+  <main class="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 {% if nav_role == 'camp_officer' %}pb-24 md:pb-6{% endif %}">
+    {% block content %}{% endblock %}
+  </main>
+
+  {# ── Mobile Sticky Bottom Quick Bar (camp_officer only) ──────────────── #}
+  {% if nav_role == 'camp_officer' %}
+    <div class="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 px-3 py-2 shadow-lg">
+      <div class="grid grid-cols-3 gap-2">
+        <a href="{% if nav_user.camp_id %}/camps/{{ nav_user.camp_id }}/update{% else %}/camps{% endif %}"
+           class="inline-flex items-center justify-center min-h-[44px] rounded-lg bg-slate-100 text-slate-800 text-xs font-semibold px-2">
+          Daily Update
+        </a>
+        <a href="/requests"
+           class="inline-flex items-center justify-center min-h-[44px] rounded-lg bg-slate-100 text-slate-800 text-xs font-semibold px-2">
+          My Requests
+        </a>
+        <a href="/requests/new?emergency=1"
+           class="inline-flex items-center justify-center min-h-[44px] rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold px-2">
+          Emergency
+        </a>
+      </div>
+    </div>
+  {% endif %}
+
+  <script>
+    (function () {
+      const btn = document.getElementById("mobile-menu-btn");
+      const menu = document.getElementById("mobile-nav");
+      if (btn && menu) {
+        btn.addEventListener("click", function () {
+          const expanded = btn.getAttribute("aria-expanded") === "true";
+          btn.setAttribute("aria-expanded", String(!expanded));
+          menu.classList.toggle("hidden");
+        });
+      }
+
+      window.reliefSignOut = async function () {
+        try {
+          await fetch("/auth/logout", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+          });
+        } catch (_err) {
+          // Redirect to login even if the logout call encounters a transient error.
+        }
+        window.location.assign("/login");
+      };
+    })();
+  </script>
+  {% block scripts %}{% endblock %}
 </body>
 </html>

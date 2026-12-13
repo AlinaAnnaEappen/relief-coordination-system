@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+
+{% block title %}{{ status_code }} — {{ title }}{% endblock %}
+
+{% block content %}
+{% set nav_user = current_user if current_user is defined and current_user else (user if user is defined and user else none) %}
+{% set nav_role = nav_user.role if nav_user else none %}
+{% if nav_role == 'admin' %}
+  {% set back_url = '/camps' %}
+{% elif nav_role == 'camp_officer' %}
+  {% set back_url = '/camps' %}
+{% elif nav_role == 'hub_coordinator' %}
+  {% set back_url = '/stock' %}
+{% elif nav_role == 'donor' %}
+  {% set back_url = '/items' %}
+{% else %}
+  {% set back_url = '/login' %}
+{% endif %}
+
+<div class="max-w-lg mx-auto my-8 sm:my-12">
+  <div class="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 text-center">
+    <div class="inline-flex items-center justify-center px-3.5 py-1 rounded-full text-sm font-bold mb-4
+      {% if status_code == 403 %}
+        bg-red-100 text-red-800
+      {% else %}
+        bg-amber-100 text-amber-800
+      {% endif %}">
+      Error {{ status_code }}
+    </div>
+
+    <h1 class="text-2xl font-bold text-slate-900 mb-2">{{ title }}</h1>
+
+    <p class="text-sm sm:text-base text-slate-600 mb-4 leading-relaxed">
+      {% if status_code == 403 %}
+        Your account does not have permission to view this page or perform this action.
+      {% elif status_code == 404 %}
+        The page or record you are looking for does not exist or may have moved.
+      {% else %}
+        Something went wrong while loading this page.
+      {% endif %}
+    </p>
+
+    {% if detail %}
+      <div class="rounded-lg bg-slate-50 border border-slate-200 px-4 py-2.5 text-xs sm:text-sm text-slate-700 mb-6 break-words">
+        {{ detail }}
+      </div>
+    {% endif %}
+
+    <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3">
+      <a href="{{ back_url }}"
+         class="inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+        Back to Home
+      </a>
+      {% if not nav_user or status_code == 403 %}
+        <a href="/login"
+           class="inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">
+          Sign In Again
+        </a>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
