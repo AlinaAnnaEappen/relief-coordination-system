@@ -11,10 +11,12 @@ Endpoints:
 import os
 import sys
 import json
+import math
 from datetime import datetime
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Request, HTTPException, status
+import psycopg2.extras
+from fastapi import APIRouter, Depends, Request, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
@@ -37,6 +39,92 @@ def get_weights_and_time_cap():
         return SAW_WEIGHTS, TIME_CAP_HOURS
     except ImportError:
         return DEFAULT_SAW_WEIGHTS, DEFAULT_TIME_CAP_HOURS
+
+
+def resolve_effective_damage_and_tier(
+    damage_level: Optional[int],
+    damage_override: Optional[bool],
+    damage_assessment_json: Any,
+) -> Tuple[int, bool, Optional[str]]:
+    """
+    Derive the effective 1..5 damage_level and 8-question assessment tier.
+
+    - ``damage_override == True`` preserves the admin's manual ``disaster_camps.damage_level``.
+    - ``damage_override == False`` uses ``disaster_camps.damage_level`` normally,
+      or falls back to ``computed_levels.damage_level`` if an assessment recorded
+      ``damage_override_respected == True`` and override was later turned off.
+    - ``assessment_tier`` comes from ``damage_assessment_json['scores']['tier']``
+      (``Minor`` | ``Moderate`` | ``Severe``) when present, else ``None``.
+    """
+    override_flag = bool(damage_override)
+    base_lvl = 1 if damage_level is None else max(1, min(5, int(damage_level)))
+
+    assessment: Dict[str, Any] = {}
+    if isinstance(damage_assessment_json, dict):
+        assessment = damage_assessment_json
+    elif isinstance(damage_assessment_json, str) and damage_assessment_json.strip():
+        try:
+            parsed = json.loads(damage_assessment_json)
+            if isinstance(parsed, dict):
+                assessment = parsed
+        except Exception:
+            assessment = {}
+
+    tier_val = (assessment.get("scores") or {}).get("tier")
+    assessment_tier = str(tier_val) if tier_val is not None else None
+
+    computed_lvl = (assessment.get("computed_levels") or {}).get("damage_level")
+    if (
+        not override_flag
+        and assessment.get("damage_override_respected") is True
+        and computed_lvl is not None
+    ):
+        effective_lvl = max(1, min(5, int(computed_lvl)))
+    else:
+        effective_lvl = base_lvl
+
+    return effective_lvl, override_flag, assessment_tier
+
+
+def build_priority_score_rows(
+    run_id: int, ranked: List[Dict[str, Any]]
+) -> List[Tuple[int, int, float, int, str]]:
+    """Build parameter tuples matching the priority_scores insert column order."""
+    return [
+        (
+            run_id,
+            item["camp_id"],
+            item["score"],
+            item["rank"],
+            json.dumps(item["breakdown"]),
+        )
+        for item in ranked
+    ]
+
+
+def insert_priority_scores_batch(
+    cur,
+    run_id: int,
+    ranked: List[Dict[str, Any]],
+    page_size: int = 1000,
+) -> int:
+    """
+    Insert all ranked priority_scores rows for a run in one batch statement
+    using ``psycopg2.extras.execute_values``.
+    """
+    if not ranked:
+        return 0
+    rows = build_priority_score_rows(run_id, ranked)
+    psycopg2.extras.execute_values(
+        cur,
+        """
+        INSERT INTO priority_scores (run_id, camp_id, score, rank, breakdown)
+        VALUES %s;
+        """,
+        rows,
+        page_size=page_size,
+    )
+    return len(rows)
 
 
 @router.post("/run")
@@ -70,7 +158,9 @@ def run_priority_calculation(
                     dc.last_supply_at,
                     dc.created_at,
                     COALESCE(BOOL_OR(r.escalated), FALSE) AS has_escalation,
-                    MIN(r.created_at) AS oldest_open_request_at
+                    MIN(r.created_at) AS oldest_open_request_at,
+                    COALESCE(dc.damage_override, FALSE) AS damage_override,
+                    dc.damage_assessment_json
                 FROM disaster_camps dc
                 JOIN camps c ON dc.camp_id = c.camp_id
                 JOIN districts d ON c.district_id = d.district_id
@@ -84,7 +174,7 @@ def run_priority_calculation(
                 GROUP BY
                     c.camp_id, c.name, d.name, dc.occupancy, dc.children_count, dc.elderly_count,
                     dc.pregnant_count, dc.disabled_count, dc.damage_level, dc.access_difficulty,
-                    dc.last_supply_at, dc.created_at
+                    dc.last_supply_at, dc.created_at, dc.damage_override, dc.damage_assessment_json
                 ORDER BY c.camp_id;
                 """,
                 (disaster_id,),
@@ -98,7 +188,13 @@ def run_priority_calculation(
                 )
 
             camp_dicts = []
+            meta_by_camp: Dict[int, Dict[str, Any]] = {}
             for r in rows:
+                dmg_override_raw = r[14] if len(r) > 14 else False
+                assessment_raw = r[15] if len(r) > 15 else None
+                eff_damage, ovr_flag, tier = resolve_effective_damage_and_tier(
+                    r[8], dmg_override_raw, assessment_raw
+                )
                 camp_dicts.append({
                     "camp_id": r[0],
                     "name": r[1],
@@ -108,13 +204,19 @@ def run_priority_calculation(
                     "elderly_count": r[5],
                     "pregnant_count": r[6],
                     "disabled_count": r[7],
-                    "damage_level": r[8],
+                    "damage_level": eff_damage,
                     "access_difficulty": r[9],
                     "last_supply_at": r[10],
                     "created_at": r[11],
                     "has_escalation": r[12],
                     "oldest_open_request_at": r[13],
+                    "damage_override": ovr_flag,
+                    "assessment_tier": tier,
                 })
+                meta_by_camp[r[0]] = {
+                    "damage_override": ovr_flag,
+                    "assessment_tier": tier,
+                }
 
             ranked = compute_priority(camp_dicts, weights=weights, now=now, time_cap_hours=time_cap)
 
@@ -129,20 +231,12 @@ def run_priority_calculation(
             )
             run_id = cur.fetchone()[0]
 
+            insert_priority_scores_batch(cur, run_id, ranked)
+
             for item in ranked:
-                cur.execute(
-                    """
-                    INSERT INTO priority_scores (run_id, camp_id, score, rank, breakdown)
-                    VALUES (%s, %s, %s, %s, %s);
-                    """,
-                    (
-                        run_id,
-                        item["camp_id"],
-                        item["score"],
-                        item["rank"],
-                        json.dumps(item["breakdown"]),
-                    ),
-                )
+                meta = meta_by_camp.get(item["camp_id"], {})
+                item["damage_override"] = meta.get("damage_override", False)
+                item["assessment_tier"] = meta.get("assessment_tier")
 
         conn.commit()
     except HTTPException:
@@ -174,12 +268,20 @@ def run_priority_calculation(
 @router.get("/latest")
 def get_latest_priority(
     request: Request,
+    district: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=200),
     user: Dict[str, Any] = Depends(require_role("admin")),
 ):
-    """Retrieves newest SAW priority ranking for the active disaster."""
+    """
+    Retrieves newest SAW priority ranking for the active disaster with
+    optional district filtering and deterministic pagination.
+    """
     conn = get_conn()
     run_meta = None
-    scores_list = []
+    scores_list: List[Dict[str, Any]] = []
+    district_clean = district.strip() if district is not None and district.strip() else None
+    total = 0
 
     try:
         with conn.cursor() as cur:
@@ -207,8 +309,32 @@ def get_latest_priority(
                     "run_by": run_row[3] or run_row[4] or "Admin Control Room",
                 }
 
+                if district_clean is None:
+                    district_predicate = ""
+                    district_params: Tuple[Any, ...] = ()
+                elif district_clean.isdigit():
+                    district_predicate = "AND d.district_id = %s"
+                    district_params = (int(district_clean),)
+                else:
+                    district_predicate = "AND LOWER(d.name) = LOWER(%s)"
+                    district_params = (district_clean,)
+
                 cur.execute(
-                    """
+                    f"""
+                    SELECT COUNT(*)
+                    FROM priority_scores ps
+                    JOIN camps c ON ps.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE ps.run_id = %s
+                    {district_predicate};
+                    """,
+                    (run_meta["run_id"], *district_params),
+                )
+                total = int(cur.fetchone()[0])
+
+                offset = (page - 1) * per_page
+                cur.execute(
+                    f"""
                     SELECT
                         ps.rank,
                         ps.score,
@@ -217,7 +343,9 @@ def get_latest_priority(
                         c.name,
                         d.name AS district,
                         COALESCE(dc.occupancy, 0) AS occupancy,
-                        COALESCE(BOOL_OR(r.escalated), FALSE) AS has_escalation
+                        COALESCE(BOOL_OR(r.escalated), FALSE) AS has_escalation,
+                        COALESCE(dc.damage_override, FALSE) AS damage_override,
+                        dc.damage_assessment_json
                     FROM priority_scores ps
                     JOIN camps c ON ps.camp_id = c.camp_id
                     JOIN districts d ON c.district_id = d.district_id
@@ -228,14 +356,23 @@ def get_latest_priority(
                        AND r.disaster_id = %s
                        AND r.status IN ('pending', 'partially_allocated')
                     WHERE ps.run_id = %s
-                    GROUP BY ps.rank, ps.score, ps.breakdown, c.camp_id, c.name, d.name, dc.occupancy
-                    ORDER BY ps.rank ASC;
+                    {district_predicate}
+                    GROUP BY
+                        ps.rank, ps.score, ps.breakdown, c.camp_id, c.name, d.name,
+                        dc.occupancy, dc.damage_override, dc.damage_assessment_json
+                    ORDER BY ps.rank ASC, ps.score DESC, c.camp_id ASC
+                    LIMIT %s OFFSET %s;
                     """,
-                    (disaster_id, disaster_id, run_meta["run_id"]),
+                    (disaster_id, disaster_id, run_meta["run_id"], *district_params, per_page, offset),
                 )
 
                 for r in cur.fetchall():
                     breakdown = r[2] if isinstance(r[2], dict) else json.loads(r[2])
+                    dmg_override_raw = r[8] if len(r) > 8 else False
+                    assessment_raw = r[9] if len(r) > 9 else None
+                    _, ovr_flag, tier = resolve_effective_damage_and_tier(
+                        None, dmg_override_raw, assessment_raw
+                    )
                     scores_list.append({
                         "rank": r[0],
                         "score": float(r[1]),
@@ -245,7 +382,11 @@ def get_latest_priority(
                         "district": r[5],
                         "occupancy": r[6],
                         "has_escalation": r[7],
+                        "damage_override": ovr_flag,
+                        "assessment_tier": tier,
                     })
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -253,6 +394,15 @@ def get_latest_priority(
         )
     finally:
         conn.close()
+
+    total_pages = math.ceil(total / per_page) if total > 0 else 0
+    pagination = {
+        "page": page,
+        "per_page": per_page,
+        "total": total,
+        "total_pages": total_pages,
+        "district": district_clean,
+    }
 
     accept_header = request.headers.get("accept", "")
     if "text/html" in accept_header or "text/*" in accept_header or "*/*" in accept_header:
@@ -267,10 +417,12 @@ def get_latest_priority(
                 "scores": scores_list,
                 "configured_weights": configured_weights,
                 "time_cap": time_cap,
+                "pagination": pagination,
+                "district": district_clean,
             },
         )
 
-    return {"run": run_meta, "ranking": scores_list}
+    return {"run": run_meta, "ranking": scores_list, "pagination": pagination}
 
 
 @router.get("", include_in_schema=False)

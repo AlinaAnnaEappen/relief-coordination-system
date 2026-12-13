@@ -6,9 +6,10 @@ operational headcount updates, camp open/close with transactional cleanup,
 incoming supply tracking, and direct camp donation confirmation.
 """
 
+import json
 from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
@@ -18,6 +19,13 @@ import psycopg2.extras
 
 from database import get_conn
 from deps import require_role, get_active_disaster_id
+from engines.assessment_engine import (
+    ALL_QUESTION_KEYS,
+    apply_assessment,
+    score_assessment,
+)
+
+MAX_OPENING_CHECKLIST_BYTES = 20 * 1024  # 20 KB size cap for opening_checklist_json
 
 router = APIRouter()
 
@@ -74,6 +82,9 @@ def _validate_and_save_camp_update(
                        COALESCE(dc.disabled_count, 0) AS disabled_count,
                        COALESCE(dc.damage_level, 1) AS damage_level,
                        COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                       COALESCE(dc.damage_override, FALSE) AS damage_override,
+                       dc.opening_checklist_json,
+                       dc.damage_assessment_json,
                        COALESCE(dc.status, 'closed') AS status,
                        dc.last_supply_at, c.created_at,
                        COALESCE(dc.updated_at, c.updated_at) AS updated_at
@@ -103,6 +114,94 @@ def _validate_and_save_camp_update(
     raw_damage = input_data.get("damage_level", current_camp["damage_level"])
     raw_access = input_data.get("access_difficulty", current_camp["access_difficulty"])
 
+    # Admin-only override flag: camp_officer attempts are silently ignored (matching other admin fields).
+    current_override = bool(current_camp.get("damage_override", False))
+    damage_override_val = current_override
+    if role == "admin" and "damage_override" in input_data:
+        raw_ovr = input_data.get("damage_override")
+        if isinstance(raw_ovr, bool):
+            damage_override_val = raw_ovr
+        elif raw_ovr is None or str(raw_ovr).strip() == "":
+            damage_override_val = False
+        elif str(raw_ovr).strip().lower() in ("true", "1", "yes", "on"):
+            damage_override_val = True
+        elif str(raw_ovr).strip().lower() in ("false", "0", "no", "off"):
+            damage_override_val = False
+        else:
+            errors.append("damage_override must be a boolean value.")
+
+    # Parse optional opening checklist (must be a JSON object / dict, max 20 KB)
+    opening_checklist_val: Optional[dict[str, Any]] = None
+    checklist_key = (
+        "opening_checklist_json"
+        if "opening_checklist_json" in input_data
+        else ("opening_checklist" if "opening_checklist" in input_data else None)
+    )
+    if checklist_key is not None:
+        raw_cl = input_data.get(checklist_key)
+        if raw_cl is not None and (not isinstance(raw_cl, str) or raw_cl.strip() != ""):
+            parsed_cl: Any = raw_cl
+            if isinstance(raw_cl, str):
+                try:
+                    parsed_cl = json.loads(raw_cl)
+                except Exception:
+                    errors.append("Opening checklist must be a valid JSON object.")
+                    parsed_cl = None
+            if parsed_cl is not None:
+                if not isinstance(parsed_cl, dict):
+                    errors.append("Opening checklist must be a JSON object (key-value dictionary).")
+                else:
+                    serialized_cl = json.dumps(parsed_cl).encode("utf-8")
+                    if len(serialized_cl) > MAX_OPENING_CHECKLIST_BYTES:
+                        errors.append("Opening checklist exceeds maximum allowed size of 20 KB.")
+                    else:
+                        opening_checklist_val = parsed_cl
+
+    # Parse optional 8-question assessment (q1..q8 or nested assessment dict)
+    assessment_answers: Optional[dict[str, Any]] = None
+    raw_nested_assessment = input_data.get("assessment") or input_data.get("assessment_answers")
+    present_q_keys = [
+        k for k in ALL_QUESTION_KEYS
+        if k in input_data and input_data.get(k) is not None and str(input_data.get(k)).strip() != ""
+    ]
+    if raw_nested_assessment is not None:
+        if not isinstance(raw_nested_assessment, dict):
+            errors.append("Assessment answers must be a JSON object containing q1 through q8.")
+        else:
+            candidate_answers: dict[str, Any] = {}
+            for k, v in raw_nested_assessment.items():
+                if k in ALL_QUESTION_KEYS:
+                    if isinstance(v, bool) or isinstance(v, int):
+                        candidate_answers[k] = v
+                    else:
+                        try:
+                            candidate_answers[k] = int(str(v).strip())
+                        except (ValueError, TypeError):
+                            candidate_answers[k] = v
+                else:
+                    candidate_answers[k] = v
+            try:
+                score_assessment(candidate_answers)
+                assessment_answers = candidate_answers
+            except ValueError as exc:
+                errors.append(str(exc))
+    elif present_q_keys:
+        candidate_answers = {}
+        for k in present_q_keys:
+            raw_q = input_data.get(k)
+            if isinstance(raw_q, bool) or isinstance(raw_q, int):
+                candidate_answers[k] = raw_q
+            else:
+                try:
+                    candidate_answers[k] = int(str(raw_q).strip())
+                except (ValueError, TypeError):
+                    candidate_answers[k] = raw_q
+        try:
+            score_assessment(candidate_answers)
+            assessment_answers = candidate_answers
+        except ValueError as exc:
+            errors.append(str(exc))
+
     merged_state.update({
         "occupancy": raw_occupancy,
         "children_count": raw_children,
@@ -111,6 +210,7 @@ def _validate_and_save_camp_update(
         "disabled_count": raw_disabled,
         "damage_level": raw_damage,
         "access_difficulty": raw_access,
+        "damage_override": damage_override_val,
     })
 
     occupancy_val: Optional[int] = None
@@ -251,6 +351,11 @@ def _validate_and_save_camp_update(
             else:
                 errors.append("Status must be either 'open' (or 'active') or 'closed'.")
 
+    # When damage_override is TRUE, only an admin may change manual damage_level;
+    # officers cannot overwrite an active manual override.
+    if damage_override_val and role != "admin":
+        damage_val = int(current_camp["damage_level"])
+
     if occupancy_val is not None and cap_val is not None and cap_val > 0:
         if occupancy_val > cap_val:
             errors.append(f"Occupancy ({occupancy_val}) cannot exceed camp capacity ({cap_val}).")
@@ -282,25 +387,29 @@ def _validate_and_save_camp_update(
                     (name_val, district_id_val, address_val, lat_val, lon_val, cap_val, camp_id),
                 )
 
+            checklist_json_str = json.dumps(opening_checklist_val) if opening_checklist_val is not None else None
             cur.execute(
                 """
                 INSERT INTO disaster_camps (
                     disaster_id, camp_id, status, occupancy, children_count,
                     elderly_count, pregnant_count, disabled_count,
-                    damage_level, access_difficulty, updated_at
+                    damage_level, access_difficulty,
+                    damage_override, opening_checklist_json, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now())
                 ON CONFLICT (disaster_id, camp_id) DO UPDATE SET
-                    status            = CASE WHEN %s = 'admin' THEN EXCLUDED.status ELSE disaster_camps.status END,
-                    occupancy         = EXCLUDED.occupancy,
-                    children_count    = EXCLUDED.children_count,
-                    elderly_count     = EXCLUDED.elderly_count,
-                    pregnant_count    = EXCLUDED.pregnant_count,
-                    disabled_count    = EXCLUDED.disabled_count,
-                    damage_level      = EXCLUDED.damage_level,
-                    access_difficulty = EXCLUDED.access_difficulty,
-                    inactive_flagged  = FALSE,
-                    updated_at        = now()
+                    status                 = CASE WHEN %s = 'admin' THEN EXCLUDED.status ELSE disaster_camps.status END,
+                    occupancy              = EXCLUDED.occupancy,
+                    children_count         = EXCLUDED.children_count,
+                    elderly_count          = EXCLUDED.elderly_count,
+                    pregnant_count         = EXCLUDED.pregnant_count,
+                    disabled_count         = EXCLUDED.disabled_count,
+                    damage_level           = EXCLUDED.damage_level,
+                    access_difficulty      = EXCLUDED.access_difficulty,
+                    damage_override        = CASE WHEN %s = 'admin' THEN EXCLUDED.damage_override ELSE disaster_camps.damage_override END,
+                    opening_checklist_json = COALESCE(EXCLUDED.opening_checklist_json, disaster_camps.opening_checklist_json),
+                    inactive_flagged       = FALSE,
+                    updated_at             = now()
                 RETURNING *;
                 """,
                 (
@@ -314,6 +423,9 @@ def _validate_and_save_camp_update(
                     disabled_val or 0,
                     damage_val,
                     access_val,
+                    damage_override_val,
+                    checklist_json_str,
+                    role,
                     role,
                 ),
             )
@@ -328,38 +440,54 @@ def _validate_and_save_camp_update(
             updated_camp["longitude"] = lon_val
             updated_camp["capacity"] = cap_val
 
-            cur.execute(
-                """
-                INSERT INTO camp_daily_updates (
-                    disaster_id, camp_id, update_date, occupancy, children_count, elderly_count,
-                    pregnant_count, disabled_count, damage_level, access_difficulty,
-                    updated_by, updated_at
+            if assessment_answers is not None:
+                # Runs scoring, respects damage_override, writes damage_assessment_json,
+                # and upserts camp_daily_updates inside this same transaction.
+                assessment_result = apply_assessment(
+                    disaster_id=disaster_id,
+                    camp_id=camp_id,
+                    answers=assessment_answers,
+                    updated_by=user.get("user_id"),
+                    opening_checklist=opening_checklist_val,
+                    conn=conn,
                 )
-                VALUES (%s, %s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s, %s, now())
-                ON CONFLICT (disaster_id, camp_id, update_date) DO UPDATE SET
-                    occupancy         = EXCLUDED.occupancy,
-                    children_count    = EXCLUDED.children_count,
-                    elderly_count     = EXCLUDED.elderly_count,
-                    pregnant_count    = EXCLUDED.pregnant_count,
-                    disabled_count    = EXCLUDED.disabled_count,
-                    damage_level      = EXCLUDED.damage_level,
-                    access_difficulty = EXCLUDED.access_difficulty,
-                    updated_by        = EXCLUDED.updated_by,
-                    updated_at        = now();
-                """,
-                (
-                    disaster_id,
-                    camp_id,
-                    occupancy_val,
-                    children_val or 0,
-                    elderly_val or 0,
-                    pregnant_val or 0,
-                    disabled_val or 0,
-                    damage_val,
-                    access_val,
-                    user.get("user_id"),
-                ),
-            )
+                updated_camp["damage_level"] = assessment_result["applied_damage_level"]
+                updated_camp["access_difficulty"] = assessment_result["applied_access_difficulty"]
+                updated_camp["damage_override"] = assessment_result["damage_override"]
+                updated_camp["assessment"] = assessment_result
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO camp_daily_updates (
+                        disaster_id, camp_id, update_date, occupancy, children_count, elderly_count,
+                        pregnant_count, disabled_count, damage_level, access_difficulty,
+                        updated_by, updated_at
+                    )
+                    VALUES (%s, %s, CURRENT_DATE, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (disaster_id, camp_id, update_date) DO UPDATE SET
+                        occupancy         = EXCLUDED.occupancy,
+                        children_count    = EXCLUDED.children_count,
+                        elderly_count     = EXCLUDED.elderly_count,
+                        pregnant_count    = EXCLUDED.pregnant_count,
+                        disabled_count    = EXCLUDED.disabled_count,
+                        damage_level      = EXCLUDED.damage_level,
+                        access_difficulty = EXCLUDED.access_difficulty,
+                        updated_by        = EXCLUDED.updated_by,
+                        updated_at        = now();
+                    """,
+                    (
+                        disaster_id,
+                        camp_id,
+                        occupancy_val,
+                        children_val or 0,
+                        elderly_val or 0,
+                        pregnant_val or 0,
+                        disabled_val or 0,
+                        damage_val,
+                        access_val,
+                        user.get("user_id"),
+                    ),
+                )
         conn.commit()
     finally:
         conn.close()
@@ -859,6 +987,9 @@ async def get_camp_update_page(
                        COALESCE(dc.disabled_count, 0) AS disabled_count,
                        COALESCE(dc.damage_level, 1) AS damage_level,
                        COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                       COALESCE(dc.damage_override, FALSE) AS damage_override,
+                       dc.opening_checklist_json,
+                       dc.damage_assessment_json,
                        CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
                        dc.last_supply_at, c.created_at, COALESCE(dc.updated_at, c.updated_at) AS updated_at
                 FROM camps c
@@ -882,16 +1013,39 @@ async def get_camp_update_page(
     )
 
 
-@router.post("/camps/{camp_id}/update", response_class=HTMLResponse)
-async def post_camp_update(
+async def _read_camp_payload(request: Request) -> tuple[dict, bool]:
+    """Parse JSON or HTML form payload cleanly; returns (payload_dict, is_json)."""
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        try:
+            data = await request.json()
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload.")
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Request body must be a JSON object.")
+        return data, True
+    form_data = await request.form()
+    return dict(form_data), False
+
+
+async def _handle_camp_update_submission(
     camp_id: int,
     request: Request,
-    user: dict = Depends(require_role("admin", "camp_officer")),
+    user: dict,
+    return_json_always: bool = False,
 ):
-    form_data = await request.form()
-    _, form_state, errors = _validate_and_save_camp_update(camp_id, user, dict(form_data))
+    """Shared handler for POST /camps/{id}/update, POST /camps/{id}/setup, and PUT /camps/{id}."""
+    input_dict, is_json = await _read_camp_payload(request)
+    updated_camp, form_state, errors = _validate_and_save_camp_update(camp_id, user, input_dict)
+
+    wants_json = return_json_always or is_json or (
+        "application/json" in request.headers.get("accept", "")
+        and "text/html" not in request.headers.get("accept", "")
+    )
 
     if errors:
+        if wants_json:
+            return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"errors": errors, "detail": errors})
         return templates.TemplateResponse(
             request=request,
             name="camp_update.html",
@@ -899,7 +1053,28 @@ async def post_camp_update(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
+    if wants_json:
+        return JSONResponse(content=jsonable_encoder(updated_camp))
     return RedirectResponse(url="/camps", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/camps/{camp_id}/update", response_class=HTMLResponse)
+async def post_camp_update(
+    camp_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    return await _handle_camp_update_submission(camp_id, request, user, return_json_always=False)
+
+
+@router.post("/camps/{camp_id}/setup", response_class=HTMLResponse)
+async def post_camp_setup(
+    camp_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    """Thin alias for camp opening checklist & 8-question assessment using shared update logic."""
+    return await _handle_camp_update_submission(camp_id, request, user, return_json_always=False)
 
 
 @router.put("/camps/{camp_id}")
@@ -908,22 +1083,7 @@ async def put_camp(
     request: Request,
     user: dict = Depends(require_role("admin", "camp_officer")),
 ):
-    content_type = request.headers.get("content-type", "")
-    if "application/json" in content_type:
-        try:
-            input_dict = await request.json()
-        except Exception:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload.")
-    else:
-        form_data = await request.form()
-        input_dict = dict(form_data)
-
-    updated_camp, _, errors = _validate_and_save_camp_update(camp_id, user, input_dict)
-
-    if errors:
-        return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"errors": errors, "detail": errors})
-
-    return JSONResponse(content=jsonable_encoder(updated_camp))
+    return await _handle_camp_update_submission(camp_id, request, user, return_json_always=True)
 
 
 @router.get("/camps/{camp_id}", response_class=HTMLResponse)
@@ -955,6 +1115,9 @@ async def get_camp(
                        COALESCE(dc.disabled_count, 0) AS disabled_count,
                        COALESCE(dc.damage_level, 1) AS damage_level,
                        COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                       COALESCE(dc.damage_override, FALSE) AS damage_override,
+                       dc.opening_checklist_json,
+                       dc.damage_assessment_json,
                        CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
                        dc.last_supply_at, c.created_at, COALESCE(dc.updated_at, c.updated_at) AS updated_at
                 FROM camps c
