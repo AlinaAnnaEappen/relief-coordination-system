@@ -15,13 +15,16 @@ Phase 2 Day 1 & Day 2 auth, OTP onboarding, disaster lifecycle, and temporary as
 """
 
 from email.message import EmailMessage
+from pathlib import Path
 import secrets
 import smtplib
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.templating import Jinja2Templates
 import psycopg2
 import psycopg2.extras
 
@@ -31,6 +34,21 @@ from deps import get_active_disaster_id, get_current_user, make_session_payload,
 from seed.seed_users import hash_password, verify_password
 
 router = APIRouter(tags=["admin-auth"])
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+templates = Jinja2Templates(directory=str(_PROJECT_ROOT / "templates"))
+
+
+def sanitize_local_next_path(raw_next: str) -> str:
+    """Allow only safe local relative paths in `next`, defaulting to `/`."""
+    if not raw_next or not raw_next.startswith("/"):
+        return "/"
+    if raw_next.startswith("//") or "\\" in raw_next or "\r" in raw_next or "\n" in raw_next:
+        return "/"
+    parsed = urlsplit(raw_next)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return raw_next
 
 _ASSIGNMENT_SPECS = {
     "camp_hub": {
@@ -1197,4 +1215,77 @@ async def verify_otp(request: Request):
             }
         )
     )
+
+
+@router.get("/login", response_class=HTMLResponse)
+def login_page(
+    request: Request,
+    next: Optional[str] = Query(None),
+    expired: Optional[str] = Query(None),
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user),
+):
+    """Render the phone-first sign-in page with sanitized local `next` path."""
+    safe_next = sanitize_local_next_path(next or "")
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={
+            "request": request,
+            "current_user": current_user,
+            "user": current_user,
+            "next_url": safe_next,
+            "session_expired": expired == "1",
+        },
+    )
+
+
+@router.get("/auth/accept-invite", response_class=HTMLResponse)
+def accept_invite_page(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user),
+):
+    """Render the official invite activation page (no OTP or password in template context)."""
+    return templates.TemplateResponse(
+        request=request,
+        name="accept_invite.html",
+        context={
+            "request": request,
+            "current_user": current_user,
+            "user": current_user,
+            "otp_expiry_minutes": config.OTP_EXPIRY_MINUTES,
+        },
+    )
+
+
+@router.get("/auth/register-donor", response_class=HTMLResponse)
+def register_donor_page(
+    request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user),
+):
+    """Render the two-step donor self-registration page with optional Kerala districts dropdown."""
+    districts: list[Dict[str, Any]] = []
+    try:
+        conn = get_conn()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT district_id, name FROM districts ORDER BY name ASC;")
+                districts = [dict(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+    except Exception:
+        districts = []
+
+    return templates.TemplateResponse(
+        request=request,
+        name="register_donor.html",
+        context={
+            "request": request,
+            "current_user": current_user,
+            "user": current_user,
+            "districts": districts,
+            "smtp_enabled": _smtp_enabled(),
+            "otp_expiry_minutes": config.OTP_EXPIRY_MINUTES,
+        },
+    )
+
 

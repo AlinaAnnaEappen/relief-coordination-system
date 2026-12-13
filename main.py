@@ -2,15 +2,18 @@
 # Disaster Relief Coordination System - Main Application
 
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from deps import get_current_user
+
 # Import all member routers
-from routers.auth_router import router as auth_router
+from routers.auth_router import router as auth_router, sanitize_local_next_path as _sanitize_local_next_path
 from routers.items_router import router as items_router
 from routers.camps_router import router as camps_router
 from routers.requests_router import router as requests_router
@@ -29,17 +32,8 @@ app = FastAPI(
     version="1.0.0",
 )
 
-
-def _sanitize_local_next_path(raw_next: str) -> str:
-    """Allow only safe local relative paths in `next`, defaulting to `/`."""
-    if not raw_next or not raw_next.startswith("/"):
-        return "/"
-    if raw_next.startswith("//") or "\\" in raw_next or "\r" in raw_next or "\n" in raw_next:
-        return "/"
-    parsed = urlsplit(raw_next)
-    if parsed.scheme or parsed.netloc:
-        return "/"
-    return raw_next
+_BASE_DIR = Path(__file__).resolve().parent
+templates = Jinja2Templates(directory=str(_BASE_DIR / "templates"))
 
 
 def _wants_html_response(request: Request) -> bool:
@@ -55,7 +49,7 @@ def _wants_html_response(request: Request) -> bool:
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    """Redirect HTML 401 responses to /login?next=<local_path>&expired=1; keep 401 JSON for APIs."""
+    """Redirect HTML 401 to /login, render error.html for HTML 403/404, and keep JSON for APIs."""
     if exc.status_code == status.HTTP_401_UNAUTHORIZED and _wants_html_response(request):
         raw_next = request.url.path + (f"?{request.url.query}" if request.url.query else "")
         safe_next = _sanitize_local_next_path(raw_next)
@@ -63,6 +57,26 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         return RedirectResponse(
             url=f"/login?next={encoded_next}&expired=1",
             status_code=status.HTTP_303_SEE_OTHER,
+        )
+    if exc.status_code in (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND) and _wants_html_response(request):
+        try:
+            current_user = get_current_user(request)
+        except Exception:
+            current_user = None
+        title = "Access Denied" if exc.status_code == status.HTTP_403_FORBIDDEN else "Page Not Found"
+        return templates.TemplateResponse(
+            request=request,
+            name="error.html",
+            context={
+                "request": request,
+                "status_code": exc.status_code,
+                "title": title,
+                "detail": exc.detail if isinstance(exc.detail, str) else "",
+                "current_user": current_user,
+                "user": current_user,
+            },
+            status_code=exc.status_code,
+            headers=getattr(exc, "headers", None),
         )
     return JSONResponse(
         status_code=exc.status_code,

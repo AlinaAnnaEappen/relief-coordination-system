@@ -1006,6 +1006,164 @@ class TestDay3HTML401Redirect(unittest.TestCase):
         self.assertEqual(resp.headers.get("location"), "/login?next=/&expired=1")
 
 
+class TestAuthUIShellAndErrorPages(unittest.TestCase):
+    """Tests for Phase 2 UI shell, auth GET routes, next sanitization, and HTML 403/404 errors."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.admin_cookie = serializer.dumps(
+            make_session_payload({"user_id": 1, "username": "admin1", "role": "admin"})
+        )
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+        self.hub_cookie = serializer.dumps(
+            make_session_payload({"user_id": 3, "username": "hub1", "role": "hub_coordinator"})
+        )
+        self.donor_cookie = serializer.dumps(
+            make_session_payload({"user_id": 4, "username": "donor1", "role": "donor"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    @staticmethod
+    def _mock_user_resolver(user_id: int):
+        users = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": None},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Officer", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None, "district": None},
+            3: {"user_id": 3, "username": "hub1", "full_name": "Hub", "role": "hub_coordinator", "disaster_id": 1, "camp_id": None, "hub_id": 1, "district": None},
+            4: {"user_id": 4, "username": "donor1", "full_name": "Donor", "role": "donor", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": "Alappuzha"},
+        }
+        return users.get(user_id)
+
+    def test_auth_get_routes_return_200_html(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchall.return_value = [
+            {"district_id": 1, "name": "Alappuzha"},
+            {"district_id": 2, "name": "Ernakulam"},
+        ]
+
+        with patch("routers.auth_router.get_conn", return_value=mock_conn):
+            client = TestClient(app)
+
+            login_resp = client.get("/login")
+            self.assertEqual(login_resp.status_code, 200)
+            self.assertIn("text/html", login_resp.headers.get("content-type", ""))
+            self.assertIn("Sign In", login_resp.text)
+            self.assertNotIn("/auth/switch-role", login_resp.text)
+            self.assertNotIn("Official Government Provisioning", login_resp.text)
+            self.assertNotIn("Session expired", login_resp.text)
+
+            expired_resp = client.get("/login?expired=1")
+            self.assertEqual(expired_resp.status_code, 200)
+            self.assertIn("Session expired", expired_resp.text)
+
+            invite_resp = client.get("/auth/accept-invite")
+            self.assertEqual(invite_resp.status_code, 200)
+            self.assertIn("text/html", invite_resp.headers.get("content-type", ""))
+            self.assertIn("Didn't get a code? Ask your administrator to send a new invite.", invite_resp.text)
+            self.assertNotIn("Resend OTP", invite_resp.text)
+            self.assertNotIn("Official Government Provisioning", invite_resp.text)
+            self.assertNotIn("/auth/switch-role", invite_resp.text)
+
+            reg_resp = client.get("/auth/register-donor")
+            self.assertEqual(reg_resp.status_code, 200)
+            self.assertIn("text/html", reg_resp.headers.get("content-type", ""))
+            self.assertIn('id="register-donor-form"', reg_resp.text)
+            self.assertIn('id="verify-otp-form"', reg_resp.text)
+            self.assertIn("Demo mode: your code is ", reg_resp.text)
+            self.assertIn("Alappuzha", reg_resp.text)
+            self.assertNotIn('name="phone"', reg_resp.text)
+
+    def test_login_page_rejects_external_next_and_preserves_safe_local_next(self):
+        client = TestClient(app)
+
+        for bad_next in (
+            "https://evil.com/phish",
+            "http://evil.com",
+            "//evil.com/steal",
+            "/\\evil.com",
+            "javascript:alert(1)",
+        ):
+            resp = client.get("/login", params={"next": bad_next})
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn("evil.com", resp.text)
+            self.assertNotIn("javascript:alert", resp.text)
+            self.assertIn('name="next" value="/"', resp.text)
+
+        safe_resp = client.get("/login", params={"next": "/camps/1?tab=needs"})
+        self.assertEqual(safe_resp.status_code, 200)
+        self.assertIn('name="next" value="/camps/1?tab=needs"', safe_resp.text)
+
+    @patch("deps._resolve_user_from_db", side_effect=_mock_user_resolver.__func__)
+    def test_html_403_and_404_render_error_html_while_json_keeps_json_errors(self, _mock_resolver):
+        client = TestClient(app)
+
+        # Unauthenticated HTML 404 -> error.html
+        html_404 = client.get("/definitely-not-a-real-route", headers={"Accept": "text/html"})
+        self.assertEqual(html_404.status_code, 404)
+        self.assertIn("text/html", html_404.headers.get("content-type", ""))
+        self.assertIn("Error 404", html_404.text)
+        self.assertIn("Page Not Found", html_404.text)
+        self.assertIn("Back to Home", html_404.text)
+
+        # JSON / API 404 -> JSONResponse
+        json_404_default = client.get("/definitely-not-a-real-route")
+        self.assertEqual(json_404_default.status_code, 404)
+        self.assertIn("application/json", json_404_default.headers.get("content-type", ""))
+        self.assertEqual(json_404_default.json()["detail"], "Not Found")
+
+        json_404_format = client.get("/definitely-not-a-real-route?format=json", headers={"Accept": "text/html"})
+        self.assertEqual(json_404_format.status_code, 404)
+        self.assertIn("application/json", json_404_format.headers.get("content-type", ""))
+
+        # Authenticated donor hitting admin route -> HTML 403 error.html
+        client.cookies.set("session_user", self.donor_cookie)
+        html_403 = client.get("/admin/disasters", headers={"Accept": "text/html"})
+        self.assertEqual(html_403.status_code, 403)
+        self.assertIn("text/html", html_403.headers.get("content-type", ""))
+        self.assertIn("Error 403", html_403.text)
+        self.assertIn("Access Denied", html_403.text)
+        self.assertIn('href="/items"', html_403.text)
+
+        # Same 403 with JSON Accept / ?format=json -> JSONResponse
+        json_403 = client.get("/admin/disasters", headers={"Accept": "application/json"})
+        self.assertEqual(json_403.status_code, 403)
+        self.assertIn("application/json", json_403.headers.get("content-type", ""))
+        self.assertIn("detail", json_403.json())
+
+        json_403_format = client.get("/admin/disasters?format=json", headers={"Accept": "text/html"})
+        self.assertEqual(json_403_format.status_code, 403)
+        self.assertIn("application/json", json_403_format.headers.get("content-type", ""))
+
+    @patch("deps._resolve_user_from_db", side_effect=_mock_user_resolver.__func__)
+    def test_base_shell_emergency_button_for_camp_officer_only_and_items_renders(self, _mock_resolver):
+        client = TestClient(app)
+
+        # Public /items renders cleanly without user in context
+        items_resp = client.get("/items")
+        self.assertEqual(items_resp.status_code, 200)
+        self.assertIn("text/html", items_resp.headers.get("content-type", ""))
+        self.assertNotIn("/requests/new?emergency=1", items_resp.text)
+
+        # camp_officer sees Emergency button
+        client.cookies.set("session_user", self.officer_cookie)
+        officer_page = client.get("/definitely-not-a-real-route", headers={"Accept": "text/html"})
+        self.assertEqual(officer_page.status_code, 404)
+        self.assertIn("/requests/new?emergency=1", officer_page.text)
+
+        # admin, hub_coordinator, and donor do NOT see Emergency button
+        for cookie in (self.admin_cookie, self.hub_cookie, self.donor_cookie):
+            client.cookies.set("session_user", cookie)
+            resp = client.get("/definitely-not-a-real-route", headers={"Accept": "text/html"})
+            self.assertEqual(resp.status_code, 404)
+            self.assertNotIn("/requests/new?emergency=1", resp.text)
+
+
 if __name__ == "__main__":
     unittest.main()
 

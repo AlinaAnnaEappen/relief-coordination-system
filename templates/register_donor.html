@@ -1,0 +1,372 @@
+{% extends "base.html" %}
+
+{% block title %}Donor Sign Up — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="max-w-md mx-auto my-4 sm:my-10">
+  <div class="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8">
+    <div class="mb-5">
+      <h1 class="text-2xl font-bold text-slate-900">Donor Sign Up</h1>
+      <p class="text-sm text-slate-600 mt-1">
+        Create a donor account in two quick steps to pledge relief supplies.
+      </p>
+    </div>
+
+    {# Step Indicator #}
+    <div class="grid grid-cols-2 gap-2 mb-6 text-xs font-semibold">
+      <div id="step-pill-1" class="px-3 py-2 rounded-xl text-center bg-sky-50 text-sky-800 border border-sky-200">
+        1. Your Details
+      </div>
+      <div id="step-pill-2" class="px-3 py-2 rounded-xl text-center bg-slate-100 text-slate-500 border border-slate-200">
+        2. Verify Code
+      </div>
+    </div>
+
+    <div id="donor-error"
+         class="hidden mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+         role="alert"></div>
+
+    {# ── Step 1: Register Donor ───────────────────────────────────────── #}
+    <form id="register-donor-form" method="post" action="/auth/register-donor" class="space-y-4" novalidate>
+      <div>
+        <label for="full-name" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Full Name
+        </label>
+        <input type="text"
+               id="full-name"
+               name="full_name"
+               required
+               minlength="2"
+               autocomplete="name"
+               placeholder="Enter your full name"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <div>
+        <label for="donor-username" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Username
+        </label>
+        <input type="text"
+               id="donor-username"
+               name="username"
+               required
+               minlength="3"
+               autocomplete="username"
+               placeholder="Choose a username (min 3 characters)"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <div>
+        <label for="donor-email" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Email {% if smtp_enabled %}<span class="text-red-600">*</span>{% else %}<span class="text-xs font-normal text-slate-500">(optional)</span>{% endif %}
+        </label>
+        <input type="email"
+               id="donor-email"
+               name="email"
+               {% if smtp_enabled %}required{% endif %}
+               autocomplete="email"
+               placeholder="you@example.com"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <div>
+        <label for="district-id" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          District <span class="text-xs font-normal text-slate-500">(optional)</span>
+        </label>
+        <select id="district-id"
+                name="district_id"
+                class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+          <option value="">Select your district (optional)</option>
+          {% for d in districts %}
+            <option value="{{ d.district_id }}">{{ d.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div>
+        <label for="donor-password" class="block text-sm font-semibold text-slate-800 mb-1.5">
+          Password
+        </label>
+        <input type="password"
+               id="donor-password"
+               name="password"
+               required
+               minlength="4"
+               autocomplete="new-password"
+               placeholder="At least 4 characters"
+               class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+      </div>
+
+      <button type="submit"
+              id="register-submit"
+              class="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm sm:text-base font-semibold transition">
+        Continue &amp; Get 6-Digit Code
+      </button>
+    </form>
+
+    {# ── Step 2: Verify OTP ───────────────────────────────────────────── #}
+    <div id="verify-step" class="hidden space-y-4">
+      <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+        Verifying account for <strong id="verify-username-label" class="text-slate-900"></strong>
+      </div>
+
+      <div id="demo-otp-banner"
+           class="hidden rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900"
+           role="status"></div>
+
+      <p id="smtp-otp-note" class="hidden text-sm text-slate-600">
+        We sent a 6-digit verification code to your email. It expires in {{ otp_expiry_minutes | default(15) }} minutes.
+      </p>
+
+      <form id="verify-otp-form" method="post" action="/auth/verify-otp" class="space-y-4" novalidate>
+        <div>
+          <label for="donor-otp-code" class="block text-sm font-semibold text-slate-800 mb-1.5">
+            6-Digit Verification Code
+          </label>
+          <input type="text"
+                 id="donor-otp-code"
+                 name="otp_code"
+                 required
+                 inputmode="numeric"
+                 pattern="[0-9]{6}"
+                 maxlength="6"
+                 autocomplete="one-time-code"
+                 placeholder="123456"
+                 class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base tracking-widest font-mono focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
+        </div>
+
+        <button type="submit"
+                id="verify-submit"
+                class="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm sm:text-base font-semibold transition">
+          Verify &amp; Activate Account
+        </button>
+      </form>
+    </div>
+
+    {# ── Verified Success Card ────────────────────────────────────────── #}
+    <div id="donor-success"
+         class="hidden rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 space-y-3"
+         role="status">
+      <p id="donor-success-text" class="font-semibold"></p>
+      <a href="/login"
+         class="inline-flex items-center justify-center w-full min-h-[44px] px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-semibold transition">
+        Sign In Now
+      </a>
+    </div>
+
+    <div class="mt-6 pt-4 border-t border-slate-200 text-sm text-center">
+      <a href="/login" class="inline-flex items-center justify-center min-h-[44px] text-sky-700 hover:text-sky-800 font-semibold">
+        Already have an account? Sign In
+      </a>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    function friendlyDonorError(status, detail) {
+      const msg = (detail || "").toLowerCase();
+      if (status === 401) {
+        return "You are not authorized for this action. Please try signing in.";
+      }
+      if (status === 403) {
+        return "You do not have permission to perform that action.";
+      }
+      if (status === 409) {
+        return "That username is already registered. Please choose a different username.";
+      }
+      if (status === 429) {
+        return "Too many wrong code attempts — this verification code is locked. Please register with a new username.";
+      }
+      if (msg.includes("expired")) {
+        return "This 6-digit code has expired. Please register again with a new username.";
+      }
+      if (msg.includes("invalid otp")) {
+        return "That 6-digit code doesn't match. Please check the digits and try again.";
+      }
+      if (msg.includes("no active otp")) {
+        return "No active verification code was found for this account.";
+      }
+      if (msg.includes("email is required")) {
+        return "Please enter a valid email address so we can send your verification code.";
+      }
+      if (msg.includes("at least 3")) {
+        return "Username must be at least 3 characters long.";
+      }
+      if (msg.includes("at least 4")) {
+        return "Password must be at least 4 characters long.";
+      }
+      if (msg.includes("at least 2")) {
+        return "Full name must be at least 2 characters long.";
+      }
+      return detail || "Something went wrong. Please check your details and try again.";
+    }
+
+    const regForm = document.getElementById("register-donor-form");
+    const verifyStep = document.getElementById("verify-step");
+    const verifyForm = document.getElementById("verify-otp-form");
+    const errBox = document.getElementById("donor-error");
+    const demoBanner = document.getElementById("demo-otp-banner");
+    const smtpNote = document.getElementById("smtp-otp-note");
+    const successBox = document.getElementById("donor-success");
+    const successText = document.getElementById("donor-success-text");
+    const stepPill1 = document.getElementById("step-pill-1");
+    const stepPill2 = document.getElementById("step-pill-2");
+    const regBtn = document.getElementById("register-submit");
+    const verifyBtn = document.getElementById("verify-submit");
+
+    let registeredUsername = "";
+
+    function showError(text) {
+      errBox.textContent = text;
+      errBox.classList.remove("hidden");
+    }
+
+    function clearError() {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    regForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      clearError();
+
+      const fullName = document.getElementById("full-name").value.trim();
+      const username = document.getElementById("donor-username").value.trim();
+      const email = document.getElementById("donor-email").value.trim();
+      const districtVal = document.getElementById("district-id").value;
+      const password = document.getElementById("donor-password").value;
+
+      if (fullName.length < 2) {
+        showError("Please enter your full name (at least 2 characters).");
+        return;
+      }
+      if (username.length < 3) {
+        showError("Username must be at least 3 characters long.");
+        return;
+      }
+      if (password.length < 4) {
+        showError("Password must be at least 4 characters long.");
+        return;
+      }
+
+      const payload = {
+        full_name: fullName,
+        username: username,
+        password: password,
+      };
+      if (email) {
+        payload.email = email;
+      }
+      if (districtVal) {
+        payload.district_id = Number(districtVal);
+      }
+
+      regBtn.disabled = true;
+      regBtn.textContent = "Creating account...";
+
+      try {
+        const res = await fetch("/auth/register-donor", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+          },
+          body: JSON.stringify(payload),
+        });
+
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_err) {
+          data = {};
+        }
+
+        if (!res.ok) {
+          showError(friendlyDonorError(res.status, data.detail));
+          return;
+        }
+
+        registeredUsername = (data.user && data.user.username) ? data.user.username : username;
+        document.getElementById("verify-username-label").textContent = registeredUsername;
+
+        if (data.otp) {
+          demoBanner.textContent = "Demo mode: your code is " + String(data.otp);
+          demoBanner.classList.remove("hidden");
+          smtpNote.classList.add("hidden");
+        } else {
+          demoBanner.textContent = "";
+          demoBanner.classList.add("hidden");
+          smtpNote.classList.remove("hidden");
+        }
+
+        regForm.classList.add("hidden");
+        verifyStep.classList.remove("hidden");
+        stepPill1.className = "px-3 py-2 rounded-xl text-center bg-emerald-50 text-emerald-800 border border-emerald-200";
+        stepPill2.className = "px-3 py-2 rounded-xl text-center bg-sky-50 text-sky-800 border border-sky-200";
+        document.getElementById("donor-otp-code").focus();
+      } catch (_err) {
+        showError("Unable to reach the server. Please check your connection and try again.");
+      } finally {
+        regBtn.disabled = false;
+        regBtn.textContent = "Continue & Get 6-Digit Code";
+      }
+    });
+
+    verifyForm.addEventListener("submit", async function (e) {
+      e.preventDefault();
+      clearError();
+
+      const otpCode = document.getElementById("donor-otp-code").value.trim();
+      if (!/^\d{6}$/.test(otpCode)) {
+        showError("Please enter the 6-digit numeric verification code.");
+        return;
+      }
+
+      verifyBtn.disabled = true;
+      verifyBtn.textContent = "Verifying...";
+
+      try {
+        const res = await fetch("/auth/verify-otp", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+          },
+          body: JSON.stringify({
+            username: registeredUsername,
+            otp_code: otpCode,
+            purpose: "donor_register",
+          }),
+        });
+
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_err) {
+          data = {};
+        }
+
+        if (!res.ok) {
+          showError(friendlyDonorError(res.status, data.detail));
+          return;
+        }
+
+        verifyStep.classList.add("hidden");
+        stepPill2.className = "px-3 py-2 rounded-xl text-center bg-emerald-50 text-emerald-800 border border-emerald-200";
+        successText.textContent = "Your donor account (" + registeredUsername + ") is verified and active. You can now sign in.";
+        successBox.classList.remove("hidden");
+      } catch (_err) {
+        showError("Unable to reach the server. Please check your connection and try again.");
+      } finally {
+        verifyBtn.disabled = false;
+        verifyBtn.textContent = "Verify & Activate Account";
+      }
+    });
+  })();
+</script>
+{% endblock %}
