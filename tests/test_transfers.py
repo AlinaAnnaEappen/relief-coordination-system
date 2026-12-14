@@ -557,6 +557,64 @@ class TestTransferLifecycleMocked(unittest.TestCase):
         stock_sql = str(cur.execute.call_args_list[2].args[0])
         self.assertIn("expired_per_hub_item", stock_sql)
         self.assertIn("expiry_date < CURRENT_DATE", stock_sql)
+        self.assertIn("eligible_per_hub_item", stock_sql)
+        self.assertIn("LEAST(", stock_sql)
+
+    def test_approve_and_cancel_final_update_rowcount_zero_returns_409_no_commit(self):
+        # approve_transfer: force cur.rowcount = 0 on the final UPDATE hub_transfers
+        conn_app, cur_app = self._mock_conn(
+            fetchone_seq=[
+                self._sample_transfer(status="suggested", from_hub_id=1, to_hub_id=2, item_id=5, qty=25),
+                {"qty_available": 80},
+                self._sample_transfer(status="approved", approved_by=1),
+            ],
+            fetchall_seq=[
+                [{"batch_id": 101, "donation_id": 5, "expiry_date": None, "qty_remaining": 25}]
+            ],
+        )
+
+        def _app_execute(sql, params=None):
+            cur_app.rowcount = 0 if "UPDATE hub_transfers" in str(sql) else 1
+
+        cur_app.execute.side_effect = _app_execute
+
+        with self.assertRaises(TransferError) as ctx_app:
+            approve_transfer(conn_app, transfer_id=10, user_id=1, actor_role="admin")
+        self.assertEqual(ctx_app.exception.code, 409)
+        conn_app.commit.assert_not_called()
+        conn_app.rollback.assert_called_once()
+
+        app_update_sql = [
+            str(c.args[0]) for c in cur_app.execute.call_args_list if "UPDATE hub_transfers" in str(c.args[0])
+        ]
+        self.assertEqual(len(app_update_sql), 1)
+        self.assertIn("AND status = 'suggested'", app_update_sql[0])
+
+        # cancel_transfer: force cur.rowcount = 0 on the final UPDATE hub_transfers
+        conn_can, cur_can = self._mock_conn(
+            fetchone_seq=[
+                self._sample_transfer(status="suggested"),
+                self._sample_transfer(status="cancelled"),
+            ],
+        )
+
+        def _can_execute(sql, params=None):
+            cur_can.rowcount = 0 if "UPDATE hub_transfers" in str(sql) else 1
+
+        cur_can.execute.side_effect = _can_execute
+
+        with self.assertRaises(TransferError) as ctx_can:
+            cancel_transfer(conn_can, transfer_id=10, user_id=1, actor_role="admin")
+        self.assertEqual(ctx_can.exception.code, 409)
+        conn_can.commit.assert_not_called()
+        conn_can.rollback.assert_called_once()
+
+        can_update_calls = [
+            c for c in cur_can.execute.call_args_list if "UPDATE hub_transfers" in str(c.args[0])
+        ]
+        self.assertEqual(len(can_update_calls), 1)
+        self.assertIn("AND status = %s", str(can_update_calls[0].args[0]))
+        self.assertEqual(can_update_calls[0].args[1], (10, "suggested"))
 
 
 @unittest.skipUnless(_db_available(), "Phase 2 database schema not applied or PostgreSQL not reachable")
@@ -976,6 +1034,217 @@ class TestTransferEnginePostgres(unittest.TestCase):
             with self.assertRaises(TransferError) as ctx_cancel_twice:
                 cancel_transfer(test_conn, transfer_id=transfer_id, user_id=user_id, actor_role="admin")
             self.assertEqual(ctx_cancel_twice.exception.code, 409)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def _create_isolated_two_hub_context(self, cur, label: str):
+        cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+        dist_row = cur.fetchone()
+        if not dist_row:
+            self.skipTest("No districts seeded; reference data required for live transfer test")
+        district_id = int(dist_row[0])
+
+        cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 1;")
+        item_row = cur.fetchone()
+        if not item_row:
+            self.skipTest("No active items seeded; reference data required for live transfer test")
+        item_id = int(item_row[0])
+
+        cur.execute("SELECT user_id FROM users ORDER BY user_id LIMIT 1;")
+        u_row = cur.fetchone()
+        if not u_row:
+            self.skipTest("No users seeded; reference data required for live transfer test")
+        user_id = int(u_row[0])
+
+        cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+
+        tag = uuid.uuid4().hex[:8]
+        cur.execute(
+            "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'test', 'active') RETURNING disaster_id;",
+            (f"{label} Disaster {tag}",),
+        )
+        disaster_id = int(cur.fetchone()[0])
+
+        cur.execute(
+            "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.498100, 76.338800, TRUE) RETURNING office_id;",
+            (f"{label} Depot A {tag}", district_id),
+        )
+        office_a = int(cur.fetchone()[0])
+        cur.execute(
+            "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.591600, 76.522200, TRUE) RETURNING office_id;",
+            (f"{label} Depot B {tag}", district_id),
+        )
+        office_b = int(cur.fetchone()[0])
+
+        cur.execute(
+            "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+            (disaster_id, office_a),
+        )
+        hub_a = int(cur.fetchone()[0])
+        cur.execute(
+            "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+            (disaster_id, office_b),
+        )
+        hub_b = int(cur.fetchone()[0])
+
+        return {
+            "district_id": district_id,
+            "item_id": item_id,
+            "user_id": user_id,
+            "disaster_id": disaster_id,
+            "hub_a": hub_a,
+            "hub_b": hub_b,
+        }
+
+    def test_two_approve_calls_same_connection_second_409_single_deduction(self):
+        real_conn = get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                ctx = self._create_isolated_two_hub_context(cur, "DoubleApprove")
+                disaster_id = ctx["disaster_id"]
+                hub_a = ctx["hub_a"]
+                hub_b = ctx["hub_b"]
+                item_id = ctx["item_id"]
+                user_id = ctx["user_id"]
+
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 30);",
+                    (hub_a, item_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
+                    VALUES (%s, %s, NULL, 30, CURRENT_DATE + 30)
+                    RETURNING batch_id;
+                    """,
+                    (hub_a, item_id),
+                )
+                batch_id = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    INSERT INTO hub_transfers (disaster_id, from_hub_id, to_hub_id, item_id, qty, status)
+                    VALUES (%s, %s, %s, %s, 20, 'suggested')
+                    RETURNING transfer_id;
+                    """,
+                    (disaster_id, hub_a, hub_b, item_id),
+                )
+                transfer_id = int(cur.fetchone()[0])
+
+            test_conn = _SavepointTestConn(real_conn)
+            first = approve_transfer(
+                test_conn,
+                transfer_id=transfer_id,
+                user_id=user_id,
+                actor_role="admin",
+                disaster_id=disaster_id,
+            )
+            self.assertEqual(first["status"], "approved")
+
+            with self.assertRaises(TransferError) as ctx_second:
+                approve_transfer(
+                    test_conn,
+                    transfer_id=transfer_id,
+                    user_id=user_id,
+                    actor_role="admin",
+                    disaster_id=disaster_id,
+                )
+            self.assertEqual(ctx_second.exception.code, 409)
+
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT qty_available FROM stock WHERE hub_id = %s AND item_id = %s;", (hub_a, item_id))
+                self.assertEqual(int(cur.fetchone()[0]), 10)
+                cur.execute("SELECT qty_remaining FROM stock_batches WHERE batch_id = %s;", (batch_id,))
+                self.assertEqual(int(cur.fetchone()[0]), 10)
+                cur.execute("SELECT COUNT(*), COALESCE(SUM(qty), 0) FROM hub_transfer_batches WHERE transfer_id = %s;", (transfer_id,))
+                htb_count, htb_sum = cur.fetchone()
+                self.assertEqual(int(htb_count), 1)
+                self.assertEqual(int(htb_sum), 20)
+                cur.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(change_qty), 0) FROM stock_movements WHERE transfer_id = %s AND reason = 'transfer_reserve';",
+                    (transfer_id,),
+                )
+                mv_count, mv_sum = cur.fetchone()
+                self.assertEqual(int(mv_count), 1)
+                self.assertEqual(int(mv_sum), -20)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_suggest_transfers_ignores_unbatched_stock_and_caps_by_eligible_batches(self):
+        real_conn = get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                ctx = self._create_isolated_two_hub_context(cur, "UnbatchedSuggest")
+                disaster_id = ctx["disaster_id"]
+                district_id = ctx["district_id"]
+                hub_a = ctx["hub_a"]
+                hub_b = ctx["hub_b"]
+                item_id = ctx["item_id"]
+                user_id = ctx["user_id"]
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES (%s, %s, 9.592000, 76.523000, 200) RETURNING camp_id;",
+                    (f"Unbatched Suggest Camp {uuid.uuid4().hex[:6]}", district_id),
+                )
+                camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 100);",
+                    (disaster_id, camp_id),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, camp_id, hub_b),
+                )
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, camp_id, user_id),
+                )
+                req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 40, 0, 'approved');",
+                    (req_id, item_id),
+                )
+
+                # hub_a has qty_available = 50 with NO stock_batches rows at all
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 50);",
+                    (hub_a, item_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 0);",
+                    (hub_b, item_id),
+                )
+
+            test_conn = _SavepointTestConn(real_conn)
+            created_none = suggest_transfers(test_conn, disaster_id=disaster_id)
+            self.assertEqual(created_none, [])
+
+            # Add 10 expired + 15 eligible batch units -> usable is LEAST(50 - 10, 15) = 15
+            with real_conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 10, CURRENT_DATE - 1);",
+                    (hub_a, item_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 15, CURRENT_DATE + 15);",
+                    (hub_a, item_id),
+                )
+
+            created_capped = suggest_transfers(test_conn, disaster_id=disaster_id)
+            self.assertEqual(len(created_capped), 1)
+            self.assertEqual(created_capped[0]["from_hub_id"], hub_a)
+            self.assertEqual(created_capped[0]["to_hub_id"], hub_b)
+            self.assertEqual(created_capped[0]["qty"], 15)
+
+            approved = approve_transfer(
+                test_conn,
+                transfer_id=int(created_capped[0]["transfer_id"]),
+                user_id=user_id,
+                actor_role="admin",
+                disaster_id=disaster_id,
+            )
+            self.assertEqual(approved["status"], "approved")
         finally:
             real_conn.rollback()
             real_conn.close()
