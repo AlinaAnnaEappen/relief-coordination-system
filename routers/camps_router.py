@@ -7,6 +7,7 @@ incoming supply tracking, and direct camp donation confirmation.
 """
 
 import json
+import math
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
@@ -26,6 +27,13 @@ from engines.assessment_engine import (
 )
 
 MAX_OPENING_CHECKLIST_BYTES = 20 * 1024  # 20 KB size cap for opening_checklist_json
+DEFAULT_PAGE_SIZE = 50
+MAX_PAGE_SIZE = 50
+
+
+def _escape_like(term: str) -> str:
+    """Escape LIKE/ILIKE wildcards so % and _ in search queries match literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 router = APIRouter()
 
@@ -499,39 +507,80 @@ def _validate_and_save_camp_update(
 async def list_camps(
     request: Request,
     status_filter: Optional[str] = Query(None, alias="status"),
+    district: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    page: int = Query(1),
+    per_page: int = Query(DEFAULT_PAGE_SIZE),
     format: Optional[str] = Query(None),
     user: dict = Depends(require_role("admin", "camp_officer")),
 ):
     """
     List permanent Kerala shelters alongside their active-disaster operational status.
-    - Admin sees all 6,377 master shelters (or filter ?status=open).
-    - Camp officer sees only their assigned camp in the active disaster.
+    - Legacy ?format=json with no pagination/filter controls preserves the bare full list
+      expected by existing normalization checks.
+    - Otherwise applies open-default (admin), explicit/optional filters, and pagination.
+    - Camp officer sees only their assigned camp in the active disaster (status filter only if passed).
     """
     role = user.get("role")
     user_camp_id = user.get("camp_id")
+
+    is_json_fmt = bool(format and format.strip().lower() == "json")
+    has_query_controls = any(
+        param in request.query_params
+        for param in ("page", "per_page", "status", "district", "q")
+    )
+    legacy_bare_json = is_json_fmt and not has_query_controls
+
+    page = max(1, page)
+    per_page = max(1, min(MAX_PAGE_SIZE, per_page))
+    district_clean = district.strip() if district and district.strip() else ""
+    q_clean = q.strip() if q and q.strip() else ""
+
+    raw_status = status_filter.strip().lower() if status_filter and status_filter.strip() else ""
+    if legacy_bare_json:
+        effective_status = raw_status
+    elif role == "camp_officer":
+        # Camp officer always sees their own camp unless a status filter is explicitly passed.
+        effective_status = raw_status if raw_status and raw_status != "all" else ""
+    else:
+        effective_status = raw_status or "open"
+
+    if effective_status == "active":
+        effective_status = "open"
+
+    total_count = 0
+    camps: list[dict] = []
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             disaster_id = _resolve_disaster_id(user, cur)
-            params: list = [disaster_id]
-            where_parts = []
+            where_parts: list[str] = []
+            where_params: list[Any] = []
 
             if role == "camp_officer":
                 if not user_camp_id:
-                    camps = []
+                    where_parts.append("1 = 0")
                 else:
                     where_parts.append("c.camp_id = %s")
-                    params.append(user_camp_id)
-            if status_filter and status_filter.strip().lower() in ("open", "active"):
+                    where_params.append(int(user_camp_id))
+
+            if effective_status == "open":
                 where_parts.append("dc.status = 'open'")
-            elif status_filter and status_filter.strip().lower() == "closed":
+            elif effective_status == "closed":
                 where_parts.append("(dc.status = 'closed' OR dc.status IS NULL)")
 
-            if role == "camp_officer" and not user_camp_id:
-                camps = []
-            else:
-                where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+            if district_clean:
+                where_parts.append("LOWER(d.name) = LOWER(%s)")
+                where_params.append(district_clean)
+
+            if q_clean:
+                where_parts.append("c.name ILIKE %s ESCAPE '\\'")
+                where_params.append(f"%{_escape_like(q_clean)}%")
+
+            where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+
+            if legacy_bare_json:
                 cur.execute(
                     f"""
                     SELECT c.camp_id, c.name, d.name AS district,
@@ -556,19 +605,91 @@ async def list_camps(
                     {where_sql}
                     ORDER BY c.camp_id ASC;
                     """,
-                    tuple([disaster_id, disaster_id] + params[1:]),
+                    tuple([disaster_id, disaster_id] + where_params),
+                )
+                camps = cur.fetchall()
+            else:
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) AS total_count
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    LEFT JOIN disaster_camps dc ON c.camp_id = dc.camp_id AND dc.disaster_id = %s
+                    {where_sql};
+                    """,
+                    tuple([disaster_id] + where_params),
+                )
+                count_row = cur.fetchone()
+                total_count = int((count_row or {}).get("total_count", 0)) if isinstance(count_row, dict) else int(count_row[0] if count_row else 0)
+                offset = (page - 1) * per_page
+
+                cur.execute(
+                    f"""
+                    SELECT c.camp_id, c.name, d.name AS district,
+                           c.lsg, c.village, c.camp_type, c.disabled_friendly,
+                           c.address, c.latitude, c.longitude, c.capacity,
+                           COALESCE(dc.occupancy, 0) AS occupancy,
+                           COALESCE(dc.children_count, 0) AS children_count,
+                           COALESCE(dc.elderly_count, 0) AS elderly_count,
+                           COALESCE(dc.pregnant_count, 0) AS pregnant_count,
+                           COALESCE(dc.disabled_count, 0) AS disabled_count,
+                           COALESCE(dc.damage_level, 1) AS damage_level,
+                           COALESCE(dc.access_difficulty, 1) AS access_difficulty,
+                           COALESCE(dc.status, 'standby') AS disaster_status,
+                           CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
+                           dc.last_supply_at, c.created_at, COALESCE(dc.updated_at, c.updated_at) AS updated_at,
+                           cha.hub_id AS assigned_hub_id
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    LEFT JOIN disaster_camps dc ON c.camp_id = dc.camp_id AND dc.disaster_id = %s
+                    LEFT JOIN camp_hub_assignments cha
+                      ON c.camp_id = cha.camp_id AND cha.disaster_id = %s AND cha.assigned_to IS NULL
+                    {where_sql}
+                    ORDER BY c.camp_id ASC
+                    LIMIT %s OFFSET %s;
+                    """,
+                    tuple([disaster_id, disaster_id] + where_params + [per_page, offset]),
                 )
                 camps = cur.fetchall()
     finally:
         conn.close()
 
-    if format and format.lower() == "json":
+    if legacy_bare_json:
         return JSONResponse(content=jsonable_encoder(camps))
+
+    total_pages = max(1, math.ceil(total_count / per_page))
+
+    if is_json_fmt:
+        return JSONResponse(
+            content=jsonable_encoder(
+                {
+                    "total_count": total_count,
+                    "total_pages": total_pages,
+                    "page": page,
+                    "per_page": per_page,
+                    "status": effective_status or "all",
+                    "district": district_clean,
+                    "q": q_clean,
+                    "camps": camps,
+                }
+            )
+        )
 
     return templates.TemplateResponse(
         request=request,
         name="camp_list.html",
-        context={"request": request, "camps": camps, "user": user},
+        context={
+            "request": request,
+            "camps": camps,
+            "user": user,
+            "total_count": total_count,
+            "total_pages": total_pages,
+            "page": page,
+            "per_page": per_page,
+            "selected_status": effective_status or "all",
+            "selected_district": district_clean,
+            "q": q_clean,
+        },
     )
 
 
