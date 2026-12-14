@@ -37,7 +37,13 @@ _REQUEST_STATUSES = ("pending", "partially_allocated", "fulfilled", "cancelled")
 _ALLOCATION_STATUSES = ("planned", "dispatched", "delivered", "cancelled")
 
 
-def _empty_dashboard_payload(target_date_str: str) -> Dict[str, Any]:
+def _empty_dashboard_payload(
+    target_date_str: str,
+    *,
+    district: Optional[str] = None,
+    districts: Optional[List[str]] = None,
+    include_standby: bool = False,
+) -> Dict[str, Any]:
     empty_model = {
         "is_synthetic_trained": False,
         "training_rows": {"synthetic": 0, "real": 0},
@@ -65,6 +71,11 @@ def _empty_dashboard_payload(target_date_str: str) -> Dict[str, Any]:
             "inactive_camps": 0,
             "unlisted_requests": 0,
         },
+        "triage_alerts": {
+            "anomalies": {"count": 0, "items": []},
+            "inactive_camps": {"count": 0, "items": []},
+            "unlisted_requests": {"count": 0, "items": []},
+        },
         "forecast_vs_actual": {
             "disaster_id": 0,
             "target_date": target_date_str,
@@ -82,7 +93,14 @@ def _empty_dashboard_payload(target_date_str: str) -> Dict[str, Any]:
             "type": "FeatureCollection",
             "features": [],
         },
+        "map_links_geojson": {
+            "type": "FeatureCollection",
+            "features": [],
+        },
         "model": dict(empty_model),
+        "district": district,
+        "districts": list(districts or []),
+        "include_standby": bool(include_standby),
     }
 
 
@@ -107,6 +125,33 @@ def _get_val(row: Any, key: str, idx: int, default: Any = None) -> Any:
     return row[idx] if idx < len(row) else default
 
 
+def _district_predicate(
+    district_clean: Optional[str],
+    alias: str = "d",
+) -> tuple[str, tuple[Any, ...]]:
+    if district_clean is None:
+        return ("", ())
+    if district_clean.isdigit():
+        return (f"AND {alias}.district_id = %s", (int(district_clean),))
+    return (f"AND LOWER({alias}.name) = LOWER(%s)", (district_clean,))
+
+
+def _safe_preview_query(cur, sp_name: str, sql: str, params: tuple[Any, ...]) -> List[Any]:
+    """Run a read-only preview SELECT inside a savepoint; return [] on missing column/table."""
+    try:
+        cur.execute(f"SAVEPOINT {sp_name};")
+        cur.execute(sql, params)
+        rows = cur.fetchall() or []
+        cur.execute(f"RELEASE SAVEPOINT {sp_name};")
+        return list(rows)
+    except Exception:
+        try:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+        except Exception:
+            pass
+        return []
+
+
 @router.get("")
 def get_dashboard(
     request: Request,
@@ -114,18 +159,33 @@ def get_dashboard(
     format: Optional[str] = Query(None),
     include_standby: bool = Query(False),
     target_date: Optional[date] = Query(None),
+    district: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("admin")),
 ):
     """
-    Read-only admin dashboard endpoint returning KPIs, triage flags,
-    forecast-vs-actual, and GeoJSON features for the active or specified disaster.
+    Read-only admin dashboard endpoint returning KPIs, triage flags/previews,
+    forecast-vs-actual, and GeoJSON features (plus camp-to-hub link collection)
+    for the active or specified disaster, with optional district filtering.
     """
     resolved_date = target_date or date.today()
-    payload = _empty_dashboard_payload(resolved_date.isoformat())
+    district_clean = district.strip() if district is not None and district.strip() else None
+    dist_pred, dist_params = _district_predicate(district_clean, "d")
+    payload = _empty_dashboard_payload(
+        resolved_date.isoformat(),
+        district=district_clean,
+        include_standby=include_standby,
+    )
 
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT name FROM districts ORDER BY name ASC;")
+            payload["districts"] = [
+                str(_get_val(r, "name", 0, ""))
+                for r in (cur.fetchall() or [])
+                if _get_val(r, "name", 0, None) is not None
+            ]
+
             # 1. Disaster header
             if disaster_id is not None:
                 cur.execute(
@@ -164,18 +224,35 @@ def get_dashboard(
             }
 
             # 2. Open camps, occupancy, needing supply, and 2-day inactivity triage count
-            cur.execute(
-                """
-                SELECT
-                    COUNT(*) AS open_camps,
-                    COALESCE(SUM(occupancy), 0) AS total_occupancy,
-                    COUNT(*) FILTER (WHERE inactive_flagged = TRUE) AS inactive_camps,
-                    COUNT(*) FILTER (WHERE last_supply_at IS NULL) AS camps_needing_supply
-                FROM disaster_camps
-                WHERE disaster_id = %s AND status = 'open';
-                """,
-                (active_did,),
-            )
+            if dist_pred:
+                cur.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS open_camps,
+                        COALESCE(SUM(dc.occupancy), 0) AS total_occupancy,
+                        COUNT(*) FILTER (WHERE dc.inactive_flagged = TRUE) AS inactive_camps,
+                        COUNT(*) FILTER (WHERE dc.last_supply_at IS NULL) AS camps_needing_supply
+                    FROM disaster_camps dc
+                    JOIN camps c ON dc.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE dc.disaster_id = %s AND dc.status = 'open'
+                    {dist_pred};
+                    """,
+                    (active_did, *dist_params),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS open_camps,
+                        COALESCE(SUM(occupancy), 0) AS total_occupancy,
+                        COUNT(*) FILTER (WHERE inactive_flagged = TRUE) AS inactive_camps,
+                        COUNT(*) FILTER (WHERE last_supply_at IS NULL) AS camps_needing_supply
+                    FROM disaster_camps
+                    WHERE disaster_id = %s AND status = 'open';
+                    """,
+                    (active_did,),
+                )
             camp_kpi = cur.fetchone()
             payload["kpis"]["open_camps"] = int(_get_val(camp_kpi, "open_camps", 0, 0) or 0)
             payload["kpis"]["total_occupancy"] = int(_get_val(camp_kpi, "total_occupancy", 1, 0) or 0)
@@ -183,31 +260,62 @@ def get_dashboard(
             payload["kpis"]["camps_needing_supply"] = int(_get_val(camp_kpi, "camps_needing_supply", 3, 0) or 0)
 
             # 3. Active hubs count
-            cur.execute(
-                """
-                SELECT COUNT(*) AS active_hubs
-                FROM disaster_hubs
-                WHERE disaster_id = %s AND status = 'active';
-                """,
-                (active_did,),
-            )
+            if dist_pred:
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) AS active_hubs
+                    FROM disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    JOIN districts d ON o.district_id = d.district_id
+                    WHERE dh.disaster_id = %s AND dh.status = 'active'
+                    {dist_pred};
+                    """,
+                    (active_did, *dist_params),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS active_hubs
+                    FROM disaster_hubs
+                    WHERE disaster_id = %s AND status = 'active';
+                    """,
+                    (active_did,),
+                )
             hub_kpi = cur.fetchone()
             payload["kpis"]["active_hubs"] = int(_get_val(hub_kpi, "active_hubs", 0, 0) or 0)
 
             # 4. Requests breakdown, pending drafts, and anomaly triage count
-            cur.execute(
-                """
-                SELECT
-                    status,
-                    is_draft,
-                    COUNT(*) AS cnt,
-                    COUNT(*) FILTER (WHERE is_anomaly = TRUE AND status <> 'cancelled') AS anomaly_cnt
-                FROM requests
-                WHERE disaster_id = %s
-                GROUP BY status, is_draft;
-                """,
-                (active_did,),
-            )
+            if dist_pred:
+                cur.execute(
+                    f"""
+                    SELECT
+                        r.status,
+                        r.is_draft,
+                        COUNT(*) AS cnt,
+                        COUNT(*) FILTER (WHERE r.is_anomaly = TRUE AND r.status <> 'cancelled') AS anomaly_cnt
+                    FROM requests r
+                    JOIN camps c ON r.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE r.disaster_id = %s
+                    {dist_pred}
+                    GROUP BY r.status, r.is_draft;
+                    """,
+                    (active_did, *dist_params),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT
+                        status,
+                        is_draft,
+                        COUNT(*) AS cnt,
+                        COUNT(*) FILTER (WHERE is_anomaly = TRUE AND status <> 'cancelled') AS anomaly_cnt
+                    FROM requests
+                    WHERE disaster_id = %s
+                    GROUP BY status, is_draft;
+                    """,
+                    (active_did,),
+                )
             req_total = 0
             req_by_status = {s: 0 for s in _REQUEST_STATUSES}
             drafts_pending = 0
@@ -228,16 +336,31 @@ def get_dashboard(
             payload["triage"]["anomalies"] = anomalies_count
 
             # 5. Allocations breakdown
-            cur.execute(
-                """
-                SELECT a.status, COUNT(*) AS cnt
-                FROM allocations a
-                JOIN allocation_runs ar ON a.run_id = ar.run_id
-                WHERE ar.disaster_id = %s
-                GROUP BY a.status;
-                """,
-                (active_did,),
-            )
+            if dist_pred:
+                cur.execute(
+                    f"""
+                    SELECT a.status, COUNT(*) AS cnt
+                    FROM allocations a
+                    JOIN allocation_runs ar ON a.run_id = ar.run_id
+                    JOIN camps c ON a.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE ar.disaster_id = %s
+                    {dist_pred}
+                    GROUP BY a.status;
+                    """,
+                    (active_did, *dist_params),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT a.status, COUNT(*) AS cnt
+                    FROM allocations a
+                    JOIN allocation_runs ar ON a.run_id = ar.run_id
+                    WHERE ar.disaster_id = %s
+                    GROUP BY a.status;
+                    """,
+                    (active_did,),
+                )
             alloc_total = 0
             alloc_by_status = {s: 0 for s in _ALLOCATION_STATUSES}
             for arow in cur.fetchall():
@@ -252,21 +375,103 @@ def get_dashboard(
             }
 
             # 6. Pending unlisted item requests awaiting admin review
-            cur.execute(
-                """
-                SELECT COUNT(*) AS cnt
-                FROM unlisted_item_requests
-                WHERE disaster_id = %s AND status = 'pending';
-                """,
-                (active_did,),
-            )
+            if dist_pred:
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt
+                    FROM unlisted_item_requests u
+                    JOIN camps c ON u.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE u.disaster_id = %s AND u.status = 'pending'
+                    {dist_pred};
+                    """,
+                    (active_did, *dist_params),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM unlisted_item_requests
+                    WHERE disaster_id = %s AND status = 'pending';
+                    """,
+                    (active_did,),
+                )
             unlisted_row = cur.fetchone()
             payload["triage"]["unlisted_requests"] = int(_get_val(unlisted_row, "cnt", 0, 0) or 0)
+
+            # 6b. Structured triage_alerts (counts + short preview lists, graceful on missing cols)
+            anom_rows = _safe_preview_query(
+                cur,
+                "dash_triage_anom",
+                f"""
+                SELECT r.request_id, r.camp_id, c.name AS camp_name, d.name AS district,
+                       r.status, r.anomaly_reason, r.created_at
+                FROM districts d
+                JOIN camps c ON c.district_id = d.district_id
+                JOIN requests r ON r.camp_id = c.camp_id
+                WHERE r.disaster_id = %s
+                  AND r.is_anomaly = TRUE
+                  AND r.status <> 'cancelled'
+                {dist_pred}
+                ORDER BY r.created_at DESC, r.request_id DESC
+                LIMIT 10;
+                """,
+                (active_did, *dist_params),
+            )
+            inact_rows = _safe_preview_query(
+                cur,
+                "dash_triage_inact",
+                f"""
+                SELECT dc.camp_id, c.name AS camp_name, d.name AS district,
+                       dc.occupancy, dc.updated_at
+                FROM districts d
+                JOIN camps c ON c.district_id = d.district_id
+                JOIN disaster_camps dc ON dc.camp_id = c.camp_id
+                WHERE dc.disaster_id = %s
+                  AND dc.status = 'open'
+                  AND dc.inactive_flagged = TRUE
+                {dist_pred}
+                ORDER BY dc.updated_at ASC NULLS FIRST, dc.camp_id ASC
+                LIMIT 10;
+                """,
+                (active_did, *dist_params),
+            )
+            unlist_rows = _safe_preview_query(
+                cur,
+                "dash_triage_unlisted",
+                f"""
+                SELECT uir.unlisted_id, uir.camp_id, c.name AS camp_name, d.name AS district,
+                       uir.item_name, uir.unit, uir.qty, uir.reason, uir.created_at
+                FROM districts d
+                JOIN camps c ON c.district_id = d.district_id
+                JOIN unlisted_item_requests uir ON uir.camp_id = c.camp_id
+                WHERE uir.disaster_id = %s
+                  AND uir.status = 'pending'
+                {dist_pred}
+                ORDER BY uir.created_at ASC, uir.unlisted_id ASC
+                LIMIT 10;
+                """,
+                (active_did, *dist_params),
+            )
+            payload["triage_alerts"] = {
+                "anomalies": {
+                    "count": payload["triage"]["anomalies"],
+                    "items": [dict(r) for r in anom_rows],
+                },
+                "inactive_camps": {
+                    "count": payload["triage"]["inactive_camps"],
+                    "items": [dict(r) for r in inact_rows],
+                },
+                "unlisted_requests": {
+                    "count": payload["triage"]["unlisted_requests"],
+                    "items": [dict(r) for r in unlist_rows],
+                },
+            }
 
             # 7. GeoJSON Camps (OPEN by default; optional standby toggle)
             if include_standby:
                 cur.execute(
-                    """
+                    f"""
                     SELECT c.camp_id, c.name, d.name AS district,
                            c.latitude, c.longitude,
                            COALESCE(dc.occupancy, 0) AS occupancy,
@@ -278,13 +483,14 @@ def get_dashboard(
                     LEFT JOIN disaster_camps dc
                         ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
                     WHERE c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                    {dist_pred}
                     ORDER BY c.camp_id ASC;
                     """,
-                    (active_did,),
+                    (active_did, *dist_params),
                 )
             else:
                 cur.execute(
-                    """
+                    f"""
                     SELECT c.camp_id, c.name, d.name AS district,
                            c.latitude, c.longitude,
                            dc.occupancy, dc.damage_level, dc.status,
@@ -296,16 +502,17 @@ def get_dashboard(
                       AND dc.status = 'open'
                       AND c.latitude IS NOT NULL
                       AND c.longitude IS NOT NULL
+                    {dist_pred}
                     ORDER BY c.camp_id ASC;
                     """,
-                    (active_did,),
+                    (active_did, *dist_params),
                 )
             camp_geo_rows = cur.fetchall()
 
             # 8. GeoJSON Hubs (ACTIVE by default; optional standby toggle)
             if include_standby:
                 cur.execute(
-                    """
+                    f"""
                     SELECT COALESCE(dh.hub_id, o.office_id) AS hub_id,
                            o.name, d.name AS district,
                            o.latitude, o.longitude,
@@ -318,13 +525,14 @@ def get_dashboard(
                     WHERE o.active = TRUE
                       AND o.latitude IS NOT NULL
                       AND o.longitude IS NOT NULL
+                    {dist_pred}
                     ORDER BY o.office_id ASC;
                     """,
-                    (active_did,),
+                    (active_did, *dist_params),
                 )
             else:
                 cur.execute(
-                    """
+                    f"""
                     SELECT dh.hub_id, o.name, d.name AS district,
                            o.latitude, o.longitude, dh.status,
                            FALSE AS is_standby
@@ -335,11 +543,82 @@ def get_dashboard(
                       AND dh.status = 'active'
                       AND o.latitude IS NOT NULL
                       AND o.longitude IS NOT NULL
+                    {dist_pred}
                     ORDER BY dh.hub_id ASC;
                     """,
-                    (active_did,),
+                    (active_did, *dist_params),
                 )
             hub_geo_rows = cur.fetchall()
+
+            # 8b. Camp-to-Hub LineString links FeatureCollection (open+active by default)
+            link_standby_clause = "" if include_standby else "AND dc.status = 'open' AND dh.status = 'active'"
+            link_rows = _safe_preview_query(
+                cur,
+                "dash_map_links",
+                f"""
+                SELECT cha.camp_id, cha.hub_id,
+                       c.name AS camp_name, o.name AS hub_name, d.name AS district,
+                       c.latitude AS camp_lat, c.longitude AS camp_lon,
+                       o.latitude AS hub_lat, o.longitude AS hub_lon,
+                       COALESCE(dc.status, 'standby') AS camp_status,
+                       COALESCE(dh.status, 'standby') AS hub_status
+                FROM camp_hub_assignments cha
+                JOIN camps c ON cha.camp_id = c.camp_id
+                JOIN districts d ON c.district_id = d.district_id
+                JOIN disaster_hubs dh ON cha.hub_id = dh.hub_id AND dh.disaster_id = cha.disaster_id
+                JOIN offices o ON dh.office_id = o.office_id
+                LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = cha.disaster_id
+                WHERE cha.disaster_id = %s
+                  AND cha.assigned_to IS NULL
+                  AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                  AND o.latitude IS NOT NULL AND o.longitude IS NOT NULL
+                  {link_standby_clause}
+                  {dist_pred}
+                ORDER BY cha.camp_id ASC, cha.hub_id ASC;
+                """,
+                (active_did, *dist_params),
+            )
+            link_features: List[Dict[str, Any]] = []
+            for lrow in link_rows:
+                c_coords = _safe_coord_pair(
+                    _get_val(lrow, "camp_lon", 6),
+                    _get_val(lrow, "camp_lat", 5),
+                )
+                h_coords = _safe_coord_pair(
+                    _get_val(lrow, "hub_lon", 8),
+                    _get_val(lrow, "hub_lat", 7),
+                )
+                if c_coords is None or h_coords is None:
+                    continue
+                c_st = str(_get_val(lrow, "camp_status", 9, "open"))
+                h_st = str(_get_val(lrow, "hub_status", 10, "active"))
+                link_standby = (c_st != "open" or h_st != "active")
+                l_props: Dict[str, Any] = {
+                    "kind": "camp_hub_link",
+                    "camp_id": int(_get_val(lrow, "camp_id", 0)),
+                    "hub_id": int(_get_val(lrow, "hub_id", 1)),
+                    "camp_name": str(_get_val(lrow, "camp_name", 2, "")),
+                    "hub_name": str(_get_val(lrow, "hub_name", 3, "")),
+                    "district": str(_get_val(lrow, "district", 4, "")),
+                    "camp_status": c_st,
+                    "hub_status": h_st,
+                }
+                if include_standby or link_standby:
+                    l_props["standby"] = link_standby
+                link_features.append(
+                    {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [c_coords, h_coords],
+                        },
+                        "properties": l_props,
+                    }
+                )
+            payload["map_links_geojson"] = {
+                "type": "FeatureCollection",
+                "features": link_features,
+            }
 
         features: List[Dict[str, Any]] = []
         for crow in camp_geo_rows:

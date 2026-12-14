@@ -31,6 +31,12 @@ from engines.priority_engine import compute_priority, DEFAULT_SAW_WEIGHTS, DEFAU
 templates = Jinja2Templates(directory=os.path.join(PROJECT_ROOT, "templates"))
 router = APIRouter(prefix="/priority", tags=["priority"])
 
+PRIORITY_WEIGHTS_DISCLOSURE = (
+    "SAW weights are set by the project team (no DDMA office visit or endorsement); "
+    "priority scores are relative within the active disaster. Demand rates use "
+    "KSDMA Orange Book / Sphere 2018 where cited (FW01) and TEAM_ASSUMPTION placeholders otherwise."
+)
+
 
 def get_weights_and_time_cap():
     """Loads configured SAW weights and time cap from config.py or defaults."""
@@ -282,9 +288,15 @@ def get_latest_priority(
     scores_list: List[Dict[str, Any]] = []
     district_clean = district.strip() if district is not None and district.strip() else None
     total_count = 0
+    districts_list: List[str] = []
 
     try:
         with conn.cursor() as cur:
+            cur.execute("SELECT name FROM districts ORDER BY name ASC;")
+            districts_list = [
+                str(drow[0]) for drow in (cur.fetchall() or []) if drow and drow[0] is not None
+            ]
+
             disaster_id = int(user.get("disaster_id") or get_active_disaster_id(cur))
             cur.execute(
                 """
@@ -405,9 +417,29 @@ def get_latest_priority(
         "district": district_clean,
     }
 
+    configured_weights, time_cap = get_weights_and_time_cap()
+    active_weights = (
+        dict(run_meta["weights"])
+        if run_meta and isinstance(run_meta.get("weights"), dict)
+        else dict(configured_weights)
+    )
+    weights_payload = {
+        **active_weights,
+        "weights": active_weights,
+        "time_cap_hours": time_cap,
+        "status": "TEAM_ASSUMPTION",
+        "disclosure": PRIORITY_WEIGHTS_DISCLOSURE,
+    }
+    has_run = run_meta is not None
+    if not has_run:
+        empty_message: Optional[str] = "No priority ranking run has been calculated yet."
+    elif not scores_list:
+        empty_message = "No ranked camps match the current page or district filter."
+    else:
+        empty_message = None
+
     accept_header = request.headers.get("accept", "")
     if "text/html" in accept_header or "text/*" in accept_header or "*/*" in accept_header:
-        configured_weights, time_cap = get_weights_and_time_cap()
         return templates.TemplateResponse(
             request=request,
             name="admin_priority.html",
@@ -416,25 +448,41 @@ def get_latest_priority(
                 "user": user,
                 "run": run_meta,
                 "scores": scores_list,
+                "ranking": scores_list,
+                "items": scores_list,
                 "configured_weights": configured_weights,
                 "time_cap": time_cap,
+                "weights": weights_payload,
+                "total": total_count,
                 "total_count": total_count,
                 "total_pages": total_pages,
                 "page": page,
                 "per_page": per_page,
                 "pagination": pagination,
                 "district": district_clean,
+                "districts": districts_list,
+                "has_run": has_run,
+                "empty_message": empty_message,
             },
         )
 
     return {
         "run": run_meta,
         "ranking": scores_list,
+        "scores": scores_list,
+        "items": scores_list,
+        "weights": weights_payload,
+        "configured_weights": configured_weights,
+        "time_cap": time_cap,
+        "total": total_count,
         "total_count": total_count,
         "total_pages": total_pages,
         "page": page,
         "per_page": per_page,
         "district": district_clean,
+        "districts": districts_list,
+        "has_run": has_run,
+        "empty_message": empty_message,
         "pagination": pagination,
     }
 

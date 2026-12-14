@@ -791,5 +791,204 @@ class TestDashboardBlockedQRFGuard(unittest.TestCase):
                     self.assertFalse(body["model"]["is_synthetic_trained"])
 
 
+class _RolledBackConnProxy:
+    """Delegate to a real psycopg2 connection without closing/committing until test cleanup."""
+
+    def __init__(self, real_conn):
+        self._real = real_conn
+
+    def cursor(self, *args, **kwargs):
+        return self._real.cursor(*args, **kwargs)
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return self._real.rollback()
+
+    def close(self):
+        return None
+
+
+class TestDay7DashboardTemplateContracts(unittest.TestCase):
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.app = FastAPI()
+        self.app.include_router(dashboard_router.router)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+
+    def test_day7_keys_present_and_identical_in_json_and_html_and_links_valid(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT camp_id FROM disaster_camps WHERE disaster_id = 1 AND status = 'open' ORDER BY camp_id ASC LIMIT 1;"
+                )
+                camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "SELECT hub_id FROM disaster_hubs WHERE disaster_id = 1 AND status = 'active' ORDER BY hub_id ASC LIMIT 1;"
+                )
+                hub_id = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT c.camp_id, c.name, d.name
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE c.camp_id = %s;
+                    """,
+                    (camp_id,),
+                )
+                camp_info = cur.fetchone()
+                camp_district = str(camp_info[2])
+
+                # Insert a camp_hub_assignment if none exists for this camp inside rolled-back tx
+                cur.execute(
+                    "SELECT 1 FROM camp_hub_assignments WHERE disaster_id = 1 AND camp_id = %s AND assigned_to IS NULL;",
+                    (camp_id,),
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (1, %s, %s);",
+                        (camp_id, hub_id),
+                    )
+
+                # Seed temporary anomaly & unlisted & inactive flag in rolled-back tx
+                cur.execute("UPDATE disaster_camps SET inactive_flagged = TRUE WHERE disaster_id = 1 AND camp_id = %s;", (camp_id,))
+                cur.execute("SELECT user_id FROM users ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, is_anomaly, anomaly_reason)
+                    VALUES (1, %s, %s, 'pending', FALSE, TRUE, 'Day 7 contract test spike');
+                    """,
+                    (camp_id, uid),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO unlisted_item_requests (disaster_id, camp_id, requested_by, item_name, unit, qty, reason, status)
+                    VALUES (1, %s, %s, 'Tarpaulin XL', 'piece', 15, 'Flood roof leak', 'pending');
+                    """,
+                    (camp_id, uid),
+                )
+
+            proxy = _RolledBackConnProxy(conn)
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                client = TestClient(self.app)
+                r_json = client.get("/dashboard?format=json")
+                self.assertEqual(r_json.status_code, 200)
+                body = r_json.json()
+
+                # Also verify HTML TemplateResponse context matches JSON when template exists
+                with (
+                    patch.object(dashboard_router.Path, "is_file", return_value=True),
+                    patch.object(
+                        dashboard_router.templates,
+                        "TemplateResponse",
+                        return_value=dashboard_router.JSONResponse(status_code=200, content={"ok": True}),
+                    ) as spy_tpl,
+                ):
+                    r_html = client.get("/dashboard", headers={"Accept": "text/html"})
+                self.assertEqual(r_html.status_code, 200)
+                ctx = spy_tpl.call_args.kwargs["context"]
+
+                for k in (
+                    "disaster", "kpis", "triage", "triage_alerts",
+                    "forecast_vs_actual", "map_geojson", "map_links_geojson",
+                    "model", "district", "districts", "include_standby",
+                ):
+                    self.assertIn(k, body)
+                    self.assertIn(k, ctx)
+
+                self.assertIsNone(body["district"])
+                self.assertFalse(body["include_standby"])
+                self.assertGreaterEqual(len(body["districts"]), 14)
+
+                # map_geojson remains strictly Point features; map_links_geojson holds LineStrings
+                for feat in body["map_geojson"]["features"]:
+                    self.assertEqual(feat["geometry"]["type"], "Point")
+                self.assertEqual(body["map_links_geojson"]["type"], "FeatureCollection")
+                self.assertGreaterEqual(len(body["map_links_geojson"]["features"]), 1)
+                for lfeat in body["map_links_geojson"]["features"]:
+                    self.assertEqual(lfeat["geometry"]["type"], "LineString")
+                    coords = lfeat["geometry"]["coordinates"]
+                    self.assertEqual(len(coords), 2)
+                    self.assertEqual(len(coords[0]), 2)
+                    self.assertEqual(len(coords[1]), 2)
+
+                # triage_alerts populated with previews
+                ta = body["triage_alerts"]
+                self.assertGreaterEqual(ta["anomalies"]["count"], 1)
+                self.assertGreaterEqual(len(ta["anomalies"]["items"]), 1)
+                self.assertGreaterEqual(ta["inactive_camps"]["count"], 1)
+                self.assertGreaterEqual(len(ta["inactive_camps"]["items"]), 1)
+                self.assertGreaterEqual(ta["unlisted_requests"]["count"], 1)
+                self.assertGreaterEqual(len(ta["unlisted_requests"]["items"]), 1)
+
+                # Valid, empty-string, and unknown district filters on dashboard
+                r_dist = client.get(f"/dashboard?format=json&district={camp_district}")
+                self.assertEqual(r_dist.status_code, 200)
+                b_dist = r_dist.json()
+                self.assertEqual(b_dist["district"], camp_district)
+                self.assertGreaterEqual(b_dist["kpis"]["open_camps"], 1)
+
+                r_empty_str = client.get("/dashboard?format=json&district=")
+                self.assertEqual(r_empty_str.status_code, 200)
+                self.assertIsNone(r_empty_str.json()["district"])
+
+                r_unk = client.get("/dashboard?format=json&district=Atlantis")
+                self.assertEqual(r_unk.status_code, 200)
+                b_unk = r_unk.json()
+                self.assertEqual(b_unk["district"], "Atlantis")
+                self.assertEqual(b_unk["kpis"]["open_camps"], 0)
+                self.assertEqual(b_unk["triage"], {"anomalies": 0, "inactive_camps": 0, "unlisted_requests": 0})
+                self.assertEqual(b_unk["map_geojson"], {"type": "FeatureCollection", "features": []})
+                self.assertEqual(b_unk["map_links_geojson"], {"type": "FeatureCollection", "features": []})
+
+                # include_standby toggle changes standby features cleanly
+                r_sb = client.get("/dashboard?format=json&include_standby=true")
+                self.assertEqual(r_sb.status_code, 200)
+                self.assertTrue(r_sb.json()["include_standby"])
+                self.assertGreater(len(r_sb.json()["map_geojson"]["features"]), len(body["map_geojson"]["features"]))
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_day7_empty_disaster_and_missing_column_degrade_gracefully(self):
+        config.DEV_BYPASS_LOGIN = True
+        empty_conn = TestDashboardRouterAndGeoJSON()._make_empty_disaster_conn(with_disaster=False)
+        with patch.object(dashboard_router, "get_conn", return_value=empty_conn):
+            r = TestClient(self.app).get("/dashboard?format=json")
+        self.assertEqual(r.status_code, 200)
+        b = r.json()
+        self.assertIsNone(b["disaster"])
+        self.assertEqual(b["kpis"]["open_camps"], 0)
+        self.assertEqual(b["map_geojson"], {"type": "FeatureCollection", "features": []})
+        self.assertEqual(b["map_links_geojson"], {"type": "FeatureCollection", "features": []})
+        self.assertEqual(
+            b["triage_alerts"],
+            {
+                "anomalies": {"count": 0, "items": []},
+                "inactive_camps": {"count": 0, "items": []},
+                "unlisted_requests": {"count": 0, "items": []},
+            },
+        )
+
+        # Missing column in preview SELECT degrades cleanly to empty items (no 500)
+        base_handlers = list(TestDashboardRouterAndGeoJSON()._make_populated_conn()._handlers)
+
+        def _missing_col(_s, _p):
+            raise RuntimeError("column dc.inactive_flagged does not exist")
+
+        err_conn = _FakeDashConn([("inactive_flagged = TRUE\n", _missing_col)] + base_handlers)
+        with patch.object(dashboard_router, "get_conn", return_value=err_conn):
+            r_deg = TestClient(self.app).get("/dashboard?format=json")
+        self.assertEqual(r_deg.status_code, 200)
+        self.assertEqual(r_deg.json()["triage_alerts"]["inactive_camps"]["items"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

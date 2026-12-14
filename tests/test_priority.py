@@ -974,5 +974,154 @@ class TestDay6PriorityBatchBenchmarkAndEdgeCases(unittest.TestCase):
             verify_conn.close()
 
 
+class _RolledBackPriorityConnProxy:
+    def __init__(self, real_conn):
+        self._real = real_conn
+
+    def cursor(self, *args, **kwargs):
+        return self._real.cursor(*args, **kwargs)
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return self._real.rollback()
+
+    def close(self):
+        return None
+
+
+class TestDay7PriorityTemplateContracts(unittest.TestCase):
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.now = datetime(2026, 12, 14, 18, 0, 0)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+
+    def test_day7_priority_empty_state_weights_disclosure_and_context_parity(self):
+        config.DEV_BYPASS_LOGIN = True
+        empty_conn = _FakePriorityConn(_FakePriorityCursor([], run_meta=None))
+        with patch.object(priority_router, "get_conn", return_value=empty_conn):
+            client = TestClient(app)
+            r_json = client.get("/priority/latest", headers={"Accept": "application/json"})
+            with patch.object(
+                priority_router.templates,
+                "TemplateResponse",
+                wraps=priority_router.templates.TemplateResponse,
+            ) as spy_tpl:
+                r_html = client.get("/priority/latest", headers={"Accept": "text/html"})
+
+        self.assertEqual(r_json.status_code, 200)
+        self.assertEqual(r_html.status_code, 200)
+        body = r_json.json()
+        ctx = spy_tpl.call_args.kwargs["context"]
+
+        expected_keys = (
+            "run", "ranking", "scores", "items", "weights", "configured_weights",
+            "time_cap", "total", "total_count", "total_pages", "page",
+            "per_page", "district", "districts", "has_run", "empty_message", "pagination",
+        )
+        for k in expected_keys:
+            self.assertIn(k, body)
+            self.assertIn(k, ctx)
+
+        self.assertFalse(body["has_run"])
+        self.assertIsNotNone(body["empty_message"])
+        self.assertEqual(body["ranking"], [])
+        self.assertEqual(body["scores"], [])
+        self.assertEqual(body["items"], [])
+        self.assertEqual(body["total"], 0)
+        self.assertEqual(body["total_pages"], 1)
+        self.assertIn("no DDMA", body["weights"]["disclosure"])
+        self.assertNotIn("DDMA approved", body["weights"]["disclosure"])
+        self.assertEqual(ctx["weights"], body["weights"])
+
+    def test_day7_priority_live_rolled_back_run_filters_and_422_preserved(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT c.camp_id, d.name
+                    FROM disaster_camps dc
+                    JOIN camps c ON dc.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    WHERE dc.disaster_id = %s AND dc.status = 'open'
+                    ORDER BY c.camp_id ASC
+                    LIMIT 1;
+                    """,
+                    (disaster_id,),
+                )
+                camp_id, camp_district = cur.fetchone()
+                cur.execute(
+                    """
+                    INSERT INTO priority_runs (disaster_id, run_at, run_by, weights_json)
+                    VALUES (%s, %s, NULL, %s)
+                    RETURNING run_id;
+                    """,
+                    (disaster_id, self.now, json.dumps(DEFAULT_SAW_WEIGHTS)),
+                )
+                run_id = int(cur.fetchone()[0])
+                ranked = compute_priority(
+                    [
+                        {
+                            "camp_id": int(camp_id),
+                            "occupancy": 120,
+                            "children_count": 20,
+                            "elderly_count": 10,
+                            "pregnant_count": 2,
+                            "disabled_count": 3,
+                            "damage_level": 3,
+                            "access_difficulty": 2,
+                            "last_supply_at": None,
+                            "created_at": self.now - timedelta(hours=12),
+                            "has_escalation": False,
+                            "oldest_open_request_at": None,
+                        }
+                    ],
+                    weights=DEFAULT_SAW_WEIGHTS,
+                    now=self.now,
+                )
+                insert_priority_scores_batch(cur, run_id, ranked)
+
+            proxy = _RolledBackPriorityConnProxy(conn)
+            with patch.object(priority_router, "get_conn", return_value=proxy):
+                client = TestClient(app)
+                h = {"Accept": "application/json"}
+
+                r_ok = client.get(f"/priority/latest?district={camp_district}", headers=h)
+                self.assertEqual(r_ok.status_code, 200)
+                b_ok = r_ok.json()
+                self.assertTrue(b_ok["has_run"])
+                self.assertIsNone(b_ok["empty_message"])
+                self.assertEqual(b_ok["district"], camp_district)
+                self.assertGreaterEqual(len(b_ok["districts"]), 14)
+                self.assertEqual(b_ok["total"], b_ok["total_count"])
+                self.assertGreaterEqual(b_ok["total"], 1)
+
+                r_empty = client.get("/priority/latest?district=", headers=h)
+                self.assertEqual(r_empty.status_code, 200)
+                self.assertIsNone(r_empty.json()["district"])
+
+                r_beyond = client.get("/priority/latest?page=999", headers=h)
+                self.assertEqual(r_beyond.status_code, 200)
+                self.assertEqual(r_beyond.json()["ranking"], [])
+
+                # 422 validation preserved per Option A
+                self.assertEqual(client.get("/priority/latest?page=0", headers=h).status_code, 422)
+                self.assertEqual(client.get("/priority/latest?per_page=0", headers=h).status_code, 422)
+                self.assertEqual(client.get("/priority/latest?per_page=51", headers=h).status_code, 422)
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
