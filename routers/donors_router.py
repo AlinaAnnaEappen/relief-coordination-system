@@ -11,11 +11,14 @@ Phase 2 Day 3 Donors & Admin Donations backend routes:
 """
 
 from datetime import date, datetime, timedelta
+import math
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.templating import Jinja2Templates
 import psycopg2
 import psycopg2.extras
 
@@ -25,7 +28,62 @@ from deps import get_active_disaster_id, require_role
 
 router = APIRouter(tags=["donors"])
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+templates = Jinja2Templates(directory=str(_PROJECT_ROOT / "templates"))
+
 _ACTIVE_PLEDGE_STATUSES = ("pledged", "hub_assigned")
+_REQUIREMENTS_TABS = ("camps", "hubs")
+_HISTORY_FILTER_SQL: Dict[str, Optional[str]] = {
+    "all": None,
+    "active": "d.status IN ('pledged', 'hub_assigned')",
+    "pledged": "d.status = 'pledged'",
+    "hub_assigned": "d.status = 'hub_assigned'",
+    "received": "d.status = 'received'",
+    "expired": "d.status = 'expired'",
+    "cancelled": "d.status = 'cancelled'",
+    "rejected": "d.status = 'rejected'",
+    "expired_cancelled": "d.status IN ('expired', 'cancelled')",
+}
+_ADMIN_DONATION_STATUS_SQL: Dict[str, Optional[str]] = {
+    "all": None,
+    "pledged": "d.status = 'pledged'",
+    "hub_assigned": "d.status = 'hub_assigned'",
+    "offered": "d.status = 'offered'",
+    "received": "d.status = 'received'",
+    "expired": "d.status = 'expired'",
+    "cancelled": "d.status = 'cancelled'",
+    "rejected": "d.status = 'rejected'",
+}
+
+
+def _wants_html_response(request: Request) -> bool:
+    """Return True when the client explicitly prefers HTML over JSON."""
+    if request.query_params.get("format") == "json":
+        return False
+    content_type = request.headers.get("content-type", "").lower()
+    if "application/json" in content_type:
+        return False
+    accept = request.headers.get("accept", "").lower()
+    return "text/html" in accept and "application/json" not in accept
+
+
+def _fetch_active_disaster(cur) -> Optional[Dict[str, Any]]:
+    cur.execute(
+        """
+        SELECT disaster_id, name, disaster_type, status
+        FROM disasters
+        WHERE status = 'active'
+        ORDER BY disaster_id DESC
+        LIMIT 1;
+        """
+    )
+    row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def _fetch_districts(cur) -> List[Dict[str, Any]]:
+    cur.execute("SELECT district_id, name FROM districts ORDER BY name ASC;")
+    return [dict(r) for r in cur.fetchall()]
 
 
 def expire_stale_pledges(cur, disaster_id: int) -> int:
@@ -405,16 +463,31 @@ def _attach_donation_items(cur, donations: List[Dict[str, Any]]) -> None:
 
 @router.get("/donor/requirements")
 def get_donor_requirements(
+    request: Request,
     district: Optional[str] = Query(None),
     item: Optional[str] = Query(None),
     emergency_only: bool = Query(False),
     disaster_id: Optional[int] = Query(None),
+    tab: str = Query("camps"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=50),
+    format: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("donor", "admin")),
 ):
     """
     Expire stale pledges first, then list priority-ranked open camp unmet needs
     and active disaster hubs (which accept both needed items and surplus stock).
     """
+    clean_tab = (tab or "camps").strip().lower()
+    if clean_tab not in _REQUIREMENTS_TABS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="tab must be 'camps' or 'hubs'.",
+        )
+    wants_html = _wants_html_response(request)
+    districts: List[Dict[str, Any]] = []
+    active_disaster: Optional[Dict[str, Any]] = None
+
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -502,7 +575,7 @@ def get_donor_requirements(
                 """,
                 tuple(camp_params),
             )
-            camp_requirements = [dict(r) for r in cur.fetchall()]
+            all_camp_requirements = [dict(r) for r in cur.fetchall()]
 
             hub_clauses = ["dh.disaster_id = %s", "dh.status = 'active'"]
             hub_params: List[Any] = [target_disaster_id, target_disaster_id, target_disaster_id]
@@ -562,7 +635,11 @@ def get_donor_requirements(
                 """,
                 tuple(hub_params),
             )
-            active_hubs = [dict(r) for r in cur.fetchall()]
+            all_active_hubs = [dict(r) for r in cur.fetchall()]
+
+            if wants_html:
+                districts = _fetch_districts(cur)
+                active_disaster = _fetch_active_disaster(cur)
         conn.commit()
     except HTTPException:
         conn.rollback()
@@ -570,16 +647,187 @@ def get_donor_requirements(
     finally:
         conn.close()
 
-    return JSONResponse(
-        content=jsonable_encoder(
-            {
-                "disaster_id": target_disaster_id,
-                "expired_pledges_updated": expired_count,
-                "camp_requirements": camp_requirements,
-                "active_hubs": active_hubs,
-            }
+    offset = (page - 1) * per_page
+    if clean_tab == "hubs":
+        total_count = len(all_active_hubs)
+        active_hubs = all_active_hubs[offset : offset + per_page]
+        camp_requirements = all_camp_requirements
+    else:
+        total_count = len(all_camp_requirements)
+        camp_requirements = all_camp_requirements[offset : offset + per_page]
+        active_hubs = all_active_hubs
+    total_pages = max(1, math.ceil(total_count / per_page))
+
+    payload = {
+        "disaster_id": target_disaster_id,
+        "expired_pledges_updated": expired_count,
+        "tab": clean_tab,
+        "page": page,
+        "per_page": per_page,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "camp_requirements": camp_requirements,
+        "active_hubs": active_hubs,
+    }
+
+    if wants_html:
+        return templates.TemplateResponse(
+            request=request,
+            name="donor_requirements.html",
+            context={
+                **payload,
+                "request": request,
+                "user": user,
+                "current_user": user,
+                "active_disaster": active_disaster,
+                "districts": districts,
+                "selected_district": district or "",
+                "item_query": item or "",
+                "emergency_only": emergency_only,
+                "camps_total_count": len(all_camp_requirements),
+                "hubs_total_count": len(all_active_hubs),
+            },
         )
-    )
+
+    return JSONResponse(content=jsonable_encoder(payload))
+
+
+@router.get("/donations")
+def new_donation_page(
+    request: Request,
+    destination_type: Optional[str] = Query(None),
+    camp_id: Optional[int] = Query(None, ge=1),
+    hub_id: Optional[int] = Query(None, ge=1),
+    item_id: Optional[int] = Query(None, ge=1),
+    request_item_id: Optional[int] = Query(None, ge=1),
+    qty: Optional[int] = Query(None, ge=1),
+    disaster_id: Optional[int] = Query(None),
+    format: Optional[str] = Query(None),
+    user: Dict[str, Any] = Depends(require_role("donor")),
+):
+    """Render the donor pledge creation form (or JSON metadata when ?format=json)."""
+    clean_dest = (destination_type or "").strip().lower()
+    if clean_dest not in ("camp", "hub"):
+        if hub_id is not None and camp_id is None:
+            clean_dest = "hub"
+        else:
+            clean_dest = "camp"
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            target_disaster_id = _resolve_target_disaster_id(cur, disaster_id)
+            active_disaster = _fetch_active_disaster(cur)
+
+            cur.execute(
+                """
+                SELECT c.camp_id, c.name AS camp_name, d.name AS district, dc.occupancy, c.capacity
+                FROM disaster_camps dc
+                JOIN camps c ON dc.camp_id = c.camp_id
+                JOIN districts d ON c.district_id = d.district_id
+                WHERE dc.disaster_id = %s AND dc.status = 'open'
+                ORDER BY c.name ASC;
+                """,
+                (target_disaster_id,),
+            )
+            open_camps = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT dh.hub_id, o.name AS hub_name, o.office_type, d.name AS district
+                FROM disaster_hubs dh
+                JOIN offices o ON dh.office_id = o.office_id
+                JOIN districts d ON o.district_id = d.district_id
+                WHERE dh.disaster_id = %s AND dh.status = 'active'
+                ORDER BY o.name ASC;
+                """,
+                (target_disaster_id,),
+            )
+            active_hubs = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT i.item_id, i.item_code, i.name, i.unit, i.item_type, i.perishable,
+                       ig.name AS group_name
+                FROM items i
+                JOIN item_groups ig ON i.group_code = ig.group_code
+                WHERE i.active = TRUE
+                ORDER BY i.name ASC;
+                """
+            )
+            items = [dict(r) for r in cur.fetchall()]
+
+            cur.execute(
+                """
+                WITH active_camp_pledges AS (
+                    SELECT d.assigned_camp_id AS camp_id,
+                           di.item_id,
+                           COALESCE(SUM(di.qty), 0) AS pledged_qty
+                    FROM donations d
+                    JOIN donation_items di ON d.donation_id = di.donation_id
+                    WHERE d.disaster_id = %s
+                      AND d.destination_type = 'camp'
+                      AND d.status IN ('pledged', 'hub_assigned')
+                      AND (d.expires_at IS NULL OR d.expires_at > now())
+                    GROUP BY d.assigned_camp_id, di.item_id
+                )
+                SELECT r.camp_id,
+                       ri.request_item_id,
+                       ri.item_id,
+                       r.escalated,
+                       GREATEST(0, (ri.qty_requested - ri.qty_allocated) - COALESCE(acp.pledged_qty, 0)) AS unmet_qty
+                FROM requests r
+                JOIN request_items ri ON r.request_id = ri.request_id
+                JOIN disaster_camps dc ON dc.disaster_id = r.disaster_id AND dc.camp_id = r.camp_id
+                LEFT JOIN active_camp_pledges acp ON acp.camp_id = r.camp_id AND acp.item_id = ri.item_id
+                WHERE r.disaster_id = %s
+                  AND dc.status = 'open'
+                  AND r.is_draft = FALSE
+                  AND r.status IN ('pending', 'partially_allocated')
+                  AND ri.approval_status = 'approved'
+                  AND GREATEST(0, (ri.qty_requested - ri.qty_allocated) - COALESCE(acp.pledged_qty, 0)) > 0
+                ORDER BY r.escalated DESC, ri.request_item_id ASC;
+                """,
+                (target_disaster_id, target_disaster_id),
+            )
+            camp_open_needs = [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    min_expiry_date = (date.today() + timedelta(days=config.SAFE_PERISHABLE_MIN_DAYS)).isoformat()
+    payload = {
+        "disaster_id": target_disaster_id,
+        "safe_perishable_min_days": config.SAFE_PERISHABLE_MIN_DAYS,
+        "min_expiry_date": min_expiry_date,
+        "pledge_expiry_hours": config.PLEDGE_EXPIRY_HOURS,
+        "open_camps": open_camps,
+        "active_hubs": active_hubs,
+        "items": items,
+        "camp_open_needs": camp_open_needs,
+        "prefill": {
+            "destination_type": clean_dest,
+            "camp_id": camp_id if clean_dest == "camp" else None,
+            "hub_id": hub_id if clean_dest == "hub" else None,
+            "item_id": item_id,
+            "request_item_id": request_item_id,
+            "qty": qty,
+        },
+    }
+
+    if _wants_html_response(request):
+        return templates.TemplateResponse(
+            request=request,
+            name="donor_form.html",
+            context={
+                **payload,
+                "request": request,
+                "user": user,
+                "current_user": user,
+                "active_disaster": active_disaster,
+            },
+        )
+
+    return JSONResponse(content=jsonable_encoder(payload))
 
 
 @router.post("/donations", status_code=status.HTTP_201_CREATED)
@@ -672,11 +920,29 @@ async def create_donation(
 
 @router.get("/donor/history")
 def get_donor_history(
+    request: Request,
     status_filter: Optional[str] = Query(None, alias="status"),
+    tab: Optional[str] = Query(None),
     disaster_id: Optional[int] = Query(None),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=50),
+    format: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("donor", "admin")),
 ):
     """Return the authenticated donor's pledge & delivery history after expiring stale pledges."""
+    raw_filter = tab if (tab is not None and tab.strip() != "") else (
+        status_filter if (status_filter is not None and status_filter.strip() != "") else "all"
+    )
+    clean_tab = raw_filter.strip().lower()
+    if clean_tab not in _HISTORY_FILTER_SQL:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid status/tab filter.",
+        )
+    filter_clause = _HISTORY_FILTER_SQL[clean_tab]
+    wants_html = _wants_html_response(request)
+    active_disaster: Optional[Dict[str, Any]] = None
+
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -685,15 +951,14 @@ def get_donor_history(
 
             clauses = ["d.disaster_id = %s", "d.donor_id = %s"]
             params: List[Any] = [target_disaster_id, int(user["user_id"])]
-            if status_filter and status_filter.strip().lower() not in ("", "all"):
-                clean = status_filter.strip().lower()
-                if clean == "active":
-                    clauses.append("d.status IN ('pledged', 'hub_assigned')")
-                else:
-                    clauses.append("d.status = %s")
-                    params.append(clean)
+            if filter_clause is not None:
+                clauses.append(filter_clause)
 
             where_sql = " AND ".join(clauses)
+            cur.execute(f"SELECT COUNT(*) AS total FROM donations d WHERE {where_sql};", tuple(params))
+            total_count = int(cur.fetchone()["total"])
+
+            offset = (page - 1) * per_page
             cur.execute(
                 f"""
                 SELECT d.donation_id, d.disaster_id, d.donor_id, d.destination_type, d.status,
@@ -710,12 +975,16 @@ def get_donor_history(
                 LEFT JOIN disaster_hubs dh ON d.assigned_hub_id = dh.hub_id
                 LEFT JOIN offices o ON dh.office_id = o.office_id
                 WHERE {where_sql}
-                ORDER BY d.created_at DESC, d.donation_id DESC;
+                ORDER BY d.created_at DESC, d.donation_id DESC
+                LIMIT %s OFFSET %s;
                 """,
-                tuple(params),
+                tuple(params + [per_page, offset]),
             )
             donations = [dict(r) for r in cur.fetchall()]
             _attach_donation_items(cur, donations)
+
+            if wants_html:
+                active_disaster = _fetch_active_disaster(cur)
         conn.commit()
     except HTTPException:
         conn.rollback()
@@ -723,27 +992,64 @@ def get_donor_history(
     finally:
         conn.close()
 
-    return JSONResponse(
-        content=jsonable_encoder(
-            {
-                "disaster_id": target_disaster_id,
-                "expired_pledges_updated": expired_count,
-                "donations": donations,
-            }
+    total_pages = max(1, math.ceil(total_count / per_page))
+    payload = {
+        "disaster_id": target_disaster_id,
+        "expired_pledges_updated": expired_count,
+        "tab": clean_tab,
+        "page": page,
+        "per_page": per_page,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "donations": donations,
+    }
+
+    if wants_html:
+        return templates.TemplateResponse(
+            request=request,
+            name="donor_history.html",
+            context={
+                **payload,
+                "request": request,
+                "user": user,
+                "current_user": user,
+                "active_disaster": active_disaster,
+            },
         )
-    )
+
+    return JSONResponse(content=jsonable_encoder(payload))
 
 
 @router.get("/admin/donations")
 def list_admin_donations(
+    request: Request,
     status_filter: Optional[str] = Query(None, alias="status"),
     destination_type: Optional[str] = Query(None),
     disaster_id: Optional[int] = Query(None),
     page: int = Query(1, ge=1),
-    per_page: int = Query(50, ge=1, le=200),
+    per_page: int = Query(50, ge=1, le=50),
+    format: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("admin")),
 ):
     """Admin ledger of all donations across camps and hubs for a disaster."""
+    clean_status = (status_filter or "all").strip().lower()
+    if clean_status not in _ADMIN_DONATION_STATUS_SQL:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid donation status filter.",
+        )
+    status_clause = _ADMIN_DONATION_STATUS_SQL[clean_status]
+
+    clean_dest = (destination_type or "").strip().lower()
+    if clean_dest not in ("", "all", "camp", "hub"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="destination_type must be 'camp' or 'hub'.",
+        )
+
+    wants_html = _wants_html_response(request)
+    active_disaster: Optional[Dict[str, Any]] = None
+
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -752,12 +1058,11 @@ def list_admin_donations(
 
             clauses = ["d.disaster_id = %s"]
             params: List[Any] = [target_disaster_id]
-            if status_filter and status_filter.strip().lower() not in ("", "all"):
-                clauses.append("d.status = %s")
-                params.append(status_filter.strip().lower())
-            if destination_type and destination_type.strip().lower() in ("camp", "hub"):
+            if status_clause is not None:
+                clauses.append(status_clause)
+            if clean_dest in ("camp", "hub"):
                 clauses.append("d.destination_type = %s")
-                params.append(destination_type.strip().lower())
+                params.append(clean_dest)
 
             where_sql = " AND ".join(clauses)
             cur.execute(f"SELECT COUNT(*) AS total FROM donations d WHERE {where_sql};", tuple(params))
@@ -784,6 +1089,9 @@ def list_admin_donations(
             )
             donations = [dict(r) for r in cur.fetchall()]
             _attach_donation_items(cur, donations)
+
+            if wants_html:
+                active_disaster = _fetch_active_disaster(cur)
         conn.commit()
     except HTTPException:
         conn.rollback()
@@ -791,18 +1099,33 @@ def list_admin_donations(
     finally:
         conn.close()
 
-    return JSONResponse(
-        content=jsonable_encoder(
-            {
-                "disaster_id": target_disaster_id,
-                "expired_pledges_updated": expired_count,
-                "page": page,
-                "per_page": per_page,
-                "total_count": total_count,
-                "donations": donations,
-            }
+    total_pages = max(1, math.ceil(total_count / per_page))
+    payload = {
+        "disaster_id": target_disaster_id,
+        "expired_pledges_updated": expired_count,
+        "page": page,
+        "per_page": per_page,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "donations": donations,
+    }
+
+    if wants_html:
+        return templates.TemplateResponse(
+            request=request,
+            name="admin_donations.html",
+            context={
+                **payload,
+                "request": request,
+                "user": user,
+                "current_user": user,
+                "active_disaster": active_disaster,
+                "selected_status": clean_status,
+                "selected_destination_type": clean_dest if clean_dest in ("camp", "hub") else "all",
+            },
         )
-    )
+
+    return JSONResponse(content=jsonable_encoder(payload))
 
 
 @router.post("/admin/donations/expire-stale")

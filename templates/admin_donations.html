@@ -1,0 +1,235 @@
+{% extends "base.html" %}
+
+{% block title %}Admin Donations Ledger — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">All Donations Ledger</h1>
+      <p class="text-sm text-slate-600 mt-0.5">
+        Monitor direct camp pledges and active hub donations across the disaster.
+      </p>
+    </div>
+    <button type="button" id="expire-stale-btn"
+            class="w-full sm:w-auto inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+      Expire Stale Pledges Now
+    </button>
+  </div>
+
+  <div id="admin-donations-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── Status Tabs & Destination Filter ──────────────────────────────────── #}
+  <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-200 pb-3">
+    <div class="flex flex-wrap gap-2" role="tablist">
+      {% set s_tabs = [
+        ('all', 'All'),
+        ('pledged', 'Pledged'),
+        ('received', 'Received'),
+        ('expired', 'Expired'),
+        ('cancelled', 'Cancelled')
+      ] %}
+      {% for key, label in s_tabs %}
+        <a href="/admin/donations?status={{ key }}&amp;destination_type={{ selected_destination_type }}"
+           role="tab"
+           aria-selected="{{ 'true' if selected_status == key else 'false' }}"
+           class="inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if selected_status == key %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+          {{ label }}
+        </a>
+      {% endfor %}
+    </div>
+
+    <form method="get" action="/admin/donations" class="flex items-center gap-2">
+      <input type="hidden" name="status" value="{{ selected_status }}">
+      <label for="dest-filter" class="text-xs font-semibold text-slate-700 shrink-0">Destination:</label>
+      <select id="dest-filter" name="destination_type" onchange="this.form.submit()"
+              class="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+        <option value="all" {% if selected_destination_type == 'all' %}selected{% endif %}>All (Camp &amp; Hub)</option>
+        <option value="camp" {% if selected_destination_type == 'camp' %}selected{% endif %}>Camp Only</option>
+        <option value="hub" {% if selected_destination_type == 'hub' %}selected{% endif %}>Hub Only</option>
+      </select>
+    </form>
+  </div>
+
+  {# ── Donations List ────────────────────────────────────────────────────── #}
+  {% if donations %}
+    {# Mobile cards #}
+    <div class="space-y-3 md:hidden">
+      {% for d in donations %}
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-bold text-slate-900">#{{ d.donation_id }}</span>
+                {% if d.destination_type == 'camp' %}
+                  <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">Camp</span>
+                {% else %}
+                  <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800">Hub</span>
+                {% endif %}
+              </div>
+              <div class="text-sm font-semibold text-slate-900 mt-1">
+                {{ d.camp_name if d.destination_type == 'camp' else d.hub_name }}
+              </div>
+              <div class="text-xs text-slate-500">Donor: {{ d.donor_name }} (@{{ d.donor_username }})</div>
+            </div>
+            <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0
+              {% if d.status == 'received' %}bg-emerald-100 text-emerald-800
+              {% elif d.status in ('pledged', 'hub_assigned') %}bg-amber-100 text-amber-900
+              {% elif d.status == 'expired' %}bg-red-100 text-red-800
+              {% else %}bg-slate-200 text-slate-700{% endif %}">
+              {{ d.status }}
+            </span>
+          </div>
+
+          <ul class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs text-slate-700">
+            {% for it in d['items'] %}
+              <li class="flex flex-wrap justify-between gap-1">
+                <span><strong>{{ it.qty }}</strong> {{ it.unit }} &times; {{ it.item_name }}</span>
+                {% if it.expiry_date %}
+                  <span class="text-amber-800 font-medium">Exp: {{ it.expiry_date }}</span>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+
+          <div class="text-xs text-slate-600 flex items-center justify-between gap-2">
+            <span>Pledge Expires: {{ d.expires_at.strftime('%Y-%m-%d %H:%M') if d.expires_at else '—' }}</span>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+
+    {# Desktop table #}
+    <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+              <th class="px-4 py-3">Donation #</th>
+              <th class="px-4 py-3">Donor</th>
+              <th class="px-4 py-3">Destination</th>
+              <th class="px-4 py-3">Items</th>
+              <th class="px-4 py-3">Perishable Expiry</th>
+              <th class="px-4 py-3">Pledge Expires At</th>
+              <th class="px-4 py-3">Status</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200">
+            {% for d in donations %}
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-3 font-bold text-slate-900 whitespace-nowrap">#{{ d.donation_id }}</td>
+                <td class="px-4 py-3">
+                  <div class="font-medium text-slate-900">{{ d.donor_name }}</div>
+                  <div class="text-xs text-slate-500">@{{ d.donor_username }}</div>
+                </td>
+                <td class="px-4 py-3">
+                  <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold mr-1.5
+                    {% if d.destination_type == 'camp' %}bg-sky-100 text-sky-800{% else %}bg-indigo-100 text-indigo-800{% endif %}">
+                    {{ d.destination_type | capitalize }}
+                  </span>
+                  <span class="font-medium text-slate-900">
+                    {{ d.camp_name if d.destination_type == 'camp' else d.hub_name }}
+                  </span>
+                </td>
+                <td class="px-4 py-3">
+                  <ul class="space-y-0.5 text-xs text-slate-700">
+                    {% for it in d['items'] %}
+                      <li><strong>{{ it.qty }}</strong> {{ it.unit }} &times; {{ it.item_name }}</li>
+                    {% endfor %}
+                  </ul>
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-700 whitespace-nowrap">
+                  {% set ns = namespace(has_exp=false) %}
+                  {% for it in d['items'] %}
+                    {% if it.expiry_date %}
+                      {% set ns.has_exp = true %}
+                      <div class="text-amber-900 font-medium">{{ it.item_name }}: {{ it.expiry_date }}</div>
+                    {% endif %}
+                  {% endfor %}
+                  {% if not ns.has_exp %}—{% endif %}
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                  {{ d.expires_at.strftime('%Y-%m-%d %H:%M') if d.expires_at else '—' }}
+                </td>
+                <td class="px-4 py-3 whitespace-nowrap">
+                  <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold
+                    {% if d.status == 'received' %}bg-emerald-100 text-emerald-800
+                    {% elif d.status in ('pledged', 'hub_assigned') %}bg-amber-100 text-amber-900
+                    {% elif d.status == 'expired' %}bg-red-100 text-red-800
+                    {% else %}bg-slate-200 text-slate-700{% endif %}">
+                    {{ d.status }}
+                  </span>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {% else %}
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center text-slate-600 text-sm">
+      No donations recorded for this filter.
+    </div>
+  {% endif %}
+
+  {# ── Pagination ────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm">
+    <div class="text-slate-600">
+      Page <span class="font-semibold text-slate-900">{{ page }}</span> of
+      <span class="font-semibold text-slate-900">{{ total_pages }}</span>
+      ({{ total_count }} total donations, {{ per_page }}/page)
+    </div>
+    <div class="flex items-center gap-2">
+      {% if page > 1 %}
+        <a href="/admin/donations?status={{ selected_status }}&amp;destination_type={{ selected_destination_type }}&amp;page={{ page - 1 }}&amp;per_page={{ per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+          &larr; Previous
+        </a>
+      {% endif %}
+      {% if page < total_pages %}
+        <a href="/admin/donations?status={{ selected_status }}&amp;destination_type={{ selected_destination_type }}&amp;page={{ page + 1 }}&amp;per_page={{ per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+          Next &rarr;
+        </a>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const btn = document.getElementById("expire-stale-btn");
+    const feedback = document.getElementById("admin-donations-feedback");
+    if (!btn) return;
+
+    btn.addEventListener("click", async function () {
+      btn.disabled = true;
+      feedback.classList.add("hidden");
+      try {
+        const resp = await fetch("/admin/donations/expire-stale", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" }
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          window.location.assign("/admin/donations?saved=1");
+          return;
+        }
+        feedback.textContent = data.detail || "Could not expire stale pledges.";
+        feedback.className = "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900";
+        feedback.classList.remove("hidden");
+      } catch (_err) {
+        feedback.textContent = "Network error while expiring stale pledges.";
+        feedback.className = "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900";
+        feedback.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  })();
+</script>
+{% endblock %}

@@ -15,10 +15,11 @@ Phase 2 Day 1 & Day 2 auth, OTP onboarding, disaster lifecycle, and temporary as
 """
 
 from email.message import EmailMessage
+import math
 from pathlib import Path
 import secrets
 import smtplib
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -37,6 +38,21 @@ router = APIRouter(tags=["admin-auth"])
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(directory=str(_PROJECT_ROOT / "templates"))
+
+_DISASTER_TABS = ("disasters", "camp_hub", "officers", "hub_coordinators")
+_USER_TABS = ("directory", "invite")
+_USER_ROLES = ("admin", "camp_officer", "hub_coordinator", "donor")
+
+
+def _wants_html_response(request: Request) -> bool:
+    """Return True when the client explicitly prefers HTML over JSON."""
+    if request.query_params.get("format") == "json":
+        return False
+    content_type = request.headers.get("content-type", "").lower()
+    if "application/json" in content_type:
+        return False
+    accept = request.headers.get("accept", "").lower()
+    return "text/html" in accept and "application/json" not in accept
 
 
 def sanitize_local_next_path(raw_next: str) -> str:
@@ -208,25 +224,201 @@ def _is_single_active_disaster_conflict(exc: psycopg2.IntegrityError) -> bool:
     return "uq_disasters_single_active" in constraint_name or "uq_disasters_single_active" in str(exc)
 
 
+def _load_disasters_html_context(cur, active_disaster: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Load dropdown options and assignment history for admin_disasters.html."""
+    target_disaster_id = int(active_disaster["disaster_id"]) if active_disaster else None
+    camp_hub_assignments: List[Dict[str, Any]] = []
+    officer_assignments: List[Dict[str, Any]] = []
+    hub_coordinator_assignments: List[Dict[str, Any]] = []
+    open_camps: List[Dict[str, Any]] = []
+    active_hubs: List[Dict[str, Any]] = []
+
+    if target_disaster_id is not None:
+        cur.execute(
+            """
+            SELECT cha.assignment_id, cha.disaster_id, cha.camp_id, c.name AS camp_name,
+                   cha.hub_id, o.name AS hub_name, cha.assigned_from, cha.assigned_to
+            FROM camp_hub_assignments cha
+            JOIN camps c ON cha.camp_id = c.camp_id
+            JOIN disaster_hubs dh ON cha.hub_id = dh.hub_id
+            JOIN offices o ON dh.office_id = o.office_id
+            WHERE cha.disaster_id = %s
+            ORDER BY cha.assigned_to IS NULL DESC, cha.assigned_from DESC, cha.assignment_id DESC
+            LIMIT 100;
+            """,
+            (target_disaster_id,),
+        )
+        camp_hub_assignments = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT coa.assignment_id, coa.disaster_id, coa.user_id, u.username, u.full_name,
+                   coa.camp_id, c.name AS camp_name, coa.assigned_from, coa.assigned_to
+            FROM camp_officer_assignments coa
+            JOIN users u ON coa.user_id = u.user_id
+            JOIN camps c ON coa.camp_id = c.camp_id
+            WHERE coa.disaster_id = %s
+            ORDER BY coa.assigned_to IS NULL DESC, coa.assigned_from DESC, coa.assignment_id DESC
+            LIMIT 100;
+            """,
+            (target_disaster_id,),
+        )
+        officer_assignments = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT hca.assignment_id, hca.disaster_id, hca.user_id, u.username, u.full_name,
+                   hca.hub_id, o.name AS hub_name, hca.assigned_from, hca.assigned_to
+            FROM hub_coordinator_assignments hca
+            JOIN users u ON hca.user_id = u.user_id
+            JOIN disaster_hubs dh ON hca.hub_id = dh.hub_id
+            JOIN offices o ON dh.office_id = o.office_id
+            WHERE hca.disaster_id = %s
+            ORDER BY hca.assigned_to IS NULL DESC, hca.assigned_from DESC, hca.assignment_id DESC
+            LIMIT 100;
+            """,
+            (target_disaster_id,),
+        )
+        hub_coordinator_assignments = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT c.camp_id, c.name, d.name AS district
+            FROM disaster_camps dc
+            JOIN camps c ON dc.camp_id = c.camp_id
+            JOIN districts d ON c.district_id = d.district_id
+            WHERE dc.disaster_id = %s AND dc.status = 'open'
+            ORDER BY c.name ASC;
+            """,
+            (target_disaster_id,),
+        )
+        open_camps = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT dh.hub_id, o.name AS hub_name, d.name AS district
+            FROM disaster_hubs dh
+            JOIN offices o ON dh.office_id = o.office_id
+            JOIN districts d ON o.district_id = d.district_id
+            WHERE dh.disaster_id = %s AND dh.status = 'active'
+            ORDER BY o.name ASC;
+            """,
+            (target_disaster_id,),
+        )
+        active_hubs = [dict(r) for r in cur.fetchall()]
+
+    cur.execute(
+        """
+        SELECT u.user_id, u.username, u.full_name, d.name AS district
+        FROM users u
+        LEFT JOIN districts d ON u.district_id = d.district_id
+        WHERE u.role = 'camp_officer' AND u.active = TRUE
+        ORDER BY u.full_name ASC, u.username ASC;
+        """
+    )
+    officers = [dict(r) for r in cur.fetchall()]
+
+    cur.execute(
+        """
+        SELECT u.user_id, u.username, u.full_name, d.name AS district
+        FROM users u
+        LEFT JOIN districts d ON u.district_id = d.district_id
+        WHERE u.role = 'hub_coordinator' AND u.active = TRUE
+        ORDER BY u.full_name ASC, u.username ASC;
+        """
+    )
+    coordinators = [dict(r) for r in cur.fetchall()]
+
+    return {
+        "camp_hub_assignments": camp_hub_assignments,
+        "officer_assignments": officer_assignments,
+        "hub_coordinator_assignments": hub_coordinator_assignments,
+        "open_camps": open_camps,
+        "active_hubs": active_hubs,
+        "officers": officers,
+        "coordinators": coordinators,
+    }
+
+
 @router.get("/admin/disasters")
-def list_disasters(user: Dict[str, Any] = Depends(require_role("admin"))):
+def list_disasters(
+    request: Request,
+    tab: str = Query("disasters"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=50),
+    format: Optional[str] = Query(None),
+    user: Dict[str, Any] = Depends(require_role("admin")),
+):
     """List all disasters with the active disaster first (admin only)."""
+    clean_tab = (tab or "disasters").strip().lower()
+    if clean_tab not in _DISASTER_TABS:
+        clean_tab = "disasters"
+    wants_html = _wants_html_response(request)
+    html_extra: Dict[str, Any] = {}
+    active_disaster: Optional[Dict[str, Any]] = None
+
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS total FROM disasters;")
+            total_count = int(cur.fetchone()["total"])
+
             cur.execute(
                 """
                 SELECT disaster_id, name, disaster_type, status, started_at, ended_at
                 FROM disasters
-                ORDER BY (status = 'active') DESC, disaster_id DESC;
+                WHERE status = 'active'
+                ORDER BY disaster_id DESC
+                LIMIT 1;
                 """
             )
+            active_row = cur.fetchone()
+            active_disaster = dict(active_row) if active_row else None
+            active_id = active_disaster["disaster_id"] if active_disaster else None
+
+            offset = (page - 1) * per_page
+            cur.execute(
+                """
+                SELECT disaster_id, name, disaster_type, status, started_at, ended_at
+                FROM disasters
+                ORDER BY (status = 'active') DESC, disaster_id DESC
+                LIMIT %s OFFSET %s;
+                """,
+                (per_page, offset),
+            )
             disasters = [dict(r) for r in cur.fetchall()]
+
+            if wants_html:
+                html_extra = _load_disasters_html_context(cur, active_disaster)
     finally:
         conn.close()
 
-    active = next((d["disaster_id"] for d in disasters if d["status"] == "active"), None)
-    return JSONResponse(content=jsonable_encoder({"disasters": disasters, "active_disaster_id": active}))
+    total_pages = max(1, math.ceil(total_count / per_page))
+    payload = {
+        "disasters": disasters,
+        "active_disaster_id": active_id,
+        "page": page,
+        "per_page": per_page,
+        "total_count": total_count,
+        "total_pages": total_pages,
+    }
+
+    if wants_html:
+        return templates.TemplateResponse(
+            request=request,
+            name="admin_disasters.html",
+            context={
+                **payload,
+                **html_extra,
+                "request": request,
+                "user": user,
+                "current_user": user,
+                "active_disaster": active_disaster,
+                "tab": clean_tab,
+            },
+        )
+
+    return JSONResponse(content=jsonable_encoder(payload))
 
 
 @router.post("/admin/disasters", status_code=status.HTTP_201_CREATED)
@@ -946,6 +1138,236 @@ def get_me(current_user: Optional[Dict[str, Any]] = Depends(get_current_user)):
             detail="Authentication required",
         )
     return JSONResponse(content=jsonable_encoder(current_user))
+
+
+@router.get("/admin/users")
+def list_users(
+    request: Request,
+    tab: str = Query("directory"),
+    role: Optional[str] = Query(None),
+    active: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=50),
+    format: Optional[str] = Query(None),
+    admin_user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """List users, their verification status, and active disaster assignments (admin only)."""
+    clean_tab = (tab or "directory").strip().lower()
+    if clean_tab not in _USER_TABS:
+        clean_tab = "directory"
+
+    clean_role = (role or "").strip().lower()
+    if clean_role in ("", "all"):
+        clean_role = ""
+    elif clean_role not in _USER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"role must be one of: {', '.join(_USER_ROLES)}.",
+        )
+
+    clean_active = (active or "").strip().lower()
+    if clean_active in ("", "all"):
+        active_bool: Optional[bool] = None
+    elif clean_active in ("true", "1", "yes"):
+        active_bool = True
+    elif clean_active in ("false", "0", "no"):
+        active_bool = False
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="active must be 'true' or 'false'.",
+        )
+
+    wants_html = _wants_html_response(request)
+    districts: List[Dict[str, Any]] = []
+    active_disaster: Optional[Dict[str, Any]] = None
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT disaster_id, name, disaster_type, status
+                FROM disasters
+                WHERE status = 'active'
+                ORDER BY disaster_id DESC
+                LIMIT 1;
+                """
+            )
+            active_row = cur.fetchone()
+            active_disaster = dict(active_row) if active_row else None
+            active_disaster_id = int(active_disaster["disaster_id"]) if active_disaster else 0
+
+            clauses: List[str] = []
+            params: List[Any] = []
+            if clean_role:
+                clauses.append("u.role = %s")
+                params.append(clean_role)
+            if active_bool is not None:
+                clauses.append("u.active = %s")
+                params.append(active_bool)
+            if search and search.strip():
+                clauses.append("(u.username ILIKE %s OR u.full_name ILIKE %s)")
+                like_pat = f"%{search.strip()}%"
+                params.extend([like_pat, like_pat])
+
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            cur.execute(f"SELECT COUNT(*) AS total FROM users u {where_sql};", tuple(params))
+            total_count = int(cur.fetchone()["total"])
+
+            offset = (page - 1) * per_page
+            cur.execute(
+                f"""
+                SELECT u.user_id, u.username, u.full_name, u.role, u.district_id,
+                       d.name AS district, u.active, u.created_at,
+                       coa.camp_id AS assigned_camp_id, c.name AS assigned_camp_name,
+                       hca.hub_id AS assigned_hub_id, o.name AS assigned_hub_name,
+                       EXISTS (
+                           SELECT 1 FROM otp_tokens ot
+                           WHERE ot.user_id = u.user_id AND ot.consumed_at IS NULL
+                       ) AS has_pending_otp
+                FROM users u
+                LEFT JOIN districts d ON u.district_id = d.district_id
+                LEFT JOIN camp_officer_assignments coa
+                  ON coa.user_id = u.user_id AND coa.disaster_id = %s AND coa.assigned_to IS NULL
+                LEFT JOIN camps c ON coa.camp_id = c.camp_id
+                LEFT JOIN hub_coordinator_assignments hca
+                  ON hca.user_id = u.user_id AND hca.disaster_id = %s AND hca.assigned_to IS NULL
+                LEFT JOIN disaster_hubs dh ON hca.hub_id = dh.hub_id
+                LEFT JOIN offices o ON dh.office_id = o.office_id
+                {where_sql}
+                ORDER BY u.user_id ASC
+                LIMIT %s OFFSET %s;
+                """,
+                tuple([active_disaster_id, active_disaster_id] + params + [per_page, offset]),
+            )
+            users_list: List[Dict[str, Any]] = []
+            for row in cur.fetchall():
+                item = dict(row)
+                if item["active"]:
+                    item["verification_status"] = "Active"
+                elif item.get("has_pending_otp"):
+                    item["verification_status"] = "Pending OTP"
+                else:
+                    item["verification_status"] = "Disabled"
+                item.pop("has_pending_otp", None)
+
+                if item.get("assigned_camp_id") is not None:
+                    item["active_assignment"] = f"Camp #{item['assigned_camp_id']} — {item.get('assigned_camp_name') or ''}".strip(" —")
+                elif item.get("assigned_hub_id") is not None:
+                    item["active_assignment"] = f"Hub #{item['assigned_hub_id']} — {item.get('assigned_hub_name') or ''}".strip(" —")
+                else:
+                    item["active_assignment"] = None
+                users_list.append(item)
+
+            if wants_html:
+                cur.execute("SELECT district_id, name FROM districts ORDER BY name ASC;")
+                districts = [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    total_pages = max(1, math.ceil(total_count / per_page))
+    payload = {
+        "page": page,
+        "per_page": per_page,
+        "total_count": total_count,
+        "total_pages": total_pages,
+        "users": users_list,
+    }
+
+    if wants_html:
+        return templates.TemplateResponse(
+            request=request,
+            name="admin_users.html",
+            context={
+                **payload,
+                "request": request,
+                "user": admin_user,
+                "current_user": admin_user,
+                "active_disaster": active_disaster,
+                "districts": districts,
+                "tab": clean_tab,
+                "selected_role": clean_role or "all",
+                "selected_active": clean_active if clean_active in ("true", "false") else "all",
+                "search_query": search or "",
+                "smtp_enabled": _smtp_enabled(),
+                "otp_expiry_minutes": config.OTP_EXPIRY_MINUTES,
+            },
+        )
+
+    return JSONResponse(content=jsonable_encoder(payload))
+
+
+@router.post("/admin/users/{user_id}/toggle-active")
+def toggle_user_active(
+    user_id: int,
+    admin_user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """Activate or deactivate a user account without deleting it (admin only)."""
+    if int(user_id) == int(admin_user["user_id"]):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot deactivate your own account.",
+        )
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT user_id, username, full_name, role, district_id, active
+                FROM users
+                WHERE user_id = %s
+                FOR UPDATE;
+                """,
+                (user_id,),
+            )
+            target = cur.fetchone()
+            if not target:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User #{user_id} not found.")
+
+            if target["role"] == "admin" and target["active"]:
+                cur.execute(
+                    "SELECT user_id FROM users WHERE role = 'admin' AND active = TRUE FOR UPDATE;"
+                )
+                active_admins = cur.fetchall()
+                if len(active_admins) <= 1:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Cannot deactivate the last active admin account.",
+                    )
+
+            cur.execute(
+                """
+                UPDATE users
+                SET active = NOT active
+                WHERE user_id = %s
+                RETURNING user_id, username, full_name, role, district_id, active;
+                """,
+                (user_id,),
+            )
+            updated_user = dict(cur.fetchone())
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return JSONResponse(
+        content=jsonable_encoder(
+            {
+                "status": "ok",
+                "message": (
+                    f"User '{updated_user['username']}' activated."
+                    if updated_user["active"]
+                    else f"User '{updated_user['username']}' deactivated."
+                ),
+                "user": updated_user,
+            }
+        )
+    )
 
 
 @router.post("/admin/users/invite", status_code=status.HTTP_201_CREATED)

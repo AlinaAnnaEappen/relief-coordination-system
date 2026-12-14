@@ -1,0 +1,493 @@
+{% extends "base.html" %}
+
+{% block title %}Disasters &amp; Assignments — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Disasters &amp; Temporary Assignments</h1>
+      <p class="text-sm text-slate-600 mt-0.5">
+        Manage active disaster events and rotate camp-to-hub, camp officer, and hub coordinator assignments.
+      </p>
+    </div>
+    {% if active_disaster %}
+      <span class="inline-flex items-center gap-2 self-start px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm font-semibold text-emerald-900">
+        <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+        Active: #{{ active_disaster.disaster_id }} {{ active_disaster.name }}
+      </span>
+    {% else %}
+      <span class="inline-flex items-center self-start px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm font-semibold text-amber-900">
+        No Active Disaster
+      </span>
+    {% endif %}
+  </div>
+
+  <div id="disaster-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── Tabs ──────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist">
+    {% set d_tabs = [
+      ('disasters', 'Disasters'),
+      ('camp_hub', 'Camp -> Hub Links'),
+      ('officers', 'Camp Officers'),
+      ('hub_coordinators', 'Hub Coordinators')
+    ] %}
+    {% for key, label in d_tabs %}
+      <a href="/admin/disasters?tab={{ key }}"
+         role="tab"
+         aria-selected="{{ 'true' if tab == key else 'false' }}"
+         class="inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if tab == key %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+        {{ label }}
+      </a>
+    {% endfor %}
+  </div>
+
+  {% if tab == 'disasters' %}
+    {# ── Tab 1: Create & Manage Disasters ────────────────────────────────── #}
+    <form id="create-disaster-form" class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+      <h2 class="text-base font-bold text-slate-900">Create New Disaster</h2>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label for="disaster-name" class="block text-xs font-semibold text-slate-700 mb-1">Disaster Name</label>
+          <input type="text" id="disaster-name" name="name" required placeholder="e.g. Wayanad Floods 2026"
+                 class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+        <div>
+          <label for="disaster-type" class="block text-xs font-semibold text-slate-700 mb-1">Type</label>
+          <select id="disaster-type" name="disaster_type"
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            <option value="flood">Flood</option>
+            <option value="landslide">Landslide</option>
+            <option value="cyclone">Cyclone</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+        <div>
+          <label for="disaster-status" class="block text-xs font-semibold text-slate-700 mb-1">Initial Status</label>
+          <select id="disaster-status" name="status"
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            <option value="closed">Closed (Standby — Safe when another is active)</option>
+            <option value="active">Active (Only if no other disaster is active)</option>
+          </select>
+        </div>
+      </div>
+      <div class="flex justify-end">
+        <button type="submit"
+                class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+          Create Disaster
+        </button>
+      </div>
+    </form>
+
+    {% if disasters %}
+      {# Mobile cards #}
+      <div class="space-y-3 md:hidden">
+        {% for d in disasters %}
+          <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="text-xs text-slate-500">Disaster #{{ d.disaster_id }} &middot; {{ d.disaster_type | capitalize }}</div>
+                <h3 class="text-base font-bold text-slate-900">{{ d.name }}</h3>
+              </div>
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0
+                {% if d.status == 'active' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+                {{ d.status }}
+              </span>
+            </div>
+            <div class="text-xs text-slate-600 space-y-0.5">
+              <div>Started: {{ d.started_at.strftime('%Y-%m-%d %H:%M') if d.started_at else '—' }}</div>
+              <div>Ended: {{ d.ended_at.strftime('%Y-%m-%d %H:%M') if d.ended_at else '—' }}</div>
+            </div>
+            <div>
+              {% if d.status == 'active' %}
+                <button type="button" data-action="close" data-disaster-id="{{ d.disaster_id }}"
+                        class="disaster-action-btn w-full min-h-[44px] px-4 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-sm font-semibold transition">
+                  Close Disaster
+                </button>
+              {% else %}
+                <button type="button" data-action="activate" data-disaster-id="{{ d.disaster_id }}"
+                        class="disaster-action-btn w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition">
+                  Activate Disaster
+                </button>
+              {% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+
+      {# Desktop table #}
+      <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-3">ID</th>
+                <th class="px-4 py-3">Disaster Name</th>
+                <th class="px-4 py-3">Type</th>
+                <th class="px-4 py-3">Status</th>
+                <th class="px-4 py-3">Started</th>
+                <th class="px-4 py-3">Ended</th>
+                <th class="px-4 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for d in disasters %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-3 font-bold text-slate-900">#{{ d.disaster_id }}</td>
+                  <td class="px-4 py-3 font-semibold text-slate-900">{{ d.name }}</td>
+                  <td class="px-4 py-3 text-slate-700">{{ d.disaster_type | capitalize }}</td>
+                  <td class="px-4 py-3">
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold
+                      {% if d.status == 'active' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+                      {{ d.status }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 text-xs text-slate-600">{{ d.started_at.strftime('%Y-%m-%d %H:%M') if d.started_at else '—' }}</td>
+                  <td class="px-4 py-3 text-xs text-slate-600">{{ d.ended_at.strftime('%Y-%m-%d %H:%M') if d.ended_at else '—' }}</td>
+                  <td class="px-4 py-3 text-right whitespace-nowrap">
+                    {% if d.status == 'active' %}
+                      <button type="button" data-action="close" data-disaster-id="{{ d.disaster_id }}"
+                              class="disaster-action-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold transition">
+                        Close Disaster
+                      </button>
+                    {% else %}
+                      <button type="button" data-action="activate" data-disaster-id="{{ d.disaster_id }}"
+                              class="disaster-action-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">
+                        Activate
+                      </button>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {% else %}
+      <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center text-slate-600 text-sm">
+        No disasters found.
+      </div>
+    {% endif %}
+
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm">
+      <div class="text-slate-600">
+        Page <span class="font-semibold text-slate-900">{{ page }}</span> of
+        <span class="font-semibold text-slate-900">{{ total_pages }}</span>
+        ({{ total_count }} total disasters)
+      </div>
+      <div class="flex items-center gap-2">
+        {% if page > 1 %}
+          <a href="/admin/disasters?tab=disasters&amp;page={{ page - 1 }}&amp;per_page={{ per_page }}"
+             class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+            &larr; Previous
+          </a>
+        {% endif %}
+        {% if page < total_pages %}
+          <a href="/admin/disasters?tab=disasters&amp;page={{ page + 1 }}&amp;per_page={{ per_page }}"
+             class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+            Next &rarr;
+          </a>
+        {% endif %}
+      </div>
+    </div>
+
+  {% elif tab == 'camp_hub' %}
+    {# ── Tab 2: Camp -> Hub Links ────────────────────────────────────────── #}
+    <form class="assignment-form bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4"
+          data-endpoint="/admin/camp-hub-assign" data-tab="camp_hub">
+      <h2 class="text-base font-bold text-slate-900">Assign or Reassign Camp to Active Hub</h2>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="ch-camp-id" class="block text-xs font-semibold text-slate-700 mb-1">Open Camp</label>
+          <select id="ch-camp-id" name="camp_id" required
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Open Camp --</option>
+            {% for c in open_camps %}
+              <option value="{{ c.camp_id }}">#{{ c.camp_id }} {{ c.name }} ({{ c.district }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="ch-hub-id" class="block text-xs font-semibold text-slate-700 mb-1">Active Hub</label>
+          <select id="ch-hub-id" name="hub_id" required
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Active Hub --</option>
+            {% for h in active_hubs %}
+              <option value="{{ h.hub_id }}">Hub #{{ h.hub_id }} — {{ h.hub_name }} ({{ h.district }})</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <button type="submit"
+              class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+        Save Camp-Hub Assignment
+      </button>
+    </form>
+
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase text-slate-600">
+              <th class="px-4 py-3">Camp</th>
+              <th class="px-4 py-3">Hub</th>
+              <th class="px-4 py-3">Assigned From</th>
+              <th class="px-4 py-3">Status</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200">
+            {% for a in camp_hub_assignments %}
+              <tr>
+                <td class="px-4 py-3 font-medium text-slate-900">#{{ a.camp_id }} {{ a.camp_name }}</td>
+                <td class="px-4 py-3 text-slate-700">Hub #{{ a.hub_id }} — {{ a.hub_name }}</td>
+                <td class="px-4 py-3 text-xs text-slate-600">{{ a.assigned_from.strftime('%Y-%m-%d %H:%M') if a.assigned_from else '—' }}</td>
+                <td class="px-4 py-3">
+                  {% if a.assigned_to is none %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Active</span>
+                  {% else %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">Ended {{ a.assigned_to.strftime('%Y-%m-%d') }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% else %}
+              <tr><td colspan="4" class="px-4 py-6 text-center text-slate-500">No camp-to-hub assignments recorded.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+  {% elif tab == 'officers' %}
+    {# ── Tab 3: Camp Officers ────────────────────────────────────────────── #}
+    <form class="assignment-form bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4"
+          data-endpoint="/admin/assign-officer" data-tab="officers">
+      <h2 class="text-base font-bold text-slate-900">Assign or Rotate Camp Officer</h2>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="off-user-id" class="block text-xs font-semibold text-slate-700 mb-1">Camp Officer</label>
+          <select id="off-user-id" name="user_id" required
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Officer --</option>
+            {% for u in officers %}
+              <option value="{{ u.user_id }}">{{ u.full_name }} (@{{ u.username }}){% if u.district %} — {{ u.district }}{% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="off-camp-id" class="block text-xs font-semibold text-slate-700 mb-1">Open Camp</label>
+          <select id="off-camp-id" name="camp_id" required
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Open Camp --</option>
+            {% for c in open_camps %}
+              <option value="{{ c.camp_id }}">#{{ c.camp_id }} {{ c.name }} ({{ c.district }})</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <button type="submit"
+              class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+        Assign Camp Officer
+      </button>
+    </form>
+
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase text-slate-600">
+              <th class="px-4 py-3">Officer</th>
+              <th class="px-4 py-3">Camp</th>
+              <th class="px-4 py-3">Assigned From</th>
+              <th class="px-4 py-3">Status</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200">
+            {% for a in officer_assignments %}
+              <tr>
+                <td class="px-4 py-3 font-medium text-slate-900">{{ a.full_name }} <span class="text-xs text-slate-500">(@{{ a.username }})</span></td>
+                <td class="px-4 py-3 text-slate-700">#{{ a.camp_id }} {{ a.camp_name }}</td>
+                <td class="px-4 py-3 text-xs text-slate-600">{{ a.assigned_from.strftime('%Y-%m-%d %H:%M') if a.assigned_from else '—' }}</td>
+                <td class="px-4 py-3">
+                  {% if a.assigned_to is none %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Active</span>
+                  {% else %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">Ended {{ a.assigned_to.strftime('%Y-%m-%d') }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% else %}
+              <tr><td colspan="4" class="px-4 py-6 text-center text-slate-500">No camp officer assignments recorded.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+  {% else %}
+    {# ── Tab 4: Hub Coordinators ─────────────────────────────────────────── #}
+    <form class="assignment-form bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4"
+          data-endpoint="/admin/assign-hub-coordinator" data-tab="hub_coordinators">
+      <h2 class="text-base font-bold text-slate-900">Assign or Rotate Hub Coordinator</h2>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="hc-user-id" class="block text-xs font-semibold text-slate-700 mb-1">Hub Coordinator</label>
+          <select id="hc-user-id" name="user_id" required
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Coordinator --</option>
+            {% for u in coordinators %}
+              <option value="{{ u.user_id }}">{{ u.full_name }} (@{{ u.username }}){% if u.district %} — {{ u.district }}{% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="hc-hub-id" class="block text-xs font-semibold text-slate-700 mb-1">Active Hub</label>
+          <select id="hc-hub-id" name="hub_id" required
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Active Hub --</option>
+            {% for h in active_hubs %}
+              <option value="{{ h.hub_id }}">Hub #{{ h.hub_id }} — {{ h.hub_name }} ({{ h.district }})</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <button type="submit"
+              class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+        Assign Hub Coordinator
+      </button>
+    </form>
+
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase text-slate-600">
+              <th class="px-4 py-3">Coordinator</th>
+              <th class="px-4 py-3">Hub</th>
+              <th class="px-4 py-3">Assigned From</th>
+              <th class="px-4 py-3">Status</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200">
+            {% for a in hub_coordinator_assignments %}
+              <tr>
+                <td class="px-4 py-3 font-medium text-slate-900">{{ a.full_name }} <span class="text-xs text-slate-500">(@{{ a.username }})</span></td>
+                <td class="px-4 py-3 text-slate-700">Hub #{{ a.hub_id }} — {{ a.hub_name }}</td>
+                <td class="px-4 py-3 text-xs text-slate-600">{{ a.assigned_from.strftime('%Y-%m-%d %H:%M') if a.assigned_from else '—' }}</td>
+                <td class="px-4 py-3">
+                  {% if a.assigned_to is none %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Active</span>
+                  {% else %}
+                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">Ended {{ a.assigned_to.strftime('%Y-%m-%d') }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% else %}
+              <tr><td colspan="4" class="px-4 py-6 text-center text-slate-500">No hub coordinator assignments recorded.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const feedback = document.getElementById("disaster-feedback");
+
+    function showFeedback(msg, isError) {
+      feedback.textContent = msg;
+      feedback.className = isError
+        ? "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+        : "rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900";
+      feedback.classList.remove("hidden");
+    }
+
+    const createForm = document.getElementById("create-disaster-form");
+    if (createForm) {
+      createForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const formData = new FormData(createForm);
+        const payload = {
+          name: (formData.get("name") || "").toString().trim(),
+          disaster_type: (formData.get("disaster_type") || "flood").toString(),
+          status: (formData.get("status") || "closed").toString()
+        };
+        try {
+          const resp = await fetch("/admin/disasters", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok) {
+            window.location.assign("/admin/disasters?tab=disasters&saved=1");
+            return;
+          }
+          showFeedback(data.detail || "Could not create disaster.", true);
+        } catch (_err) {
+          showFeedback("Network error while creating disaster.", true);
+        }
+      });
+    }
+
+    document.querySelectorAll(".disaster-action-btn").forEach((btn) => {
+      btn.addEventListener("click", async function () {
+        const id = btn.getAttribute("data-disaster-id");
+        const action = btn.getAttribute("data-action");
+        btn.disabled = true;
+        try {
+          const resp = await fetch(`/admin/disasters/${id}/${action}`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok) {
+            window.location.assign("/admin/disasters?tab=disasters&saved=1");
+            return;
+          }
+          showFeedback(data.detail || "Action failed.", true);
+        } catch (_err) {
+          showFeedback("Network error while updating disaster.", true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    document.querySelectorAll(".assignment-form").forEach((form) => {
+      form.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const endpoint = form.getAttribute("data-endpoint");
+        const tabKey = form.getAttribute("data-tab");
+        const payload = {};
+        new FormData(form).forEach((val, key) => {
+          if (val !== "") payload[key] = Number(val);
+        });
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok) {
+            window.location.assign(`/admin/disasters?tab=${tabKey}&saved=1`);
+            return;
+          }
+          showFeedback(data.detail || "Could not save assignment.", true);
+        } catch (_err) {
+          showFeedback("Network error while saving assignment.", true);
+        }
+      });
+    });
+  })();
+</script>
+{% endblock %}

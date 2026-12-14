@@ -9,7 +9,7 @@
 {% elif nav_role == 'hub_coordinator' %}
   {% set home_url = '/stock' %}
 {% elif nav_role == 'donor' %}
-  {% set home_url = '/items' %}
+  {% set home_url = '/donor/requirements' %}
 {% else %}
   {% set home_url = '/login' %}
 {% endif %}
@@ -44,16 +44,19 @@
           {% endif %}
         </div>
 
-        {# Center: Desktop Role-Scoped Links (only pages that exist today) #}
-        <nav class="hidden md:flex items-center gap-1 text-sm font-medium" aria-label="Primary navigation">
+        {# Center: Desktop Role-Scoped Links #}
+        <nav class="hidden md:flex items-center gap-1 text-xs lg:text-sm font-medium flex-wrap" aria-label="Primary navigation">
           {% if nav_role == 'admin' %}
-            <a href="/camps" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Camps</a>
-            <a href="/priority/latest" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/priority') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Priority</a>
-            <a href="/allocation/latest" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocation</a>
-            <a href="/requests" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/requests') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Requests</a>
-            <a href="/hubs" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hubs</a>
-            <a href="/stock" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
-            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+            <a href="/camps" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Camps</a>
+            <a href="/priority/latest" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/priority') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Priority</a>
+            <a href="/allocation/latest" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocation</a>
+            <a href="/requests" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/requests') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Requests</a>
+            <a href="/hubs" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hubs</a>
+            <a href="/stock" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
+            <a href="/admin/disasters" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/disasters') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Disasters</a>
+            <a href="/admin/donations" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/donations') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Donations</a>
+            <a href="/admin/users" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/users') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Users</a>
+            <a href="/items" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% elif nav_role == 'camp_officer' %}
             {% if nav_user.camp_id %}
               <a href="/camps/{{ nav_user.camp_id }}/update" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps/') and req_path.endswith('/update') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
@@ -71,6 +74,9 @@
             <a href="/allocation" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
             <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% elif nav_role == 'donor' %}
+            <a href="/donor/requirements" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/donor/requirements') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Open Needs &amp; Hubs</a>
+            <a href="/donations" class="px-3 py-2 rounded-md transition {% if req_path == '/donations' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">New Pledge</a>
+            <a href="/donor/history" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/donor/history') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Pledges</a>
             <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% else %}
             <a href="/login" class="px-3 py-2 rounded-md transition {% if req_path == '/login' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Sign In</a>
@@ -161,6 +167,9 @@
         <a href="/requests" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Requests</a>
         <a href="/hubs" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Hubs</a>
         <a href="/stock" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Hub Cockpit</a>
+        <a href="/admin/disasters" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Disasters</a>
+        <a href="/admin/donations" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Donations</a>
+        <a href="/admin/users" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Users</a>
         <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
       {% elif nav_role == 'camp_officer' %}
         {% if nav_user.camp_id %}
@@ -180,6 +189,9 @@
         <a href="/allocation" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Allocations</a>
         <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
       {% elif nav_role == 'donor' %}
+        <a href="/donor/requirements" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Open Needs &amp; Hubs</a>
+        <a href="/donations" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">New Pledge</a>
+        <a href="/donor/history" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">My Pledges</a>
         <a href="/items" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Catalog</a>
       {% else %}
         <a href="/login" class="flex items-center min-h-[44px] px-3 rounded-lg text-sm font-medium text-slate-200 hover:bg-slate-800">Sign In</a>

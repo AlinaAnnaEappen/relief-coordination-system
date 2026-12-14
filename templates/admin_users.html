@@ -1,0 +1,362 @@
+{% extends "base.html" %}
+
+{% block title %}Users &amp; OTP Invites — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div>
+    <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Users &amp; Official Invites</h1>
+    <p class="text-sm text-slate-600 mt-0.5">
+      Invite government officials with a 6-digit OTP and manage staff &amp; donor accounts.
+    </p>
+  </div>
+
+  <div id="users-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── Tabs ──────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist">
+    <a href="/admin/users?tab=directory"
+       role="tab"
+       aria-selected="{{ 'true' if tab == 'directory' else 'false' }}"
+       class="inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if tab == 'directory' %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+      Staff &amp; Donors Directory
+    </a>
+    <a href="/admin/users?tab=invite"
+       role="tab"
+       aria-selected="{{ 'true' if tab == 'invite' else 'false' }}"
+       class="inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if tab == 'invite' %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+      Invite Official (OTP)
+    </a>
+  </div>
+
+  {% if tab == 'invite' %}
+    {# ── Tab: Invite Official (OTP) ──────────────────────────────────────── #}
+    <div class="max-w-xl bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Invite Official</h2>
+        <p class="text-xs text-slate-600 mt-0.5">
+          Generates a 6-digit activation OTP valid for {{ otp_expiry_minutes }} minutes.
+          {% if not smtp_enabled %}
+            Demo mode active (SMTP unset): the generated code will appear below after submitting.
+          {% endif %}
+        </p>
+      </div>
+
+      <div id="invite-result" class="hidden rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950 space-y-2" role="status">
+        <p id="invite-result-message" class="font-semibold"></p>
+        <div id="invite-otp-wrap" class="hidden rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-amber-950">
+          <div class="text-xs font-semibold uppercase tracking-wide">Demo Invite OTP</div>
+          <div id="invite-otp-code" class="text-xl font-extrabold font-mono tracking-widest mt-0.5"></div>
+          <div class="text-xs mt-1">Share this code with the official to activate at <code class="font-mono">/auth/accept-invite</code>.</div>
+        </div>
+      </div>
+
+      <form id="invite-official-form" class="space-y-4" novalidate>
+        <div>
+          <label for="inv-full-name" class="block text-sm font-semibold text-slate-800 mb-1">Full Name</label>
+          <input type="text" id="inv-full-name" name="full_name" required minlength="2"
+                 placeholder="e.g. Asha Menon"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="inv-username" class="block text-sm font-semibold text-slate-800 mb-1">Username</label>
+            <input type="text" id="inv-username" name="username" required minlength="3"
+                   placeholder="e.g. officer_ekm2"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+          <div>
+            <label for="inv-role" class="block text-sm font-semibold text-slate-800 mb-1">Role</label>
+            <select id="inv-role" name="role" required
+                    class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+              <option value="camp_officer">Camp Officer</option>
+              <option value="hub_coordinator">Hub Coordinator</option>
+              <option value="admin">Admin</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="inv-email" class="block text-sm font-semibold text-slate-800 mb-1">
+              Email {% if smtp_enabled %}(Required){% else %}(Optional in Demo){% endif %}
+            </label>
+            <input type="email" id="inv-email" name="email" {% if smtp_enabled %}required{% endif %}
+                   placeholder="official@kerala.gov.in"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+          <div>
+            <label for="inv-district" class="block text-sm font-semibold text-slate-800 mb-1">District</label>
+            <select id="inv-district" name="district_id"
+                    class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+              <option value="">-- Optional District --</option>
+              {% for dist in districts %}
+                <option value="{{ dist.district_id }}">{{ dist.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <button type="submit" id="invite-submit-btn"
+                class="w-full min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+          Generate 6-Digit Invite OTP
+        </button>
+      </form>
+    </div>
+
+  {% else %}
+    {# ── Tab: Directory & Active Assignments ─────────────────────────────── #}
+    <form method="get" action="/admin/users" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+      <input type="hidden" name="tab" value="directory">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div>
+          <label for="f-role" class="block text-xs font-semibold text-slate-700 mb-1">Role</label>
+          <select id="f-role" name="role"
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="all" {% if selected_role == 'all' %}selected{% endif %}>All Roles</option>
+            <option value="admin" {% if selected_role == 'admin' %}selected{% endif %}>Admin</option>
+            <option value="camp_officer" {% if selected_role == 'camp_officer' %}selected{% endif %}>Camp Officer</option>
+            <option value="hub_coordinator" {% if selected_role == 'hub_coordinator' %}selected{% endif %}>Hub Coordinator</option>
+            <option value="donor" {% if selected_role == 'donor' %}selected{% endif %}>Donor</option>
+          </select>
+        </div>
+        <div>
+          <label for="f-active" class="block text-xs font-semibold text-slate-700 mb-1">Account Status</label>
+          <select id="f-active" name="active"
+                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="all" {% if selected_active == 'all' %}selected{% endif %}>All</option>
+            <option value="true" {% if selected_active == 'true' %}selected{% endif %}>Active</option>
+            <option value="false" {% if selected_active == 'false' %}selected{% endif %}>Pending OTP / Disabled</option>
+          </select>
+        </div>
+        <div>
+          <label for="f-search" class="block text-xs font-semibold text-slate-700 mb-1">Search</label>
+          <input type="text" id="f-search" name="search" value="{{ search_query }}" placeholder="Username or name"
+                 class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+        </div>
+        <div class="flex items-end gap-2">
+          <button type="submit"
+                  class="flex-1 min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+            Filter
+          </button>
+          <a href="/admin/users?tab=directory"
+             class="inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+            Reset
+          </a>
+        </div>
+      </div>
+    </form>
+
+    {% if users %}
+      {# Mobile cards #}
+      <div class="space-y-3 md:hidden">
+        {% for u in users %}
+          <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="font-bold text-slate-900">{{ u.full_name }}</div>
+                <div class="text-xs text-slate-500">@{{ u.username }} &middot; {{ u.role }}</div>
+              </div>
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0
+                {% if u.verification_status == 'Active' %}bg-emerald-100 text-emerald-800
+                {% elif u.verification_status == 'Pending OTP' %}bg-amber-100 text-amber-900
+                {% else %}bg-slate-200 text-slate-700{% endif %}">
+                {{ u.verification_status }}
+              </span>
+            </div>
+            <div class="text-xs text-slate-600 space-y-0.5">
+              <div>District: {{ u.district or '—' }}</div>
+              <div>Assignment: {{ u.active_assignment or '—' }}</div>
+            </div>
+            <div>
+              {% if current_user and u.user_id == current_user.user_id %}
+                <span class="inline-flex px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">Current Admin (You)</span>
+              {% else %}
+                <button type="button" data-user-id="{{ u.user_id }}"
+                        class="toggle-user-btn w-full min-h-[44px] px-4 rounded-xl border text-sm font-semibold transition
+                        {% if u.active %}border-red-300 bg-red-50 hover:bg-red-100 text-red-800{% else %}border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800{% endif %}">
+                  {% if u.active %}Deactivate{% else %}Activate{% endif %}
+                </button>
+              {% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+
+      {# Desktop table #}
+      <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-3">User</th>
+                <th class="px-4 py-3">Role</th>
+                <th class="px-4 py-3">District</th>
+                <th class="px-4 py-3">Active Assignment</th>
+                <th class="px-4 py-3">Verification</th>
+                <th class="px-4 py-3 text-right">Account</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for u in users %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-3">
+                    <div class="font-semibold text-slate-900">{{ u.full_name }}</div>
+                    <div class="text-xs text-slate-500">#{{ u.user_id }} &middot; @{{ u.username }}</div>
+                  </td>
+                  <td class="px-4 py-3">
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-800">
+                      {{ u.role }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 text-slate-700">{{ u.district or '—' }}</td>
+                  <td class="px-4 py-3 text-xs text-slate-700">{{ u.active_assignment or '—' }}</td>
+                  <td class="px-4 py-3">
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold
+                      {% if u.verification_status == 'Active' %}bg-emerald-100 text-emerald-800
+                      {% elif u.verification_status == 'Pending OTP' %}bg-amber-100 text-amber-900
+                      {% else %}bg-slate-200 text-slate-700{% endif %}">
+                      {{ u.verification_status }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 text-right whitespace-nowrap">
+                    {% if current_user and u.user_id == current_user.user_id %}
+                      <span class="inline-flex px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">You</span>
+                    {% else %}
+                      <button type="button" data-user-id="{{ u.user_id }}"
+                              class="toggle-user-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl border text-xs font-semibold transition
+                              {% if u.active %}border-red-300 bg-red-50 hover:bg-red-100 text-red-800{% else %}border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800{% endif %}">
+                        {% if u.active %}Deactivate{% else %}Activate{% endif %}
+                      </button>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {% else %}
+      <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center text-slate-600 text-sm">
+        No users matched your filters.
+      </div>
+    {% endif %}
+
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm">
+      <div class="text-slate-600">
+        Page <span class="font-semibold text-slate-900">{{ page }}</span> of
+        <span class="font-semibold text-slate-900">{{ total_pages }}</span>
+        ({{ total_count }} total users, {{ per_page }}/page)
+      </div>
+      <div class="flex items-center gap-2">
+        {% if page > 1 %}
+          <a href="/admin/users?tab=directory&amp;page={{ page - 1 }}&amp;per_page={{ per_page }}&amp;role={{ selected_role }}&amp;active={{ selected_active }}&amp;search={{ search_query|urlencode }}"
+             class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+            &larr; Previous
+          </a>
+        {% endif %}
+        {% if page < total_pages %}
+          <a href="/admin/users?tab=directory&amp;page={{ page + 1 }}&amp;per_page={{ per_page }}&amp;role={{ selected_role }}&amp;active={{ selected_active }}&amp;search={{ search_query|urlencode }}"
+             class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+            Next &rarr;
+          </a>
+        {% endif %}
+      </div>
+    </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const feedback = document.getElementById("users-feedback");
+
+    function showFeedback(msg, isError) {
+      feedback.textContent = msg;
+      feedback.className = isError
+        ? "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+        : "rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900";
+      feedback.classList.remove("hidden");
+    }
+
+    const inviteForm = document.getElementById("invite-official-form");
+    if (inviteForm) {
+      inviteForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        feedback.classList.add("hidden");
+        const submitBtn = document.getElementById("invite-submit-btn");
+        const resultCard = document.getElementById("invite-result");
+        const resultMsg = document.getElementById("invite-result-message");
+        const otpWrap = document.getElementById("invite-otp-wrap");
+        const otpCodeEl = document.getElementById("invite-otp-code");
+
+        const formData = new FormData(inviteForm);
+        const payload = {
+          full_name: (formData.get("full_name") || "").toString().trim(),
+          username: (formData.get("username") || "").toString().trim(),
+          role: (formData.get("role") || "camp_officer").toString()
+        };
+        const emailVal = (formData.get("email") || "").toString().trim();
+        const distVal = (formData.get("district_id") || "").toString().trim();
+        if (emailVal) payload.email = emailVal;
+        if (distVal) payload.district_id = Number(distVal);
+
+        submitBtn.disabled = true;
+        resultCard.classList.add("hidden");
+        otpWrap.classList.add("hidden");
+        try {
+          const resp = await fetch("/admin/users/invite", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.status === 201) {
+            resultMsg.textContent = data.message || "Invite created.";
+            if (data.otp) {
+              otpCodeEl.textContent = data.otp;
+              otpWrap.classList.remove("hidden");
+            }
+            resultCard.classList.remove("hidden");
+            inviteForm.reset();
+            return;
+          }
+          showFeedback(data.detail || "Could not invite user.", true);
+        } catch (_err) {
+          showFeedback("Network error while creating invite.", true);
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+    }
+
+    document.querySelectorAll(".toggle-user-btn").forEach((btn) => {
+      btn.addEventListener("click", async function () {
+        const uid = btn.getAttribute("data-user-id");
+        btn.disabled = true;
+        try {
+          const resp = await fetch(`/admin/users/${uid}/toggle-active`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok) {
+            window.location.reload();
+            return;
+          }
+          showFeedback(data.detail || "Could not update account status.", true);
+        } catch (_err) {
+          showFeedback("Network error while updating account status.", true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  })();
+</script>
+{% endblock %}

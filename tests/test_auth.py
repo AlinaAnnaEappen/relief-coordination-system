@@ -1128,7 +1128,7 @@ class TestAuthUIShellAndErrorPages(unittest.TestCase):
         self.assertIn("text/html", html_403.headers.get("content-type", ""))
         self.assertIn("Error 403", html_403.text)
         self.assertIn("Access Denied", html_403.text)
-        self.assertIn('href="/items"', html_403.text)
+        self.assertIn('href="/donor/requirements"', html_403.text)
 
         # Same 403 with JSON Accept / ?format=json -> JSONResponse
         json_403 = client.get("/admin/disasters", headers={"Accept": "application/json"})
