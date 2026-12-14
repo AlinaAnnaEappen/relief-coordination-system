@@ -216,15 +216,37 @@ def suggest_transfers(conn, disaster_id: Optional[int] = None) -> List[Dict[str,
                       AND expiry_date IS NOT NULL
                       AND expiry_date < CURRENT_DATE
                     GROUP BY hub_id, item_id
+                ),
+                eligible_per_hub_item AS (
+                    SELECT hub_id, item_id, SUM(qty_remaining) AS eligible_batched_total
+                    FROM stock_batches
+                    WHERE qty_remaining > 0
+                      AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+                    GROUP BY hub_id, item_id
                 )
                 SELECT s.hub_id, s.item_id,
-                       GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) AS qty_usable
+                       GREATEST(
+                           0,
+                           LEAST(
+                               s.qty_available - COALESCE(ep.expired_qty, 0),
+                               COALESCE(eb.eligible_batched_total, 0)
+                           )
+                       ) AS qty_usable
                 FROM stock s
                 JOIN disaster_hubs dh ON s.hub_id = dh.hub_id
-                LEFT JOIN expired_per_hub_item ep ON s.hub_id = ep.hub_id AND s.item_id = ep.item_id
+                LEFT JOIN expired_per_hub_item ep
+                  ON s.hub_id = ep.hub_id AND s.item_id = ep.item_id
+                LEFT JOIN eligible_per_hub_item eb
+                  ON s.hub_id = eb.hub_id AND s.item_id = eb.item_id
                 WHERE dh.disaster_id = %s
                   AND dh.status = 'active'
-                  AND GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) > 0;
+                  AND GREATEST(
+                          0,
+                          LEAST(
+                              s.qty_available - COALESCE(ep.expired_qty, 0),
+                              COALESCE(eb.eligible_batched_total, 0)
+                          )
+                      ) > 0;
                 """,
                 (active_disaster_id,),
             )
@@ -545,11 +567,23 @@ def approve_transfer(
                     approved_by = %s,
                     approved_at = now()
                 WHERE transfer_id = %s
+                  AND status = 'suggested'
                 RETURNING {_TRANSFER_RETURNING_COLS};
                 """,
                 (user_id, int(transfer_id)),
             )
-            updated = dict(cur.fetchone())
+            if cur.rowcount == 0:
+                raise TransferError(
+                    409,
+                    f"Transfer #{transfer_id} could not be approved because its status changed concurrently.",
+                )
+            updated_row = cur.fetchone()
+            if not updated_row:
+                raise TransferError(
+                    409,
+                    f"Transfer #{transfer_id} could not be approved because its status changed concurrently.",
+                )
+            updated = dict(updated_row)
 
         conn.commit()
         return updated
@@ -592,7 +626,9 @@ def cancel_transfer(
                     f"Transfer #{transfer_id} cannot be cancelled from status '{row['status']}'.",
                 )
 
-            if row["status"] == "approved":
+            expected_status = row["status"]
+
+            if expected_status == "approved":
                 from_hub_id = int(row["from_hub_id"])
                 item_id = int(row["item_id"])
                 expected_qty = int(row["qty"])
@@ -670,11 +706,23 @@ def cancel_transfer(
                 UPDATE hub_transfers
                 SET status = 'cancelled'
                 WHERE transfer_id = %s
+                  AND status = %s
                 RETURNING {_TRANSFER_RETURNING_COLS};
                 """,
-                (int(transfer_id),),
+                (int(transfer_id), expected_status),
             )
-            updated = dict(cur.fetchone())
+            if cur.rowcount == 0:
+                raise TransferError(
+                    409,
+                    f"Transfer #{transfer_id} could not be cancelled because its status changed concurrently.",
+                )
+            updated_row = cur.fetchone()
+            if not updated_row:
+                raise TransferError(
+                    409,
+                    f"Transfer #{transfer_id} could not be cancelled because its status changed concurrently.",
+                )
+            updated = dict(updated_row)
 
         conn.commit()
         return updated
