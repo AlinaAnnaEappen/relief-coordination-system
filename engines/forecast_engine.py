@@ -2241,3 +2241,54 @@ def get_forecast_vs_actual(
             "model": empty_model_meta,
             "error": f"{type(exc).__name__}: {exc}"[:240],
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Day 6: Pure Evaluation Metric Helpers (Append-Only)
+# ---------------------------------------------------------------------------
+
+
+def mean_absolute_error(
+    y_true: Sequence[float], y_pred: Sequence[float]
+) -> float:
+    """Return Mean Absolute Error (MAE); returns ``0.0`` for empty sequences."""
+    if len(y_true) != len(y_pred):
+        raise ValueError("y_true and y_pred must have equal length.")
+    n = len(y_true)
+    if n == 0:
+        return 0.0
+    return float(sum(abs(float(t) - float(p)) for t, p in zip(y_true, y_pred)) / n)
+
+
+def pinball_loss(
+    y_true: Sequence[float], y_pred: Sequence[float], quantile: float
+) -> float:
+    """Return mean pinball (quantile) loss at ``quantile`` in ``(0, 1)``; ``0.0`` if empty."""
+    q = float(quantile)
+    if not (0.0 < q < 1.0):
+        raise ValueError("quantile must be strictly between 0 and 1.")
+    if len(y_true) != len(y_pred):
+        raise ValueError("y_true and y_pred must have equal length.")
+    n = len(y_true)
+    if n == 0:
+        return 0.0
+    total = 0.0
+    for t, p in zip(y_true, y_pred):
+        err = float(t) - float(p)
+        total += max(q * err, (q - 1.0) * err)
+    return float(total / n)
+
+
+def interval_coverage(
+    y_true: Sequence[float], low: Sequence[float], high: Sequence[float]
+) -> float:
+    """Return empirical fraction of targets inside ``[low, high]``; ``0.0`` if empty."""
+    if len(y_true) != len(low) or len(y_true) != len(high):
+        raise ValueError("y_true, low, and high must have equal length.")
+    n = len(y_true)
+    if n == 0:
+        return 0.0
+    covered = sum(
+        1 for t, lo, hi in zip(y_true, low, high) if float(lo) <= float(t) <= float(hi)
+    )
+    return float(covered / n)

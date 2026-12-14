@@ -807,5 +807,172 @@ class TestPriorityLatestPaginationDistrictAndOverride(unittest.TestCase):
                 self.assertIsNone(tpl_ctx["district"])
 
 
+class _CountingCursorProxy:
+    """Transparent psycopg2 cursor wrapper counting executed SQL statements."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.executed_sqls = []
+
+    def execute(self, sql, vars=None):
+        self.executed_sqls.append(str(sql))
+        return self._inner.execute(sql, vars)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class TestDay6PriorityBatchBenchmarkAndEdgeCases(unittest.TestCase):
+
+    def setUp(self):
+        self.now = datetime(2026, 12, 14, 10, 0, 0)
+
+    def _build_1000_camps_with_edge_cases(self, real_camp_ids):
+        camps = _make_1000_camp_contexts(self.now)
+        for idx, cid in enumerate(real_camp_ids):
+            camps[idx]["camp_id"] = cid
+        # Edge case 0: zero occupancy, zero capacity, no requests
+        camps[0]["occupancy"] = 0
+        camps[0]["capacity"] = 0
+        camps[0]["children_count"] = 0
+        camps[0]["elderly_count"] = 0
+        camps[0]["pregnant_count"] = 0
+        camps[0]["disabled_count"] = 0
+        camps[0]["has_escalation"] = False
+        camps[0]["oldest_open_request_at"] = None
+        # Edge case 1: positive occupancy with zero capacity, no requests
+        camps[1]["capacity"] = 0
+        camps[1]["has_escalation"] = False
+        camps[1]["oldest_open_request_at"] = None
+        return camps
+
+    def test_edge_case_camps_zero_occ_zero_cap_no_requests(self):
+        camps = [
+            {
+                "camp_id": 101,
+                "occupancy": 0,
+                "capacity": 0,
+                "children_count": 0,
+                "elderly_count": 0,
+                "pregnant_count": 0,
+                "disabled_count": 0,
+                "damage_level": 1,
+                "access_difficulty": 1,
+                "last_supply_at": self.now,
+                "created_at": self.now,
+                "has_escalation": False,
+                "oldest_open_request_at": None,
+            },
+            {
+                "camp_id": 102,
+                "occupancy": 120,
+                "capacity": 0,
+                "children_count": 20,
+                "elderly_count": 10,
+                "pregnant_count": 0,
+                "disabled_count": 0,
+                "damage_level": 3,
+                "access_difficulty": 2,
+                "last_supply_at": None,
+                "created_at": self.now - timedelta(hours=12),
+                "has_escalation": False,
+                "oldest_open_request_at": None,
+            },
+        ]
+        ranked = compute_priority(camps, weights=DEFAULT_SAW_WEIGHTS, now=self.now)
+        self.assertEqual(len(ranked), 2)
+        for row in ranked:
+            self.assertTrue(math.isfinite(row["score"]))
+            self.assertGreaterEqual(row["score"], 0.0)
+            self.assertLessEqual(row["score"], 100.0)
+            for val in row["breakdown"].values():
+                self.assertTrue(math.isfinite(val))
+
+    def test_day6_1000_camp_end_to_end_scoring_and_batch_insert_benchmark(self):
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM priority_scores;")
+                before_scores = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM priority_runs;")
+                before_runs = int(cur.fetchone()[0])
+
+                cur.execute("SELECT camp_id FROM camps ORDER BY camp_id ASC LIMIT 1000;")
+                real_camp_ids = [int(r[0]) for r in cur.fetchall()]
+                self.assertEqual(len(real_camp_ids), 1000)
+
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                camps = self._build_1000_camps_with_edge_cases(real_camp_ids)
+
+                # Warm up statement path inside a rolled-back savepoint
+                warm_ranked = compute_priority(camps, weights=DEFAULT_SAW_WEIGHTS, now=self.now)
+                cur.execute("SAVEPOINT day6_bench_warm;")
+                cur.execute(
+                    """
+                    INSERT INTO priority_runs (disaster_id, run_at, run_by, weights_json)
+                    VALUES (%s, %s, NULL, %s)
+                    RETURNING run_id;
+                    """,
+                    (disaster_id, self.now, json.dumps(DEFAULT_SAW_WEIGHTS)),
+                )
+                warm_run_id = int(cur.fetchone()[0])
+                insert_priority_scores_batch(cur, warm_run_id, warm_ranked, page_size=1000)
+                cur.execute("ROLLBACK TO SAVEPOINT day6_bench_warm;")
+
+                # Timed scoring + single-statement batched insert inside uncommitted tx
+                t_score0 = time.perf_counter()
+                ranked = compute_priority(camps, weights=DEFAULT_SAW_WEIGHTS, now=self.now)
+                score_ms = (time.perf_counter() - t_score0) * 1000.0
+
+                for item in ranked:
+                    self.assertTrue(math.isfinite(item["score"]))
+                    self.assertGreaterEqual(item["score"], 0.0)
+                    self.assertLessEqual(item["score"], 100.0)
+
+                cur.execute(
+                    """
+                    INSERT INTO priority_runs (disaster_id, run_at, run_by, weights_json)
+                    VALUES (%s, %s, NULL, %s)
+                    RETURNING run_id;
+                    """,
+                    (disaster_id, self.now, json.dumps(DEFAULT_SAW_WEIGHTS)),
+                )
+                bench_run_id = int(cur.fetchone()[0])
+
+                proxy_cur = _CountingCursorProxy(cur)
+                t_ins0 = time.perf_counter()
+                inserted = insert_priority_scores_batch(proxy_cur, bench_run_id, ranked, page_size=1000)
+                insert_ms = (time.perf_counter() - t_ins0) * 1000.0
+                total_ms = score_ms + insert_ms
+
+                print(
+                    f"[BENCHMARK] 1000-camp batch priority (Day 6): "
+                    f"score={score_ms:.2f} ms, insert={insert_ms:.2f} ms, total={total_ms:.2f} ms"
+                )
+
+                self.assertEqual(inserted, 1000)
+                insert_stmts = [s for s in proxy_cur.executed_sqls if "INSERT INTO priority_scores" in s]
+                self.assertEqual(len(insert_stmts), 1)
+                self.assertLess(insert_ms, 100.0, f"Batch insert took {insert_ms:.2f} ms (>= 100 ms)")
+                self.assertLess(total_ms, 2000.0, f"Total score+insert took {total_ms:.2f} ms (>= 2000 ms)")
+        finally:
+            conn.rollback()
+            conn.close()
+
+        verify_conn = get_conn()
+        try:
+            with verify_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM priority_scores;")
+                self.assertEqual(int(cur.fetchone()[0]), before_scores)
+                cur.execute("SELECT COUNT(*) FROM priority_runs;")
+                self.assertEqual(int(cur.fetchone()[0]), before_runs)
+        finally:
+            verify_conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

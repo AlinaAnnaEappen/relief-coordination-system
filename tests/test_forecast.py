@@ -1138,5 +1138,64 @@ class TestForecastWarmCacheAndNonBlocking(unittest.TestCase):
                     sys.modules.update(saved)
 
 
+class TestDay6ForecastMetricsAndMultiSeedEval(unittest.TestCase):
+
+    def test_pure_eval_metric_helpers_hand_empty_zeros_and_errors(self):
+        # Hand-computed exact values
+        y_t = [10.0, 20.0]
+        y_p = [13.0, 16.0]
+        self.assertAlmostEqual(forecast_engine.mean_absolute_error(y_t, y_p), 3.5, places=9)
+
+        y_p2 = [12.0, 15.0]
+        self.assertAlmostEqual(forecast_engine.pinball_loss(y_t, y_p2, 0.1), 1.15, places=9)
+        self.assertAlmostEqual(forecast_engine.pinball_loss(y_t, y_p2, 0.5), 1.75, places=9)
+        self.assertAlmostEqual(forecast_engine.pinball_loss(y_t, y_p2, 0.9), 2.35, places=9)
+
+        cov = forecast_engine.interval_coverage([5.0, 10.0, 15.0], [6.0, 10.0, 14.0], [9.0, 12.0, 15.0])
+        self.assertAlmostEqual(cov, 2.0 / 3.0, places=9)
+
+        # Empty sequences -> finite 0.0, no ZeroDivisionError or NaN
+        self.assertEqual(forecast_engine.mean_absolute_error([], []), 0.0)
+        self.assertEqual(forecast_engine.pinball_loss([], [], 0.5), 0.0)
+        self.assertEqual(forecast_engine.interval_coverage([], [], []), 0.0)
+
+        # All-zero sequences & zero-occupancy forecast rows
+        zeros = [0.0, 0.0, 0.0]
+        self.assertEqual(forecast_engine.mean_absolute_error(zeros, zeros), 0.0)
+        self.assertEqual(forecast_engine.pinball_loss(zeros, zeros, 0.1), 0.0)
+        self.assertEqual(forecast_engine.interval_coverage(zeros, zeros, zeros), 1.0)
+
+        zero_pred = forecast_demand(
+            occupancy=0,
+            vulnerable_share=0.0,
+            damage_level=1,
+            access_difficulty=1,
+            item_group="FW",
+            day_index=0,
+            item_code="FW01",
+            n_updates=5,
+        )
+        self.assertEqual(forecast_engine.mean_absolute_error([0.0], [zero_pred["median"]]), 0.0)
+        self.assertEqual(forecast_engine.interval_coverage([0.0], [zero_pred["low"]], [zero_pred["high"]]), 1.0)
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_day6_three_seed_evaluation_finite_sanity_ranges(self):
+        results = [evaluate_models(seed=s) for s in (42, 7, 123)]
+        for res in results:
+            self.assertTrue(res["is_synthetic"])
+            self.assertEqual(res["split_strategy"], "camp_wise_holdout")
+            self.assertTrue(set(res["train_camp_ids"]).isdisjoint(set(res["holdout_camp_ids"])))
+            self.assertTrue(math.isfinite(res["qrf_mae"]))
+            self.assertGreaterEqual(res["qrf_mae"], 0.0)
+            self.assertTrue(math.isfinite(res["baseline_mae"]))
+            self.assertGreaterEqual(res["baseline_mae"], 0.0)
+            for qk in ("q10", "q50", "q90", "mean"):
+                self.assertTrue(math.isfinite(res["qrf_pinball_loss"][qk]))
+                self.assertGreaterEqual(res["qrf_pinball_loss"][qk], 0.0)
+            self.assertTrue(math.isfinite(res["interval_coverage_80"]))
+            self.assertGreater(res["interval_coverage_80"], 0.0)
+            self.assertLessEqual(res["interval_coverage_80"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
