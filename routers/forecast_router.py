@@ -6,6 +6,8 @@ relief camps:
   - GET /forecast/camp/{camp_id}
 """
 
+import os
+import sys
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -20,9 +22,23 @@ from engines.forecast_engine import (
     get_core_forecast_items,
     load_camp_forecast_context,
     qrf_usable,
+    warmup_model_async,
 )
 
 router = APIRouter(prefix="/forecast", tags=["forecast"])
+
+
+def _should_auto_warmup() -> bool:
+    """Return True unless FORECAST_WARMUP=0 or running inside unittest/pytest."""
+    if os.environ.get("FORECAST_WARMUP", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if "unittest" in sys.modules or "pytest" in sys.modules:
+        return False
+    return True
+
+
+if _should_auto_warmup():
+    warmup_model_async()
 
 
 @router.get("/camp/{camp_id}")

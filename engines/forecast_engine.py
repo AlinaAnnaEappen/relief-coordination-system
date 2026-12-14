@@ -33,9 +33,14 @@ without ``item_code``, a single model would conflate incomparable item scales.
 from __future__ import annotations
 
 import importlib.util
+import logging
+import os
 import random
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+_logger = logging.getLogger(__name__)
 
 # Lazy-import availability check: importing engines.forecast_engine stays safe
 # and fast even on machines without numpy / quantile-forest installed.
@@ -66,6 +71,10 @@ DEFAULT_QRF_PARAMS: Dict[str, Any] = {
 
 _DEFAULT_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _BLENDED_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_MODEL_CACHE_VERSION: int = 0
+_MODEL_TRAIN_LOCK = threading.RLock()
+_WARMUP_STATE_LOCK = threading.Lock()
+_WARMUP_THREAD: Optional[threading.Thread] = None
 
 # ---------------------------------------------------------------------------
 # Constants & Documented Scales
@@ -837,10 +846,24 @@ def _load_qrf_dependencies():
     return np, RandomForestQuantileRegressor
 
 
+def invalidate_model_cache() -> int:
+    """
+    Bump the module-level model version and clear cached QRF model bundles.
+
+    Day 14's ``/admin/forecast/retrain`` endpoint will call this to force the
+    next forecast or background warm-up to retrain a fresh model bundle.
+    """
+    global _MODEL_CACHE_VERSION
+    with _MODEL_TRAIN_LOCK:
+        _MODEL_CACHE_VERSION += 1
+        _DEFAULT_MODEL_CACHE.clear()
+        _BLENDED_MODEL_CACHE.clear()
+        return _MODEL_CACHE_VERSION
+
+
 def clear_model_cache() -> None:
-    """Clears cached default and blended QRF model bundles."""
-    _DEFAULT_MODEL_CACHE.clear()
-    _BLENDED_MODEL_CACHE.clear()
+    """Clears cached default and blended QRF model bundles (bumps model version)."""
+    invalidate_model_cache()
 
 
 def _build_category_maps(
@@ -925,49 +948,65 @@ def train_qrf(
     ``generate_synthetic_history(seed=seed)`` and caches the fitted bundle in
     ``_DEFAULT_MODEL_CACHE`` when ``use_cache=True``.
     """
-    cache_key = (seed, n_estimators, min_samples_leaf, max_samples_leaf)
-    if rows is None and use_cache and cache_key in _DEFAULT_MODEL_CACHE:
-        return _DEFAULT_MODEL_CACHE[cache_key]
+    cache_key = (_MODEL_CACHE_VERSION, seed, n_estimators, min_samples_leaf, max_samples_leaf)
+    if rows is None and use_cache:
+        with _MODEL_TRAIN_LOCK:
+            if cache_key in _DEFAULT_MODEL_CACHE:
+                return _DEFAULT_MODEL_CACHE[cache_key]
 
     np, RandomForestQuantileRegressor = _load_qrf_dependencies()
 
-    train_rows = generate_synthetic_history(seed=seed) if rows is None else list(rows)
-    if not train_rows:
-        raise ValueError("Cannot train QRF on an empty row list.")
+    def _fit_bundle() -> Dict[str, Any]:
+        train_rows = generate_synthetic_history(seed=seed) if rows is None else list(rows)
+        if not train_rows:
+            raise ValueError("Cannot train QRF on an empty row list.")
 
-    t0 = time.perf_counter()
-    group_map, code_map = _build_category_maps(train_rows)
-    X_train, y_train = _encode_rows(train_rows, group_map, code_map)
+        t0 = time.perf_counter()
+        group_map, code_map = _build_category_maps(train_rows)
+        X_train, y_train = _encode_rows(train_rows, group_map, code_map)
 
-    model = RandomForestQuantileRegressor(
-        n_estimators=n_estimators,
-        min_samples_leaf=min_samples_leaf,
-        max_samples_leaf=max_samples_leaf,
-        random_state=seed,
-    )
-    model.fit(X_train, y_train)
-    train_seconds = time.perf_counter() - t0
+        model = RandomForestQuantileRegressor(
+            n_estimators=n_estimators,
+            min_samples_leaf=min_samples_leaf,
+            max_samples_leaf=max_samples_leaf,
+            random_state=seed,
+        )
+        model.fit(X_train, y_train)
+        train_seconds = time.perf_counter() - t0
 
-    bundle: Dict[str, Any] = {
-        "model": model,
-        "group_map": group_map,
-        "code_map": code_map,
-        "feature_names": QRF_FEATURE_NAMES,
-        "seed": seed,
-        "n_train_rows": len(train_rows),
-        "is_synthetic_trained": any(bool(r.get("is_synthetic", False)) for r in train_rows),
-        "hyperparams": {
-            "n_estimators": n_estimators,
-            "min_samples_leaf": min_samples_leaf,
-            "max_samples_leaf": max_samples_leaf,
-            "random_state": seed,
-        },
-        "training_time_seconds": train_seconds,
-    }
+        return {
+            "model": model,
+            "group_map": group_map,
+            "code_map": code_map,
+            "feature_names": QRF_FEATURE_NAMES,
+            "seed": seed,
+            "n_train_rows": len(train_rows),
+            "is_synthetic_trained": any(bool(r.get("is_synthetic", False)) for r in train_rows),
+            "hyperparams": {
+                "n_estimators": n_estimators,
+                "min_samples_leaf": min_samples_leaf,
+                "max_samples_leaf": max_samples_leaf,
+                "random_state": seed,
+            },
+            "training_time_seconds": train_seconds,
+        }
 
     if rows is None and use_cache:
-        _DEFAULT_MODEL_CACHE[cache_key] = bundle
-    return bundle
+        with _MODEL_TRAIN_LOCK:
+            current_key = (
+                _MODEL_CACHE_VERSION,
+                seed,
+                n_estimators,
+                min_samples_leaf,
+                max_samples_leaf,
+            )
+            if current_key in _DEFAULT_MODEL_CACHE:
+                return _DEFAULT_MODEL_CACHE[current_key]
+            bundle = _fit_bundle()
+            _DEFAULT_MODEL_CACHE[current_key] = bundle
+            return bundle
+
+    return _fit_bundle()
 
 
 def forecast_demand(
@@ -982,6 +1021,7 @@ def forecast_demand(
     *,
     is_known_camp: bool = True,
     model_bundle: Optional[Dict[str, Any]] = None,
+    allow_qrf: bool = True,
 ) -> Dict[str, Any]:
     """
     Predict daily demand quantiles ``{low, median, high, source, ...}`` for one camp-item.
@@ -1014,7 +1054,12 @@ def forecast_demand(
         }
 
     clean_occ = 0.0 if occupancy is None else max(0.0, float(occupancy))
-    use_qrf = int(n_updates) >= COLD_START_MIN_UPDATES and bool(is_known_camp) and qrf_usable()
+    use_qrf = (
+        bool(allow_qrf)
+        and int(n_updates) >= COLD_START_MIN_UPDATES
+        and bool(is_known_camp)
+        and qrf_usable()
+    )
 
     if clean_occ == 0.0:
         return {
@@ -1404,36 +1449,42 @@ def load_training_data(
 
 def _get_real_data_count_signature(
     conn: Any, disaster_id: Optional[int]
-) -> Tuple[int, int]:
-    """Cheap COUNT-based cache signature over camp_daily_updates and active request_items."""
+) -> int:
+    """Cheap COUNT-based cache signature over camp_daily_updates (excludes request_items)."""
     if conn is None:
-        return (0, 0)
+        return 0
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT
-                    (SELECT COUNT(*) FROM camp_daily_updates
-                     WHERE (%s IS NULL OR disaster_id = %s)) AS n_updates_total,
-                    (SELECT COUNT(*) FROM requests r
-                     JOIN request_items ri ON r.request_id = ri.request_id
-                     WHERE (%s IS NULL OR r.disaster_id = %s)
-                       AND r.status <> 'cancelled'
-                       AND r.is_draft = FALSE
-                       AND ri.approval_status <> 'rejected') AS n_req_items_total;
+                SELECT COUNT(*) AS n_updates_total
+                FROM camp_daily_updates
+                WHERE (%s IS NULL OR disaster_id = %s);
                 """,
-                (disaster_id, disaster_id, disaster_id, disaster_id),
+                (disaster_id, disaster_id),
             )
             row = cur.fetchone()
         if row is None:
-            return (0, 0)
-        return (
-            int(_row_get(row, "n_updates_total", 0, 0) or 0),
-            int(_row_get(row, "n_req_items_total", 1, 0) or 0),
-        )
+            return 0
+        return int(_row_get(row, "n_updates_total", 0, 0) or 0)
     except Exception:
         _safe_rollback(conn)
-        return (-1, -1)
+        return -1
+
+
+def is_model_ready(
+    *,
+    disaster_id: Optional[int] = None,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+) -> bool:
+    """Return True when a blended QRF model bundle is cached for the current version."""
+    with _MODEL_TRAIN_LOCK:
+        if disaster_id is None:
+            return any(key[0] == _MODEL_CACHE_VERSION for key in _BLENDED_MODEL_CACHE)
+        cache_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
+        return cache_key in _BLENDED_MODEL_CACHE
 
 
 def get_blended_model(
@@ -1448,35 +1499,114 @@ def get_blended_model(
     """
     Return a cached QRF model bundle trained on blended synthetic + pilot rows.
 
-    Reuses the cached bundle unless ``force=True`` or the cheap COUNT-based
-    real-data signature changes.
+    Uses single-flight locking (``_MODEL_TRAIN_LOCK``) and keys the cache by
+    ``(_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)`` so new
+    ``request_items`` rows never invalidate the cache. Call
+    ``invalidate_model_cache()`` (or pass ``force=True``) to retrain.
     """
     count_sig = _get_real_data_count_signature(conn, disaster_id)
-    cache_key = (disaster_id, seed, n_days, n_camps)
+    with _MODEL_TRAIN_LOCK:
+        cache_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
+        if not force and cache_key in _BLENDED_MODEL_CACHE:
+            cached = _BLENDED_MODEL_CACHE[cache_key]
+            if cached.get("count_signature") == count_sig:
+                return cached
 
-    if not force and cache_key in _BLENDED_MODEL_CACHE:
-        cached = _BLENDED_MODEL_CACHE[cache_key]
-        if cached.get("count_signature") == count_sig:
-            return cached
+        data = load_training_data(
+            conn=conn,
+            disaster_id=disaster_id,
+            seed=seed,
+            n_days=n_days,
+            n_camps=n_camps,
+        )
+        bundle = train_qrf(rows=data["rows"], seed=seed, use_cache=False)
+        bundle["n_synthetic"] = data["n_synthetic"]
+        bundle["n_real"] = data["n_real"]
+        bundle["n_real_camps"] = data["n_real_camps"]
+        bundle["has_real_data"] = data["has_real_data"]
+        bundle["real_data_error"] = data["real_data_error"]
+        bundle["is_synthetic_trained"] = data["n_synthetic"] > 0
+        bundle["count_signature"] = count_sig
+        bundle["model_version"] = _MODEL_CACHE_VERSION
 
-    data = load_training_data(
-        conn=conn,
-        disaster_id=disaster_id,
-        seed=seed,
-        n_days=n_days,
-        n_camps=n_camps,
-    )
-    bundle = train_qrf(rows=data["rows"], seed=seed, use_cache=False)
-    bundle["n_synthetic"] = data["n_synthetic"]
-    bundle["n_real"] = data["n_real"]
-    bundle["n_real_camps"] = data["n_real_camps"]
-    bundle["has_real_data"] = data["has_real_data"]
-    bundle["real_data_error"] = data["real_data_error"]
-    bundle["is_synthetic_trained"] = data["n_synthetic"] > 0
-    bundle["count_signature"] = count_sig
+        # Re-read current version key inside lock so bundle stays indexed consistently.
+        store_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
+        _BLENDED_MODEL_CACHE[store_key] = bundle
+        return bundle
 
-    _BLENDED_MODEL_CACHE[cache_key] = bundle
-    return bundle
+
+def warmup_model_async(
+    *,
+    disaster_id: Optional[int] = None,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+) -> bool:
+    """
+    Start an idempotent, exception-safe daemon thread to warm the QRF model.
+
+    Returns ``True`` if a background warm-up thread was launched, or ``False``
+    if QRF is unusable, the model is already ready, or warm-up is in flight.
+    """
+    global _WARMUP_THREAD
+    if not qrf_usable():
+        return False
+    if is_model_ready(disaster_id=disaster_id, seed=seed, n_days=n_days, n_camps=n_camps):
+        return False
+
+    with _WARMUP_STATE_LOCK:
+        if is_model_ready(disaster_id=disaster_id, seed=seed, n_days=n_days, n_camps=n_camps):
+            return False
+        if _WARMUP_THREAD is not None and _WARMUP_THREAD.is_alive():
+            return False
+
+        def _worker() -> None:
+            warm_conn = None
+            resolved_did = disaster_id
+            try:
+                try:
+                    from database import get_conn
+
+                    warm_conn = get_conn()
+                    if resolved_did is None and warm_conn is not None:
+                        try:
+                            with warm_conn.cursor() as cur:
+                                cur.execute(
+                                    "SELECT disaster_id FROM disasters "
+                                    "ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                                )
+                                d_row = cur.fetchone()
+                                if d_row is not None:
+                                    resolved_did = int(_row_get(d_row, "disaster_id", 0))
+                        except Exception:
+                            _safe_rollback(warm_conn)
+                except Exception:
+                    warm_conn = None
+
+                get_blended_model(
+                    conn=warm_conn,
+                    disaster_id=resolved_did,
+                    seed=seed,
+                    n_days=n_days,
+                    n_camps=n_camps,
+                )
+            except Exception as exc:
+                _logger.warning("Background QRF warm-up failed: %s", exc)
+            finally:
+                if warm_conn is not None:
+                    try:
+                        warm_conn.close()
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(
+            target=_worker,
+            name="qrf-model-warmup",
+            daemon=True,
+        )
+        _WARMUP_THREAD = thread
+        thread.start()
+        return True
 
 
 def load_camp_forecast_context(
@@ -1599,6 +1729,7 @@ def forecast_camp_item(
     item_id: int,
     *,
     model_bundle: Optional[Dict[str, Any]] = None,
+    wait_for_model: bool = True,
 ) -> Dict[str, Any]:
     """
     Build a camp's current features from DB and forecast daily demand for one item.
@@ -1647,11 +1778,16 @@ def forecast_camp_item(
     ctx = load_camp_forecast_context(conn, disaster_id, camp_id)
 
     bundle = model_bundle
+    allow_qrf = True
     if bundle is None and qrf_usable():
-        try:
-            bundle = get_blended_model(conn=conn, disaster_id=disaster_id)
-        except Exception:
-            bundle = None
+        if not wait_for_model and not is_model_ready(disaster_id=disaster_id):
+            warmup_model_async(disaster_id=disaster_id)
+            allow_qrf = False
+        else:
+            try:
+                bundle = get_blended_model(conn=conn, disaster_id=disaster_id)
+            except Exception:
+                bundle = None
 
     if bundle is not None:
         n_synth = int(bundle.get("n_synthetic", bundle.get("n_train_rows", 0)))
@@ -1671,6 +1807,7 @@ def forecast_camp_item(
         n_updates=ctx["n_updates"],
         is_known_camp=ctx["is_known_camp"],
         model_bundle=bundle,
+        allow_qrf=allow_qrf,
     )
 
     is_synth_trained = (

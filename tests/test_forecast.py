@@ -995,5 +995,148 @@ class TestQRFImportGuard(unittest.TestCase):
             clear_model_cache()
 
 
+@unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+class TestForecastWarmCacheAndNonBlocking(unittest.TestCase):
+
+    def setUp(self):
+        self._wait_for_warmup_thread()
+        forecast_engine.invalidate_model_cache()
+
+    def tearDown(self):
+        self._wait_for_warmup_thread()
+        forecast_engine.invalidate_model_cache()
+
+    @staticmethod
+    def _wait_for_warmup_thread():
+        t = forecast_engine._WARMUP_THREAD
+        if t is not None and t.is_alive():
+            t.join(timeout=15.0)
+
+    def test_request_items_count_change_does_not_retrain(self):
+        req_state = {"items_count": 0, "pilot_rows": [], "req_queries": 0}
+
+        def _updates_sig(_s, _p):
+            return [(0,)]
+
+        def _req_items_sig(_s, _p):
+            req_state["req_queries"] += 1
+            return [(req_state["items_count"],)]
+
+        def _pilot(_s, _p):
+            return list(req_state["pilot_rows"])
+
+        conn = _FakeConn([
+            ("n_updates_total", _updates_sig),
+            ("WITH daily_req AS", _pilot),
+            ("request_items", _req_items_sig),
+        ])
+
+        with patch.object(
+            forecast_engine, "train_qrf", wraps=forecast_engine.train_qrf
+        ) as spy_train:
+            b1 = get_blended_model(conn=conn, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 1)
+
+            # Simulate new request_items being added; camp_daily_updates unchanged.
+            req_state["items_count"] = 25
+            req_state["pilot_rows"] = [
+                (10, 0, "FW01", "FW", 150, 20, 10, 2, 3, 2, 2, 410, datetime.date(2026, 12, 1)),
+            ]
+            b2 = get_blended_model(conn=conn, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 1)
+            self.assertIs(b1, b2)
+            self.assertEqual(req_state["req_queries"], 0)
+
+    def test_invalidate_model_cache_triggers_exactly_one_retrain(self):
+        with patch.object(
+            forecast_engine, "train_qrf", wraps=forecast_engine.train_qrf
+        ) as spy_train:
+            b1 = get_blended_model(conn=None, disaster_id=1)
+            b2 = get_blended_model(conn=None, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 1)
+            self.assertIs(b1, b2)
+
+            v_before = forecast_engine._MODEL_CACHE_VERSION
+            v_after = forecast_engine.invalidate_model_cache()
+            self.assertGreater(v_after, v_before)
+            self.assertFalse(forecast_engine.is_model_ready(disaster_id=1))
+
+            b3 = get_blended_model(conn=None, disaster_id=1)
+            b4 = get_blended_model(conn=None, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 2)
+            self.assertIsNot(b1, b3)
+            self.assertIs(b3, b4)
+
+    def test_warmup_model_async_is_idempotent_and_single_flight(self):
+        import threading
+
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        real_train = forecast_engine.train_qrf
+
+        def _slow_train(*args, **kwargs):
+            started_evt.set()
+            release_evt.wait(timeout=5.0)
+            return real_train(*args, **kwargs)
+
+        with patch.object(
+            forecast_engine, "train_qrf", side_effect=_slow_train
+        ) as spy_train:
+            first = forecast_engine.warmup_model_async(disaster_id=1)
+            self.assertTrue(started_evt.wait(timeout=5.0))
+            # While still training, a second warm-up call must be a no-op
+            second = forecast_engine.warmup_model_async(disaster_id=1)
+            release_evt.set()
+            self._wait_for_warmup_thread()
+
+            # Once warm, subsequent warm-up calls must also be no-ops
+            third = forecast_engine.warmup_model_async(disaster_id=1)
+
+            self.assertTrue(first)
+            self.assertFalse(second)
+            self.assertFalse(third)
+            self.assertEqual(spy_train.call_count, 1)
+            self.assertTrue(forecast_engine.is_model_ready(disaster_id=1))
+
+    def test_wait_for_model_false_returns_baseline_under_one_second(self):
+        fake_conn = TestPilotBlendingAndCampForecast()._make_camp_item_conn(
+            camp_exists=True, item_code="FW01", n_updates=6, occupancy=180
+        )
+        self.assertFalse(forecast_engine.is_model_ready(disaster_id=1))
+
+        with patch.object(
+            forecast_engine, "warmup_model_async", return_value=True
+        ) as spy_warm:
+            t0 = time.perf_counter()
+            res = forecast_camp_item(
+                fake_conn, disaster_id=1, camp_id=1, item_id=1, wait_for_model=False
+            )
+            elapsed = time.perf_counter() - t0
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(spy_warm.call_count, 1)
+        self.assertEqual(set(res.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+        self.assertEqual(res["source"], "baseline_fallback")
+        self.assertFalse(res["interval_available"])
+        self.assertEqual(
+            res["median"],
+            180 * SPHERE_NORMS["FW01"]["planning_value_per_person_per_day"],
+        )
+
+    def test_router_auto_warmup_flag(self):
+        with patch.dict(os.environ, {"FORECAST_WARMUP": "0"}):
+            self.assertFalse(forecast_router._should_auto_warmup())
+        with patch.dict(os.environ, {"FORECAST_WARMUP": "1"}):
+            # Inside unittest runner, auto warmup at import time stays suppressed
+            self.assertFalse(forecast_router._should_auto_warmup())
+            with patch.dict(sys.modules, {}, clear=False):
+                # Simulate non-test runtime by removing test runner modules temporarily
+                saved = {k: sys.modules.pop(k) for k in ("unittest", "pytest") if k in sys.modules}
+                try:
+                    self.assertTrue(forecast_router._should_auto_warmup())
+                finally:
+                    sys.modules.update(saved)
+
+
 if __name__ == "__main__":
     unittest.main()
