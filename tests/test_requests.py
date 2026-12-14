@@ -656,5 +656,448 @@ class TestConfirmDraftAndManualAfterDraft(unittest.TestCase):
         self.assertEqual(client.post("/requests/99999/confirm-draft").status_code, 404)
 
 
+class TestAnomalyTriageAndPagination(unittest.TestCase):
+    """Tests for Day 5 non-blocking anomaly triage and GET /requests pagination/filters."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1})
+        )
+        self.admin_cookie = serializer.dumps(
+            make_session_payload({"user_id": 1, "username": "admin1", "role": "admin", "disaster_id": 1})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    def _camp_with_updates(self, n_updates=5):
+        return {
+            "camp_id": 1,
+            "name": "St. Mary HSS Relief Camp",
+            "district": "Alappuzha",
+            "status": "open",
+            "n_updates": n_updates,
+        }
+
+    def _created_row(self, is_anomaly=False, anomaly_reason=None, escalated=False):
+        return {
+            "request_id": 501,
+            "disaster_id": 1,
+            "camp_id": 1,
+            "submitted_by": 2,
+            "status": "pending",
+            "escalated": escalated,
+            "emergency_override_approved": False,
+            "is_anomaly": is_anomaly,
+            "anomaly_reason": anomaly_reason,
+            "comment": None,
+            "created_at": "2026-12-14T10:00:00",
+        }
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_in_range_qty_saves_with_is_anomaly_false(self, mock_get_conn, mock_forecast):
+        """In-range requested qty saves normally with is_anomaly=FALSE."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=False, anomaly_reason=None),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "items": [{"item_id": 1, "qty": 300}]},
+        )
+        self.assertEqual(resp.status_code, 201)
+        self.assertFalse(resp.json()["is_anomaly"])
+        self.assertEqual(mock_forecast.call_count, 1)
+
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertEqual(len(insert_calls), 1)
+        self.assertFalse(insert_calls[0][0][1][5])  # is_anomaly
+        self.assertIsNone(insert_calls[0][0][1][6])  # anomaly_reason
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_out_of_range_without_reason_prompts_calmly_and_saves_nothing(self, mock_get_conn, mock_forecast):
+        """Out-of-range qty without reason/ack returns neutral prompt (422) and inserts nothing."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [self._camp_with_updates(5)]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 422)
+        errors = resp.json()["errors"]
+        self.assertEqual(len(errors), 1)
+        prompt_text = errors[0].lower()
+        self.assertIn("expected daily range", prompt_text)
+        self.assertIn("camp of this size", prompt_text)
+        self.assertIn("synthetic data", prompt_text)
+        self.assertIn("district office plan", prompt_text)
+        for forbidden in ("suspicious", "wrong", "fraud", "invalid"):
+            self.assertNotIn(forbidden, prompt_text)
+
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertEqual(insert_calls, [])
+        self.assertTrue(mock_conn.rollback.called)
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_out_of_range_with_reason_saves_is_anomaly_true_and_reason(self, mock_get_conn, mock_forecast):
+        """Resubmitting out-of-range request with anomaly_reason saves is_anomaly=TRUE and the reason."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        reason = "200 additional evacuees sheltered overnight"
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=True, anomaly_reason=reason),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "anomaly_reason": f"  {reason}  ", "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 201)
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertEqual(len(insert_calls), 1)
+        self.assertTrue(insert_calls[0][0][1][5])
+        self.assertEqual(insert_calls[0][0][1][6], reason)
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_out_of_range_with_ack_and_no_reason_saves_is_anomaly_true_null_reason(self, mock_get_conn, mock_forecast):
+        """Resubmitting with anomaly_ack=true and no reason saves is_anomaly=TRUE and anomaly_reason=NULL."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=True, anomaly_reason=None),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "anomaly_ack": True, "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 201)
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertEqual(len(insert_calls), 1)
+        self.assertTrue(insert_calls[0][0][1][5])
+        self.assertIsNone(insert_calls[0][0][1][6])
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_escalated_request_skips_prompt_and_records_is_anomaly_true(self, mock_get_conn, mock_forecast):
+        """Emergency/escalated request out of range is never delayed by prompt and stores is_anomaly=TRUE."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=True, anomaly_reason=None, escalated=True),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "escalated": True, "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 201)
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertTrue(insert_calls[0][0][1][5])  # is_anomaly=True
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_camp_below_min_updates_never_calls_forecast(self, mock_get_conn, mock_forecast):
+        """Performance guard: camp with < COLD_START_MIN_UPDATES (3) updates never calls forecast_camp_item."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(2),
+            self._created_row(is_anomaly=False),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 201)
+        mock_forecast.assert_not_called()
+
+    @patch("routers.requests_router.ANOMALY_FORECAST_TIMEOUT_SECONDS", 0.05)
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_forecast_timeout_does_not_block_saving(self, mock_get_conn, mock_forecast):
+        """A forecast exceeding ANOMALY_FORECAST_TIMEOUT_SECONDS does not block saving."""
+        import threading
+        import time
+
+        gate = threading.Event()
+
+        def _slow_forecast(*args, **kwargs):
+            gate.wait(timeout=0.5)
+            return {"low": 1.0, "median": 2.0, "high": 3.0, "source": "qrf", "interval_available": True}
+
+        mock_forecast.side_effect = _slow_forecast
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=False),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        t0 = time.perf_counter()
+        try:
+            resp = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 1, "qty": 900}]},
+            )
+            elapsed = time.perf_counter() - t0
+        finally:
+            gate.set()
+
+        self.assertEqual(resp.status_code, 201)
+        self.assertLess(elapsed, 0.35)
+        self.assertFalse(resp.json()["is_anomaly"])
+
+    @patch("routers.requests_router.forecast_camp_item", side_effect=RuntimeError("Model error"))
+    @patch("routers.requests_router.get_conn")
+    def test_forecast_exception_does_not_block_saving(self, mock_get_conn, mock_forecast):
+        """A forecast raising an exception is caught cleanly and never blocks saving."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=False),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 201)
+        self.assertFalse(resp.json()["is_anomaly"])
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_baseline_no_norm_and_soap_items_skipped(self, mock_get_conn, mock_forecast):
+        """SH01/SH02 are skipped before forecasting; baseline_fallback/no_norm are ignored cleanly."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=False),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [
+                {"item_id": 45, "item_code": "SH01", "name": "Bathing soap", "unit": "piece", "requires_approval": "No"},
+                {"item_id": 16, "item_code": "CB01", "name": "Blankets", "unit": "piece", "requires_approval": "No"},
+                {"item_id": 2, "item_code": "FW02", "name": "Rice", "unit": "kg", "requires_approval": "No"},
+            ],
+        ]
+        mock_forecast.return_value = {
+            "low": 40.0,
+            "median": 40.0,
+            "high": 40.0,
+            "source": "baseline_fallback",
+            "interval_available": False,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={
+                "camp_id": 1,
+                "items": [
+                    {"item_id": 45, "qty": 100},
+                    {"item_id": 16, "qty": 50},
+                    {"item_id": 2, "qty": 500},
+                ],
+            },
+        )
+        self.assertEqual(resp.status_code, 201)
+        # Only FW02 triggered forecast (SH01 skipped, CB01 has no numeric planning rate); FW02 baseline skipped
+        self.assertEqual(mock_forecast.call_count, 1)
+        self.assertEqual(mock_forecast.call_args[0][3], 2)
+
+    @patch("routers.requests_router.get_conn")
+    def test_requests_pagination_math_clamping_cap_and_422(self, mock_get_conn):
+        """GET /requests returns paginated JSON, caps per_page at 50, clamps page < 1, and 422s bad ints."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        for total, expected_pages in ((0, 1), (50, 1), (51, 2)):
+            mock_cur.fetchone.side_effect = [{"total_count": total}]
+            mock_cur.fetchall.side_effect = [[{"request_id": 1, "camp_name": "Camp A", "district": "Alappuzha"}] if total else []]
+            r = client.get("/requests?format=json")
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            self.assertEqual(body["total_count"], total)
+            self.assertEqual(body["total_pages"], expected_pages)
+            self.assertEqual(body["page"], 1)
+            self.assertEqual(body["per_page"], 50)
+            self.assertIsInstance(body["requests"], list)
+
+        # Clamping page <= 0 -> 1 and capping per_page > 50 -> 50
+        mock_cur.fetchone.side_effect = [{"total_count": 120}]
+        mock_cur.fetchall.side_effect = [[]]
+        r_clamp = client.get("/requests?page=-4&per_page=999", headers={"Accept": "application/json"})
+        self.assertEqual(r_clamp.status_code, 200)
+        b_clamp = r_clamp.json()
+        self.assertEqual(b_clamp["page"], 1)
+        self.assertEqual(b_clamp["per_page"], 50)
+
+        # Out-of-range high page returns empty list with valid totals
+        mock_cur.fetchone.side_effect = [{"total_count": 10}]
+        mock_cur.fetchall.side_effect = [[]]
+        r_high = client.get("/requests?format=json&page=99")
+        self.assertEqual(r_high.status_code, 200)
+        self.assertEqual(r_high.json()["requests"], [])
+        self.assertEqual(r_high.json()["total_count"], 10)
+        self.assertEqual(r_high.json()["total_pages"], 1)
+
+        # Non-integer page/per_page return 422
+        self.assertEqual(client.get("/requests?page=abc&format=json").status_code, 422)
+        self.assertEqual(client.get("/requests?per_page=xyz&format=json").status_code, 422)
+
+    @patch("routers.requests_router.get_conn")
+    def test_requests_filters_and_officer_scope_and_html_context(self, mock_get_conn):
+        """GET /requests filters by status/district/camp and scopes camp_officer to own camp."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+
+        # Admin HTML with filters
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[
+            {
+                "request_id": 11,
+                "camp_id": 3,
+                "camp_name": "Kochi Shelter",
+                "district": "Ernakulam",
+                "status": "pending",
+                "escalated": False,
+                "total_items": 2,
+                "total_qty_requested": 100,
+                "total_qty_allocated": 0,
+                "created_at": "2026-12-14 08:00:00",
+            }
+        ]]
+        client.cookies.set("session_user", self.admin_cookie)
+        r_html = client.get("/requests?status=pending&district=Ernakulam&camp_id=3")
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn("Kochi Shelter", r_html.text)
+        count_sql, count_params = mock_cur.execute.call_args_list[-2][0]
+        self.assertIn("r.status = %s", count_sql)
+        self.assertIn("LOWER(d.name) = LOWER(%s)", count_sql)
+        self.assertIn("r.camp_id = %s", count_sql)
+        self.assertEqual(count_params, (1, 3, "pending", "Ernakulam"))
+
+        # Camp officer sees only own camp and gets 403 for another camp
+        client.cookies.set("session_user", self.officer_cookie)
+        self.assertEqual(client.get("/requests?camp_id=2&format=json").status_code, 403)
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[{"request_id": 12, "camp_id": 1}]]
+        r_off = client.get("/requests?format=json")
+        self.assertEqual(r_off.status_code, 200)
+        self.assertEqual(r_off.json()["camp_id"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
