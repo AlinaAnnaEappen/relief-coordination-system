@@ -289,6 +289,7 @@ def _validate_and_save_request(
                 JOIN items i ON ri.item_id = i.item_id
                 WHERE r.disaster_id = %s
                   AND r.camp_id = %s
+                  AND r.is_draft = FALSE
                   AND r.status IN ('pending', 'partially_allocated')
                   AND (r.created_at AT TIME ZONE 'UTC')::date = CURRENT_DATE
                   AND ri.item_id = ANY(%s);
@@ -679,6 +680,75 @@ async def list_requests(
             "selected_camp_id": effective_camp_id,
         },
     )
+
+
+@router.post("/requests/{request_id}/confirm-draft")
+async def confirm_draft_request(
+    request_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    """Officer (own camp only) or admin confirms an open draft so allocation/donors can fulfill it."""
+    role = user.get("role")
+    user_camp_id = user.get("camp_id")
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT request_id, disaster_id, camp_id, status, is_draft, auto_generated, draft_date
+                FROM requests
+                WHERE request_id = %s
+                FOR UPDATE;
+                """,
+                (request_id,),
+            )
+            req = cur.fetchone()
+            if not req:
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Request #{request_id} not found.",
+                )
+
+            if role == "camp_officer" and (user_camp_id is None or int(user_camp_id) != int(req["camp_id"])):
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: You can only confirm drafts for your own assigned camp.",
+                )
+
+            if req["status"] == "cancelled" or not req.get("is_draft"):
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Request #{request_id} is not an open draft (status='{req['status']}', is_draft={bool(req.get('is_draft'))}).",
+                )
+
+            cur.execute(
+                """
+                UPDATE requests
+                SET is_draft = FALSE
+                WHERE request_id = %s
+                RETURNING request_id, disaster_id, camp_id, status, is_draft, auto_generated, draft_date, created_at;
+                """,
+                (request_id,),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    accept_header = request.headers.get("accept", "").lower()
+    if "text/html" in accept_header and "application/json" not in accept_header:
+        return RedirectResponse(url=f"/requests/{request_id}", status_code=status.HTTP_303_SEE_OTHER)
+    return JSONResponse(content=jsonable_encoder(updated))
 
 
 @router.get("/requests/{request_id}", response_class=HTMLResponse)
