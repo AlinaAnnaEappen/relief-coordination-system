@@ -1358,3 +1358,203 @@ async def get_camp_allocations(
             "user": user,
         },
     )
+
+
+def _parse_positive_hub_id(raw_hub_id: Any) -> int:
+    """Validate hub_id from JSON or form payload as a strictly positive integer."""
+    if raw_hub_id is None or isinstance(raw_hub_id, bool):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="hub_id must be a positive integer.",
+        )
+    try:
+        hub_id = int(str(raw_hub_id).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="hub_id must be a positive integer.",
+        )
+    if hub_id <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="hub_id must be a positive integer.",
+        )
+    return hub_id
+
+
+async def _toggle_camp_hub_block(
+    camp_id: int,
+    request: Request,
+    user: dict,
+    *,
+    block: bool,
+):
+    """
+    Create or clear an active road block in camp_hub_blocks for (disaster_id, camp_id, hub_id).
+    - Allowed callers: admin (any camp) or the camp_officer assigned to camp_id.
+    - Never deletes history: unblock sets cleared_at = now().
+    - Concurrent/repeated block and not-blocked unblock both return 200 idempotently.
+    """
+    role = user.get("role")
+    user_camp_id = user.get("camp_id")
+    if role == "camp_officer":
+        if user_camp_id is None or int(user_camp_id) != camp_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only manage hub road blocks for your own assigned camp.",
+            )
+    elif role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: You do not have permission to manage camp hub road blocks.",
+        )
+
+    input_dict, is_json = await _read_camp_payload(request)
+    hub_id = _parse_positive_hub_id(input_dict.get("hub_id"))
+    raw_reason = input_dict.get("reason")
+    reason = str(raw_reason).strip() or None if raw_reason is not None else None
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            disaster_id = _resolve_disaster_id(user, cur)
+
+            # Confirm camp is registered in the active disaster's disaster_camps.
+            cur.execute(
+                """
+                SELECT dc.camp_id, dc.status
+                FROM disaster_camps dc
+                JOIN camps c ON c.camp_id = dc.camp_id
+                WHERE dc.disaster_id = %s AND dc.camp_id = %s;
+                """,
+                (disaster_id, camp_id),
+            )
+            if not cur.fetchone():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Camp #{camp_id} not found in active disaster #{disaster_id}.",
+                )
+
+            # Confirm hub belongs to the active disaster.
+            cur.execute(
+                """
+                SELECT hub_id, status
+                FROM disaster_hubs
+                WHERE disaster_id = %s AND hub_id = %s;
+                """,
+                (disaster_id, hub_id),
+            )
+            hub_row = cur.fetchone()
+            if not hub_row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Hub #{hub_id} not found in active disaster #{disaster_id}.",
+                )
+
+            if block:
+                if hub_row.get("status") != "active":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Hub #{hub_id} is not active (status='{hub_row.get('status')}').",
+                    )
+
+                # Partial unique index uq_active_camp_hub_block prevents concurrent duplicate active blocks.
+                cur.execute(
+                    """
+                    INSERT INTO camp_hub_blocks (disaster_id, camp_id, hub_id, reason, blocked_at, cleared_at)
+                    VALUES (%s, %s, %s, %s, now(), NULL)
+                    ON CONFLICT (disaster_id, camp_id, hub_id) WHERE cleared_at IS NULL
+                    DO NOTHING
+                    RETURNING block_id, disaster_id, camp_id, hub_id, reason, blocked_at, cleared_at;
+                    """,
+                    (disaster_id, camp_id, hub_id, reason),
+                )
+                row = cur.fetchone()
+                already_blocked = row is None
+                if already_blocked:
+                    cur.execute(
+                        """
+                        SELECT block_id, disaster_id, camp_id, hub_id, reason, blocked_at, cleared_at
+                        FROM camp_hub_blocks
+                        WHERE disaster_id = %s AND camp_id = %s AND hub_id = %s AND cleared_at IS NULL;
+                        """,
+                        (disaster_id, camp_id, hub_id),
+                    )
+                    row = cur.fetchone()
+
+                result = {
+                    "blocked": True,
+                    "already_blocked": already_blocked,
+                    "block_id": row["block_id"] if row else None,
+                    "disaster_id": disaster_id,
+                    "camp_id": camp_id,
+                    "hub_id": hub_id,
+                    "reason": row.get("reason") if row else reason,
+                    "blocked_at": row.get("blocked_at") if row else None,
+                    "cleared_at": row.get("cleared_at") if row else None,
+                }
+            else:
+                # Unblocking is allowed even if the hub is no longer active.
+                cur.execute(
+                    """
+                    UPDATE camp_hub_blocks
+                    SET cleared_at = now()
+                    WHERE disaster_id = %s
+                      AND camp_id = %s
+                      AND hub_id = %s
+                      AND cleared_at IS NULL
+                    RETURNING block_id, disaster_id, camp_id, hub_id, reason, blocked_at, cleared_at;
+                    """,
+                    (disaster_id, camp_id, hub_id),
+                )
+                row = cur.fetchone()
+                already_unblocked = row is None
+                result = {
+                    "blocked": False,
+                    "already_unblocked": already_unblocked,
+                    "block_id": row["block_id"] if row else None,
+                    "disaster_id": disaster_id,
+                    "camp_id": camp_id,
+                    "hub_id": hub_id,
+                    "reason": row.get("reason") if row else None,
+                    "blocked_at": row.get("blocked_at") if row else None,
+                    "cleared_at": row.get("cleared_at") if row else None,
+                }
+
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    accept = request.headers.get("accept", "")
+    wants_json = is_json or (
+        request.query_params.get("format", "").strip().lower() == "json"
+    ) or ("application/json" in accept and "text/html" not in accept)
+    if wants_json:
+        return JSONResponse(content=jsonable_encoder(result))
+    return RedirectResponse(url=f"/camps/{camp_id}/update", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/camps/{camp_id}/block-hub")
+async def block_camp_hub(
+    camp_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    """Flag a hub road route as temporarily blocked for this camp in the active disaster."""
+    return await _toggle_camp_hub_block(camp_id, request, user, block=True)
+
+
+@router.post("/camps/{camp_id}/unblock-hub")
+async def unblock_camp_hub(
+    camp_id: int,
+    request: Request,
+    user: dict = Depends(require_role("admin", "camp_officer")),
+):
+    """Clear an active hub road block for this camp in the active disaster."""
+    return await _toggle_camp_hub_block(camp_id, request, user, block=False)

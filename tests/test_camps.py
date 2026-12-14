@@ -930,6 +930,450 @@ class TestCampsPaginationAndFilters(unittest.TestCase):
         self.assertIsInstance(r_paginated.json(), dict)
         self.assertEqual(r_paginated.json()["total_pages"], 2)
 
+    @patch("routers.camps_router.get_conn")
+    def test_setup_route_rejects_invalid_q3_score_with_422(self, mock_get_conn):
+        """POST /camps/{id}/setup with invalid Q3 value (1, when Q3 allows 0 or 2) returns 422 without commit."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = {
+            **self._sample_row(camp_id=1),
+            "district_id": 4,
+            "lsg": "Ambalapuzha",
+            "village": "Ambalapuzha",
+            "camp_type": "School",
+            "disabled_friendly": True,
+            "address": "Near Boat Jetty",
+            "latitude": Decimal("9.498100"),
+            "longitude": Decimal("76.338800"),
+            "capacity": 400,
+            "children_count": 10,
+            "elderly_count": 5,
+            "pregnant_count": 2,
+            "disabled_count": 3,
+            "damage_override": False,
+            "opening_checklist_json": None,
+            "damage_assessment_json": None,
+            "last_supply_at": None,
+            "created_at": "2026-12-10 10:00:00",
+            "updated_at": "2026-12-10 10:00:00",
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/camps/1/setup",
+            json={
+                "occupancy": 120,
+                "q1": 1, "q2": 1, "q3": 1, "q4": 0,
+                "q5": 1, "q6": 0, "q7": 1, "q8": 0,
+            },
+        )
+        self.assertEqual(resp.status_code, 422)
+        self.assertTrue(any("Invalid answer value" in e for e in resp.json()["errors"]))
+        mock_conn.commit.assert_not_called()
+
+    @patch("routers.camps_router.get_conn")
+    def test_camps_district_filter_with_pagination_and_status(self, mock_get_conn):
+        """GET /camps combines ?district=, ?status=all, ?page=, and ?per_page= cleanly."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        mock_cur.fetchone.side_effect = [{"total_count": 25}]
+        mock_cur.fetchall.side_effect = [[self._sample_row(camp_id=11, district="Alappuzha")]]
+        resp = client.get("/camps?format=json&district=Alappuzha&status=all&page=2&per_page=10")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["total_count"], 25)
+        self.assertEqual(body["total_pages"], 3)
+        self.assertEqual(body["page"], 2)
+        self.assertEqual(body["per_page"], 10)
+        self.assertEqual(body["district"], "Alappuzha")
+        count_sql, count_params = mock_cur.execute.call_args_list[-2][0]
+        page_sql, page_params = mock_cur.execute.call_args_list[-1][0]
+        self.assertIn("LOWER(d.name) = LOWER(%s)", count_sql)
+        self.assertNotIn("dc.status", count_sql)
+        self.assertEqual(count_params, (1, "Alappuzha"))
+        self.assertIn("LIMIT %s OFFSET %s", page_sql)
+        self.assertEqual(page_params[-2:], (10, 10))
+
+
+def _live_db_available() -> bool:
+    try:
+        conn = database.get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.camp_hub_blocks');")
+                row = cur.fetchone()
+                return bool(row and row[0] is not None)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+class _CampBlockSavepointConn:
+    """Intercepts router commit()/rollback()/close() via SAVEPOINT so nothing is persisted."""
+
+    def __init__(self, real_conn):
+        self._conn = real_conn
+        self._set_savepoint()
+
+    def _set_savepoint(self):
+        with self._conn.cursor() as cur:
+            cur.execute("SAVEPOINT sp_camp_block_test;")
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        self._set_savepoint()
+
+    def rollback(self):
+        with self._conn.cursor() as cur:
+            cur.execute("ROLLBACK TO SAVEPOINT sp_camp_block_test;")
+
+    def close(self):
+        pass
+
+
+class TestCampHubBlockRoutesMocked(unittest.TestCase):
+    """Mocked route, RBAC, validation, and idempotency tests for /block-hub and /unblock-hub."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.users = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Officer 1", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None},
+            3: {"user_id": 3, "username": "officer2", "full_name": "Officer 2", "role": "camp_officer", "disaster_id": 1, "camp_id": 2, "hub_id": None},
+            4: {"user_id": 4, "username": "donor1", "full_name": "Donor", "role": "donor", "disaster_id": 1, "camp_id": None, "hub_id": None},
+            5: {"user_id": 5, "username": "hub1", "full_name": "Hub Coord", "role": "hub_coordinator", "disaster_id": 1, "camp_id": None, "hub_id": 1},
+        }
+        self.cookies = {
+            uid: serializer.dumps(make_session_payload(u))
+            for uid, u in self.users.items()
+        }
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    def test_block_hub_admin_and_assigned_officer_creates_block_and_html_redirects(self):
+        """Admin and the camp's own assigned officer can block a hub via JSON or HTML form."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_cur.fetchone.side_effect = [
+            {"camp_id": 1, "status": "open"},
+            {"hub_id": 3, "status": "active"},
+            {"block_id": 91, "disaster_id": 1, "camp_id": 1, "hub_id": 3, "reason": "Bridge flooded", "blocked_at": "2026-12-15T08:00:00Z", "cleared_at": None},
+            # Second call: assigned camp_officer HTML form post
+            {"camp_id": 1, "status": "open"},
+            {"hub_id": 3, "status": "active"},
+            {"block_id": 92, "disaster_id": 1, "camp_id": 1, "hub_id": 3, "reason": "Landslide", "blocked_at": "2026-12-15T08:05:00Z", "cleared_at": None},
+        ]
+
+        client = TestClient(app)
+        with (
+            patch("routers.camps_router.get_conn", return_value=mock_conn),
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)),
+        ):
+            client.cookies.set("session_user", self.cookies[1])
+            r_json = client.post("/camps/1/block-hub", json={"hub_id": 3, "reason": "Bridge flooded"})
+            self.assertEqual(r_json.status_code, 200)
+            body = r_json.json()
+            self.assertTrue(body["blocked"])
+            self.assertFalse(body["already_blocked"])
+            self.assertEqual(body["block_id"], 91)
+            self.assertEqual(body["camp_id"], 1)
+            self.assertEqual(body["hub_id"], 3)
+
+            client.cookies.set("session_user", self.cookies[2])
+            r_html = client.post(
+                "/camps/1/block-hub",
+                data={"hub_id": "3", "reason": "Landslide"},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_html.status_code, 303)
+            self.assertEqual(r_html.headers["location"], "/camps/1/update")
+        self.assertEqual(mock_conn.commit.call_count, 2)
+
+    def test_block_hub_and_unblock_hub_rbac_401_403(self):
+        """Unauthenticated gets 401; wrong camp officer, donor, and hub coordinator get 403."""
+        client = TestClient(app)
+        for path in ("/camps/1/block-hub", "/camps/1/unblock-hub"):
+            r_unauth = client.post(path, json={"hub_id": 1})
+            self.assertEqual(r_unauth.status_code, 401)
+
+        with (
+            patch("routers.camps_router.get_conn") as mock_get_conn,
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)),
+        ):
+            for uid in (3, 4, 5):  # officer for camp 2, donor, hub_coordinator
+                client.cookies.set("session_user", self.cookies[uid])
+                for path in ("/camps/1/block-hub", "/camps/1/unblock-hub"):
+                    r = client.post(path, json={"hub_id": 1})
+                    self.assertEqual(r.status_code, 403, f"Expected 403 for uid={uid} on {path}")
+            mock_get_conn.assert_not_called()
+
+    def test_block_hub_unknown_camp_or_hub_404_inactive_hub_400_and_invalid_hub_422(self):
+        """Unknown camp/hub returns 404, inactive hub on block returns 400, non-int hub_id returns 422."""
+        mock_conn, mock_cur = self._mock_conn()
+        client = TestClient(app)
+        client.cookies.set("session_user", self.cookies[1])
+
+        with (
+            patch("routers.camps_router.get_conn", return_value=mock_conn),
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)),
+        ):
+            # Missing / invalid hub_id -> 422 without opening DB
+            self.assertEqual(client.post("/camps/1/block-hub", json={"hub_id": "abc"}).status_code, 422)
+            self.assertEqual(client.post("/camps/1/block-hub", json={"hub_id": 0}).status_code, 422)
+
+            # Camp not in disaster_camps -> 404
+            mock_cur.fetchone.side_effect = [None]
+            r_no_camp = client.post("/camps/999/block-hub", json={"hub_id": 1})
+            self.assertEqual(r_no_camp.status_code, 404)
+
+            # Hub not in disaster_hubs -> 404
+            mock_cur.fetchone.side_effect = [{"camp_id": 1, "status": "open"}, None]
+            r_no_hub = client.post("/camps/1/block-hub", json={"hub_id": 999})
+            self.assertEqual(r_no_hub.status_code, 404)
+
+            # Inactive/closed hub on block -> 400
+            mock_cur.fetchone.side_effect = [{"camp_id": 1, "status": "open"}, {"hub_id": 2, "status": "closed"}]
+            r_inactive = client.post("/camps/1/block-hub", json={"hub_id": 2})
+            self.assertEqual(r_inactive.status_code, 400)
+        mock_conn.commit.assert_not_called()
+
+    def test_block_hub_double_block_and_unblock_not_blocked_return_200_idempotent(self):
+        """Double block and unblocking a non-blocked pair both succeed idempotently with 200."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_cur.fetchone.side_effect = [
+            # Double block: INSERT ON CONFLICT ... DO NOTHING returns None, then SELECT finds existing row
+            {"camp_id": 1, "status": "open"},
+            {"hub_id": 1, "status": "active"},
+            None,
+            {"block_id": 55, "disaster_id": 1, "camp_id": 1, "hub_id": 1, "reason": "Already out", "blocked_at": "2026-12-15T08:00:00Z", "cleared_at": None},
+            # Unblock when not blocked: UPDATE returns None
+            {"camp_id": 1, "status": "open"},
+            {"hub_id": 1, "status": "active"},
+            None,
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.cookies[1])
+        with (
+            patch("routers.camps_router.get_conn", return_value=mock_conn),
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)),
+        ):
+            r_dup = client.post("/camps/1/block-hub", json={"hub_id": 1, "reason": "Retry"})
+            self.assertEqual(r_dup.status_code, 200)
+            self.assertTrue(r_dup.json()["blocked"])
+            self.assertTrue(r_dup.json()["already_blocked"])
+            self.assertEqual(r_dup.json()["block_id"], 55)
+
+            r_unb = client.post("/camps/1/unblock-hub", json={"hub_id": 1})
+            self.assertEqual(r_unb.status_code, 200)
+            self.assertFalse(r_unb.json()["blocked"])
+            self.assertTrue(r_unb.json()["already_unblocked"])
+
+    def test_unblock_hub_succeeds_even_when_hub_is_inactive(self):
+        """POST /camps/{id}/unblock-hub clears active block even if hub status is closed/inactive."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_cur.fetchone.side_effect = [
+            {"camp_id": 1, "status": "open"},
+            {"hub_id": 2, "status": "closed"},
+            {"block_id": 77, "disaster_id": 1, "camp_id": 1, "hub_id": 2, "reason": "Flood", "blocked_at": "2026-12-15T07:00:00Z", "cleared_at": "2026-12-15T09:00:00Z"},
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.cookies[1])
+        with (
+            patch("routers.camps_router.get_conn", return_value=mock_conn),
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)),
+        ):
+            resp = client.post("/camps/1/unblock-hub", json={"hub_id": 2})
+            self.assertEqual(resp.status_code, 200)
+            self.assertFalse(resp.json()["blocked"])
+            self.assertFalse(resp.json()["already_unblocked"])
+            self.assertEqual(resp.json()["block_id"], 77)
+
+
+@unittest.skipUnless(_live_db_available(), "PostgreSQL camp_hub_blocks table not available")
+class TestCampHubBlocksPostgres(unittest.TestCase):
+    """Rollback-isolated PostgreSQL tests for camp_hub_blocks lifecycle and Camp 1 vs Camp 2 isolation."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def test_blocking_hub1_for_camp1_does_not_affect_camp2_and_block_unblock_block(self):
+        """
+        Real PostgreSQL (savepoint-rolled-back) verification:
+        - Blocking Hub 1 for Camp 1 leaves Camp 2 unblocked and allocatable from Hub 1.
+        - Double block & idle unblock are 200 idempotent.
+        - block -> unblock -> block preserves 2 audit rows with partial unique index respected.
+        - Unblocking still works if hub becomes inactive.
+        """
+        import uuid
+        from engines.allocation_engine import plan_allocation
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for live camp_hub_blocks test")
+                district_id = int(dist_row[0])
+
+                # Isolate active disaster inside this uncommitted transaction
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Block Test Disaster {uuid.uuid4().hex[:8]}",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Block Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (f"blk_admin_{uuid.uuid4().hex[:8]}", district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                    (f"Blk Office 1 {uuid.uuid4().hex[:8]}", district_id),
+                )
+                off1 = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.5916, 76.5222, TRUE) RETURNING office_id;",
+                    (f"Blk Office 2 {uuid.uuid4().hex[:8]}", district_id),
+                )
+                off2 = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, off1),
+                )
+                hub1_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, off2),
+                )
+                hub2_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Blk Camp 1', %s, 9.5000, 76.3400, 200) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp1_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Blk Camp 2', %s, 9.5050, 76.3450, 200) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp2_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 100), (%s, %s, 'open', 80);",
+                    (disaster_id, camp1_id, disaster_id, camp2_id),
+                )
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": "blk_admin", "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                # 1. Block Hub 1 for Camp 1
+                r1 = client.post(f"/camps/{camp1_id}/block-hub", json={"hub_id": hub1_id, "reason": "Culvert washed out"})
+                self.assertEqual(r1.status_code, 200)
+                b1 = r1.json()
+                self.assertTrue(b1["blocked"])
+                self.assertFalse(b1["already_blocked"])
+                first_block_id = b1["block_id"]
+
+                # Confirm active block pairs in Postgres affect Camp 1 only, NOT Camp 2
+                with real_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT camp_id, hub_id FROM camp_hub_blocks WHERE disaster_id = %s AND cleared_at IS NULL;",
+                        (disaster_id,),
+                    )
+                    blocked_pairs = {(int(r[0]), int(r[1])) for r in cur.fetchall()}
+                self.assertEqual(blocked_pairs, {(camp1_id, hub1_id)})
+
+                # Verify allocation isolates Camp 1 from Hub 1 while Hub 1 still serves Camp 2
+                allocs = plan_allocation(
+                    ranked_camp_ids=[camp1_id, camp2_id],
+                    open_needs={camp1_id: {1: 60}, camp2_id: {1: 40}},
+                    hub_stock={hub1_id: {1: 100}},
+                    distances={(camp1_id, hub1_id): 500.0, (camp2_id, hub1_id): 800.0},
+                    blocked_pairs=blocked_pairs,
+                )
+                self.assertEqual(allocs, [{"camp_id": camp2_id, "hub_id": hub1_id, "item_id": 1, "qty": 40}])
+
+                # 2. Double block returns 200 idempotently with same block_id
+                r_dup = client.post(f"/camps/{camp1_id}/block-hub", json={"hub_id": hub1_id, "reason": "Retry"})
+                self.assertEqual(r_dup.status_code, 200)
+                self.assertTrue(r_dup.json()["already_blocked"])
+                self.assertEqual(r_dup.json()["block_id"], first_block_id)
+
+                # 3. Unblock sets cleared_at; second unblock is idempotent
+                r_unb = client.post(f"/camps/{camp1_id}/unblock-hub", json={"hub_id": hub1_id})
+                self.assertEqual(r_unb.status_code, 200)
+                self.assertFalse(r_unb.json()["blocked"])
+                self.assertFalse(r_unb.json()["already_unblocked"])
+
+                r_unb2 = client.post(f"/camps/{camp1_id}/unblock-hub", json={"hub_id": hub1_id})
+                self.assertEqual(r_unb2.status_code, 200)
+                self.assertFalse(r_unb2.json()["blocked"])
+                self.assertTrue(r_unb2.json()["already_unblocked"])
+
+                # 4. Re-block creates a second row while preserving cleared audit row (block -> unblock -> block)
+                r_re = client.post(f"/camps/{camp1_id}/block-hub", json={"hub_id": hub1_id, "reason": "Bridge closed again"})
+                self.assertEqual(r_re.status_code, 200)
+                self.assertTrue(r_re.json()["blocked"])
+                self.assertFalse(r_re.json()["already_blocked"])
+                self.assertNotEqual(r_re.json()["block_id"], first_block_id)
+
+                with real_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT COUNT(*), COUNT(*) FILTER (WHERE cleared_at IS NULL) FROM camp_hub_blocks WHERE disaster_id = %s AND camp_id = %s AND hub_id = %s;",
+                        (disaster_id, camp1_id, hub1_id),
+                    )
+                    total_rows, active_rows = cur.fetchone()
+                self.assertEqual((total_rows, active_rows), (2, 1))
+
+                # 5. Deactivate Hub 2 (status='closed'): block fails with 400, whereas unblocking an existing block still succeeds
+                r_blk2 = client.post(f"/camps/{camp1_id}/block-hub", json={"hub_id": hub2_id, "reason": "Landslide"})
+                self.assertEqual(r_blk2.status_code, 200)
+                with real_conn.cursor() as cur:
+                    cur.execute("UPDATE disaster_hubs SET status = 'closed' WHERE hub_id = %s;", (hub2_id,))
+                test_conn.commit()
+                self.assertEqual(
+                    client.post(f"/camps/{camp2_id}/block-hub", json={"hub_id": hub2_id}).status_code,
+                    400,
+                )
+                r_unb_inact = client.post(f"/camps/{camp1_id}/unblock-hub", json={"hub_id": hub2_id})
+                self.assertEqual(r_unb_inact.status_code, 200)
+                self.assertFalse(r_unb_inact.json()["blocked"])
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
