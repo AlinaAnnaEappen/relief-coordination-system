@@ -7,6 +7,7 @@ and hub/stock RBAC routes.
 """
 
 import unittest
+from unittest.mock import patch
 import copy
 import sys
 import os
@@ -242,12 +243,24 @@ class TestMemberDRouterPermissions(unittest.TestCase):
 
     def test_camp_officer_forbidden_on_admin_routes(self):
         officer_token = serializer.dumps(make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"}))
+        officer_user = {
+            "user_id": 2,
+            "username": "officer1",
+            "full_name": "Officer",
+            "role": "camp_officer",
+            "disaster_id": 1,
+            "camp_id": 1,
+            "hub_id": None,
+            "district": None,
+        }
         client = TestClient(app)
         client.cookies.set("session_user", officer_token)
 
-        self.assertEqual(client.get("/hubs").status_code, 403)
-        self.assertEqual(client.post("/allocation/run").status_code, 403)
-        self.assertEqual(client.get("/allocation/latest").status_code, 403)
+        with patch("deps._resolve_user_from_db", return_value=officer_user):
+            self.assertEqual(client.get("/hubs").status_code, 403)
+            self.assertEqual(client.get("/offices").status_code, 403)
+            self.assertEqual(client.post("/allocation/run").status_code, 403)
+            self.assertEqual(client.get("/allocation/latest").status_code, 403)
 
 
 if __name__ == "__main__":
