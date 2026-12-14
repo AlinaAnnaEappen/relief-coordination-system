@@ -6,7 +6,10 @@ relief requests (including same-day duplicate prevention, restricted item approv
 and admin-only emergency cross-hub override).
 """
 
+import concurrent.futures
 import csv
+import logging
+import math
 from pathlib import Path
 from typing import Any, Optional
 
@@ -18,6 +21,18 @@ import psycopg2.extras
 
 from database import get_conn
 from deps import require_role, get_active_disaster_id
+from engines.forecast_engine import (
+    COLD_START_MIN_UPDATES,
+    SPHERE_NORMS,
+    forecast_camp_item,
+)
+
+logger = logging.getLogger(__name__)
+
+ANOMALY_FORECAST_TIMEOUT_SECONDS = 2.0
+ANOMALY_SKIP_ITEM_CODES = frozenset({"SH01", "SH02"})
+DEFAULT_PAGE_SIZE = 50
+MAX_PAGE_SIZE = 50
 
 router = APIRouter()
 
@@ -110,6 +125,186 @@ def get_catalog_items() -> list[dict]:
     return items
 
 
+def _parse_bool_flag(raw_val: Any) -> bool:
+    if isinstance(raw_val, bool):
+        return raw_val
+    if raw_val is None:
+        return False
+    return str(raw_val).strip().lower() in ("true", "1", "yes", "on")
+
+
+def _format_bound(val: float) -> str:
+    """Format a forecast interval bound cleanly (integer when whole, 1 decimal otherwise)."""
+    rounded = round(float(val), 1)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:.1f}"
+
+
+def _run_anomaly_forecasts(
+    disaster_id: int,
+    camp_id: int,
+    eligible_items: list[dict],
+) -> dict[int, dict]:
+    """
+    Execute forecast_camp_item in a dedicated worker thread using its own DB
+    connection, bounded strictly by ANOMALY_FORECAST_TIMEOUT_SECONDS.
+    Never blocks saving if the forecast times out or fails.
+    """
+    if not eligible_items:
+        return {}
+
+    def _worker() -> dict[int, dict]:
+        forecast_conn = None
+        results: dict[int, dict] = {}
+        try:
+            forecast_conn = get_conn()
+            for itm in eligible_items:
+                item_id = int(itm["item_id"])
+                results[item_id] = forecast_camp_item(
+                    forecast_conn,
+                    disaster_id,
+                    camp_id,
+                    item_id,
+                )
+        finally:
+            if forecast_conn is not None:
+                try:
+                    forecast_conn.close()
+                except Exception:
+                    pass
+        return results
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_worker)
+    try:
+        return future.result(timeout=ANOMALY_FORECAST_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        logger.warning(
+            "Anomaly forecast timed out after %.2fs for disaster=%s camp=%s; skipping check.",
+            ANOMALY_FORECAST_TIMEOUT_SECONDS,
+            disaster_id,
+            camp_id,
+        )
+        return {}
+    except Exception as exc:
+        logger.warning(
+            "Anomaly forecast failed for disaster=%s camp=%s (%s); skipping check.",
+            disaster_id,
+            camp_id,
+            exc,
+        )
+        return {}
+    finally:
+        # Non-blocking shutdown so timed-out threads never stall the HTTP request.
+        pool.shutdown(wait=False)
+
+
+def _evaluate_anomaly_triage(
+    disaster_id: int,
+    camp_id: int,
+    n_updates: int,
+    validated_items: list[dict],
+    item_meta_map: dict[int, dict],
+    escalated_val: bool,
+    anomaly_reason_val: Optional[str],
+    anomaly_ack_val: bool,
+) -> tuple[bool, Optional[str], list[str]]:
+    """
+    Check requested quantities against QRF forecast ranges when the camp has at least
+    COLD_START_MIN_UPDATES updates. Returns (is_anomaly, stored_reason, prompt_errors).
+    """
+    if n_updates < COLD_START_MIN_UPDATES:
+        return False, None, []
+
+    eligible_items: list[dict] = []
+    for itm in validated_items:
+        item_id = int(itm["item_id"])
+        meta = item_meta_map.get(item_id, {})
+        item_code = str(meta.get("item_code") or "").strip()
+        if not item_code or item_code in ANOMALY_SKIP_ITEM_CODES:
+            continue
+        norm_entry = SPHERE_NORMS.get(item_code)
+        if (
+            not norm_entry
+            or norm_entry.get("consumable") != "Y"
+            or norm_entry.get("planning_value_per_person_per_day") is None
+        ):
+            continue
+        item_unit = str(meta.get("unit") or "").strip().lower()
+        norm_unit = str(norm_entry.get("unit") or "").strip().lower()
+        if not item_unit or item_unit != norm_unit:
+            continue
+        eligible_items.append(
+            {
+                "item_id": item_id,
+                "item_code": item_code,
+                "name": meta.get("name") or item_code,
+                "unit": meta.get("unit") or norm_entry.get("unit") or "units",
+                "qty": int(itm["qty"]),
+            }
+        )
+
+    if not eligible_items:
+        return False, None, []
+
+    forecasts_by_item = _run_anomaly_forecasts(disaster_id, camp_id, eligible_items)
+    if not forecasts_by_item:
+        return False, None, []
+
+    flagged_items: list[dict] = []
+    for itm in eligible_items:
+        res = forecasts_by_item.get(itm["item_id"])
+        if not isinstance(res, dict):
+            continue
+        if res.get("source") in ("baseline_fallback", "no_norm"):
+            continue
+        if not res.get("interval_available"):
+            continue
+        low_val = res.get("low")
+        high_val = res.get("high")
+        if low_val is None or high_val is None:
+            continue
+        low_f = float(low_val)
+        high_f = float(high_val)
+        qty_val = float(itm["qty"])
+        if qty_val < low_f or qty_val > high_f:
+            flagged_items.append(
+                {
+                    "item_id": itm["item_id"],
+                    "item_code": itm["item_code"],
+                    "name": itm["name"],
+                    "unit": itm["unit"],
+                    "qty": itm["qty"],
+                    "low": low_f,
+                    "high": high_f,
+                }
+            )
+
+    if not flagged_items:
+        return False, None, []
+
+    # Emergency requests must never be delayed by confirmation prompts.
+    if escalated_val:
+        return True, anomaly_reason_val, []
+
+    if anomaly_reason_val or anomaly_ack_val:
+        return True, (anomaly_reason_val if anomaly_reason_val else None), []
+
+    prompt_errors: list[str] = []
+    for f_itm in flagged_items:
+        low_str = _format_bound(f_itm["low"])
+        high_str = _format_bound(f_itm["high"])
+        prompt_errors.append(
+            f"{f_itm['name']} ({f_itm['qty']} {f_itm['unit']}): this quantity is outside the expected "
+            f"daily range ({low_str}\u2013{high_str} {f_itm['unit']}) for a camp of this size. "
+            f"The expected range is a model estimate partly built from synthetic data. "
+            f"If this quantity is needed, please resubmit with a short note or confirmation, as a short reason helps the district office plan."
+        )
+    return True, None, prompt_errors
+
+
 def _validate_and_save_request(
     user: dict,
     input_data: dict,
@@ -167,14 +362,19 @@ def _validate_and_save_request(
                 cur.execute(
                     """
                     SELECT c.camp_id, c.name, d.name AS district,
-                           COALESCE(dc.status, 'closed') AS status
+                           COALESCE(dc.status, 'closed') AS status,
+                           (
+                               SELECT COUNT(*)
+                               FROM camp_daily_updates cdu
+                               WHERE cdu.disaster_id = %s AND cdu.camp_id = c.camp_id
+                           ) AS n_updates
                     FROM camps c
                     JOIN districts d ON c.district_id = d.district_id
                     LEFT JOIN disaster_camps dc
                       ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
                     WHERE c.camp_id = %s;
                     """,
-                    (resolved_disaster_id, target_camp_id),
+                    (resolved_disaster_id, resolved_disaster_id, target_camp_id),
                 )
                 camp_record = cur.fetchone()
         finally:
@@ -202,6 +402,11 @@ def _validate_and_save_request(
     override_val = (role == "admin") and (
         raw_override if isinstance(raw_override, bool) else str(raw_override).strip().lower() in ("true", "1", "yes", "on")
     )
+
+    raw_anomaly_reason = input_data.get("anomaly_reason")
+    anomaly_reason_val = str(raw_anomaly_reason).strip() if raw_anomaly_reason is not None else ""
+    anomaly_reason_clean: Optional[str] = anomaly_reason_val if anomaly_reason_val else None
+    anomaly_ack_val = _parse_bool_flag(input_data.get("anomaly_ack", False))
 
     raw_items = input_data.get("items")
     parsed_items: list[dict] = []
@@ -267,6 +472,8 @@ def _validate_and_save_request(
         "camp_id": target_camp_id,
         "escalated": escalated_val,
         "comment": comment_text,
+        "anomaly_reason": anomaly_reason_val,
+        "anomaly_ack": anomaly_ack_val,
         "items": parsed_items,
     }
 
@@ -305,22 +512,48 @@ def _validate_and_save_request(
                 ]
 
             cur.execute(
-                "SELECT item_id, requires_approval FROM items WHERE item_id = ANY(%s);",
+                "SELECT item_id, item_code, name, unit, requires_approval FROM items WHERE item_id = ANY(%s);",
                 (list(item_ids_tuple),),
             )
-            approval_map = {r["item_id"]: (r["requires_approval"] == "Yes") for r in (cur.fetchall() or [])}
+            item_rows = cur.fetchall() or []
+            approval_map = {r["item_id"]: (r["requires_approval"] == "Yes") for r in item_rows}
+            item_meta_map = {int(r["item_id"]): dict(r) for r in item_rows}
+
+            n_updates = int((camp_record or {}).get("n_updates") or 0)
+            is_anomaly_val, stored_anomaly_reason, anomaly_prompt_errors = _evaluate_anomaly_triage(
+                disaster_id=resolved_disaster_id,
+                camp_id=target_camp_id,
+                n_updates=n_updates,
+                validated_items=validated_items,
+                item_meta_map=item_meta_map,
+                escalated_val=escalated_val,
+                anomaly_reason_val=anomaly_reason_clean,
+                anomaly_ack_val=anomaly_ack_val,
+            )
+            if anomaly_prompt_errors:
+                conn.rollback()
+                return None, form_state, anomaly_prompt_errors
 
             cur.execute(
                 """
                 INSERT INTO requests (
                     disaster_id, camp_id, submitted_by, status, escalated,
-                    emergency_override_approved, comment, created_at
+                    emergency_override_approved, is_anomaly, anomaly_reason, comment, created_at
                 )
-                VALUES (%s, %s, %s, 'pending', %s, %s, %s, now())
+                VALUES (%s, %s, %s, 'pending', %s, %s, %s, %s, %s, now())
                 RETURNING request_id, disaster_id, camp_id, submitted_by, status, escalated,
-                          emergency_override_approved, comment, created_at;
+                          emergency_override_approved, is_anomaly, anomaly_reason, comment, created_at;
                 """,
-                (resolved_disaster_id, target_camp_id, submitted_by_id, escalated_val, override_val, final_comment),
+                (
+                    resolved_disaster_id,
+                    target_camp_id,
+                    submitted_by_id,
+                    escalated_val,
+                    override_val,
+                    is_anomaly_val,
+                    stored_anomaly_reason,
+                    final_comment,
+                ),
             )
             created_request = cur.fetchone()
             req_id = created_request["request_id"]
@@ -613,6 +846,10 @@ async def list_requests(
     request: Request,
     camp_id: Optional[int] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
+    district: Optional[str] = Query(None),
+    page: int = Query(1),
+    per_page: int = Query(DEFAULT_PAGE_SIZE),
+    format: Optional[str] = Query(None),
     user: dict = Depends(require_role("admin", "camp_officer")),
 ):
     role = user.get("role")
@@ -627,6 +864,11 @@ async def list_requests(
     else:
         effective_camp_id = camp_id
 
+    page = max(1, page)
+    per_page = max(1, min(MAX_PAGE_SIZE, per_page))
+    status_clean = status_filter.strip() if status_filter and status_filter.strip() else ""
+    district_clean = district.strip() if district and district.strip() else ""
+
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -637,16 +879,36 @@ async def list_requests(
             if effective_camp_id is not None:
                 where_clauses.append("r.camp_id = %s")
                 params.append(effective_camp_id)
-            if status_filter:
+            if status_clean and status_clean.lower() != "all":
                 where_clauses.append("r.status = %s")
-                params.append(status_filter.strip())
+                params.append(status_clean)
+            if district_clean:
+                where_clauses.append("LOWER(d.name) = LOWER(%s)")
+                params.append(district_clean)
+
+            where_sql = " AND ".join(where_clauses)
+
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS total_count
+                FROM requests r
+                JOIN camps c ON r.camp_id = c.camp_id
+                JOIN districts d ON c.district_id = d.district_id
+                WHERE {where_sql};
+                """,
+                tuple(params),
+            )
+            count_row = cur.fetchone()
+            total_count = int((count_row or {}).get("total_count", 0)) if isinstance(count_row, dict) else int(count_row[0] if count_row else 0)
+            total_pages = max(1, math.ceil(total_count / per_page))
+            offset = (page - 1) * per_page
 
             cur.execute(
                 f"""
                 SELECT r.request_id, r.disaster_id, r.camp_id, c.name AS camp_name, d.name AS district,
                        r.submitted_by, u.full_name AS submitted_by_name,
                        r.status, r.escalated, r.emergency_override_approved,
-                       r.is_draft, r.auto_generated, r.is_anomaly, r.comment, r.created_at,
+                       r.is_draft, r.auto_generated, r.is_anomaly, r.anomaly_reason, r.comment, r.created_at,
                        COUNT(ri.request_item_id) AS total_items,
                        COALESCE(SUM(ri.qty_requested), 0) AS total_qty_requested,
                        COALESCE(SUM(ri.qty_allocated), 0) AS total_qty_allocated
@@ -655,19 +917,37 @@ async def list_requests(
                 JOIN districts d ON c.district_id = d.district_id
                 LEFT JOIN users u ON r.submitted_by = u.user_id
                 LEFT JOIN request_items ri ON r.request_id = ri.request_id
-                WHERE {" AND ".join(where_clauses)}
+                WHERE {where_sql}
                 GROUP BY r.request_id, c.name, d.name, u.full_name
-                ORDER BY r.created_at DESC;
+                ORDER BY r.created_at DESC, r.request_id DESC
+                LIMIT %s OFFSET %s;
                 """,
-                tuple(params),
+                tuple(params + [per_page, offset]),
             )
             requests_list = cur.fetchall()
     finally:
         conn.close()
 
     accept_header = request.headers.get("accept", "")
-    if "application/json" in accept_header and "text/html" not in accept_header:
-        return JSONResponse(content=jsonable_encoder(requests_list))
+    is_json_response = (
+        (format is not None and format.strip().lower() == "json")
+        or ("application/json" in accept_header and "text/html" not in accept_header)
+    )
+    if is_json_response:
+        return JSONResponse(
+            content=jsonable_encoder(
+                {
+                    "total_count": total_count,
+                    "total_pages": total_pages,
+                    "page": page,
+                    "per_page": per_page,
+                    "status": status_clean,
+                    "district": district_clean,
+                    "camp_id": effective_camp_id,
+                    "requests": requests_list,
+                }
+            )
+        )
 
     return templates.TemplateResponse(
         request=request,
@@ -676,8 +956,13 @@ async def list_requests(
             "request": request,
             "requests": requests_list,
             "user": user,
-            "selected_status": status_filter or "",
+            "selected_status": status_clean,
             "selected_camp_id": effective_camp_id,
+            "selected_district": district_clean,
+            "total_count": total_count,
+            "total_pages": total_pages,
+            "page": page,
+            "per_page": per_page,
         },
     )
 

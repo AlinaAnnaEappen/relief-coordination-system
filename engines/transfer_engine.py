@@ -4,11 +4,16 @@ transfer_engine.py (Owner: Member D)
 
 Inter-hub stock transfer planning and lifecycle transitions for DisasterReliefMVP:
 - ``suggest_transfers``: computes each active hub's surplus above assigned open-camp
-  demand and matches nearest deficit active hubs within the same active disaster.
+  demand (excluding expired batches) and matches nearest deficit active hubs.
+- ``approve_transfer``: admin-only reservation locking source stock and FEFO
+  ``stock_batches`` rows, writing ``hub_transfer_batches`` and ``transfer_reserve``.
 - ``dispatch_transfer``: transitions an ``approved`` transfer to ``dispatched`` with
   source-hub and active-disaster guards.
 - ``confirm_transfer``: transitions a ``dispatched`` transfer to ``completed``,
-  atomically crediting destination hub stock and logging a ``transfer_in`` movement.
+  creating destination ``stock_batches`` rows, crediting destination stock, and
+  logging a ``transfer_in`` movement.
+- ``cancel_transfer``: admin-only cancellation from ``suggested`` or ``approved``
+  (restoring reserved ``stock_batches`` and logging ``transfer_cancel_refund``).
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -204,18 +209,28 @@ def suggest_transfers(conn, disaster_id: Optional[int] = None) -> List[Dict[str,
 
             cur.execute(
                 """
-                SELECT s.hub_id, s.item_id, s.qty_available
+                WITH expired_per_hub_item AS (
+                    SELECT hub_id, item_id, SUM(qty_remaining) AS expired_qty
+                    FROM stock_batches
+                    WHERE qty_remaining > 0
+                      AND expiry_date IS NOT NULL
+                      AND expiry_date < CURRENT_DATE
+                    GROUP BY hub_id, item_id
+                )
+                SELECT s.hub_id, s.item_id,
+                       GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) AS qty_usable
                 FROM stock s
                 JOIN disaster_hubs dh ON s.hub_id = dh.hub_id
+                LEFT JOIN expired_per_hub_item ep ON s.hub_id = ep.hub_id AND s.item_id = ep.item_id
                 WHERE dh.disaster_id = %s
                   AND dh.status = 'active'
-                  AND s.qty_available > 0;
+                  AND GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) > 0;
                 """,
                 (active_disaster_id,),
             )
             hub_stock: Dict[int, Dict[int, int]] = {}
             for r in cur.fetchall():
-                hub_stock.setdefault(int(r["hub_id"]), {})[int(r["item_id"])] = int(r["qty_available"])
+                hub_stock.setdefault(int(r["hub_id"]), {})[int(r["item_id"])] = int(r["qty_usable"])
 
             cur.execute(
                 """
@@ -394,6 +409,280 @@ def _authorize_hub_actor(
             )
 
 
+def _authorize_admin(transfer_id: int, actor_role: Optional[str], action_label: str) -> None:
+    if actor_role is not None and actor_role != "admin":
+        raise TransferError(
+            403,
+            f"Role '{actor_role}' is not permitted to {action_label} transfer #{transfer_id}; admin required.",
+        )
+
+
+def approve_transfer(
+    conn,
+    transfer_id: int,
+    user_id: Optional[int] = None,
+    actor_role: Optional[str] = None,
+    disaster_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Admin-only approval of a ``'suggested'`` hub transfer:
+    locks source ``stock`` and eligible FEFO ``stock_batches`` rows ``FOR UPDATE``,
+    reserves exact batch slices in ``hub_transfer_batches``, decrements source stock
+    and batches, logs ``'transfer_reserve'``, and marks the transfer ``'approved'``.
+    """
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _authorize_admin(int(transfer_id), actor_role, "approve")
+            row = _fetch_locked_transfer(cur, transfer_id, disaster_id)
+
+            if row["from_hub_status"] != "active" or row["to_hub_status"] != "active":
+                raise TransferError(
+                    400,
+                    f"Both source Hub #{row['from_hub_id']} and destination Hub #{row['to_hub_id']} "
+                    f"must be active to approve transfer #{transfer_id}.",
+                )
+
+            if row["status"] == "approved":
+                raise TransferError(
+                    409,
+                    f"Transfer #{transfer_id} is already approved.",
+                )
+            if row["status"] != "suggested":
+                raise TransferError(
+                    400,
+                    f"Transfer #{transfer_id} cannot be approved from status '{row['status']}'.",
+                )
+
+            from_hub_id = int(row["from_hub_id"])
+            item_id = int(row["item_id"])
+            qty = int(row["qty"])
+
+            cur.execute(
+                """
+                SELECT qty_available
+                FROM stock
+                WHERE hub_id = %s AND item_id = %s
+                FOR UPDATE;
+                """,
+                (from_hub_id, item_id),
+            )
+            stock_row = cur.fetchone()
+            stock_avail = int(stock_row["qty_available"]) if stock_row else 0
+
+            cur.execute(
+                """
+                SELECT batch_id, donation_id, expiry_date, qty_remaining
+                FROM stock_batches
+                WHERE hub_id = %s
+                  AND item_id = %s
+                  AND qty_remaining > 0
+                  AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+                ORDER BY expiry_date ASC NULLS LAST, batch_id ASC
+                FOR UPDATE;
+                """,
+                (from_hub_id, item_id),
+            )
+            eligible_batches = cur.fetchall()
+            eligible_total = sum(int(b["qty_remaining"]) for b in eligible_batches)
+
+            if stock_avail < qty or eligible_total < qty:
+                raise TransferError(
+                    400,
+                    f"Insufficient eligible batched stock at Hub #{from_hub_id} for item #{item_id}: "
+                    f"requested {qty}, stock available {stock_avail}, eligible batches {eligible_total}.",
+                )
+
+            rem = qty
+            for batch in eligible_batches:
+                if rem <= 0:
+                    break
+                take = min(rem, int(batch["qty_remaining"]))
+                cur.execute(
+                    "UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s;",
+                    (take, int(batch["batch_id"])),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO hub_transfer_batches (
+                        transfer_id, batch_id, donation_id, expiry_date, qty, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, now());
+                    """,
+                    (
+                        int(transfer_id),
+                        int(batch["batch_id"]),
+                        batch["donation_id"],
+                        batch["expiry_date"],
+                        take,
+                    ),
+                )
+                rem -= take
+
+            cur.execute(
+                """
+                UPDATE stock
+                SET qty_available = qty_available - %s, updated_at = now()
+                WHERE hub_id = %s AND item_id = %s;
+                """,
+                (qty, from_hub_id, item_id),
+            )
+
+            cur.execute(
+                """
+                INSERT INTO stock_movements (
+                    hub_id, item_id, change_qty, reason,
+                    donation_id, allocation_id, transfer_id, created_by, created_at
+                )
+                VALUES (%s, %s, %s, 'transfer_reserve', NULL, NULL, %s, %s, now());
+                """,
+                (from_hub_id, item_id, -qty, int(transfer_id), user_id),
+            )
+
+            cur.execute(
+                f"""
+                UPDATE hub_transfers
+                SET status = 'approved',
+                    approved_by = %s,
+                    approved_at = now()
+                WHERE transfer_id = %s
+                RETURNING {_TRANSFER_RETURNING_COLS};
+                """,
+                (user_id, int(transfer_id)),
+            )
+            updated = dict(cur.fetchone())
+
+        conn.commit()
+        return updated
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def cancel_transfer(
+    conn,
+    transfer_id: int,
+    user_id: Optional[int] = None,
+    actor_role: Optional[str] = None,
+    disaster_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Admin-only cancellation of a ``'suggested'`` or ``'approved'`` hub transfer.
+    When cancelling an ``'approved'`` transfer, locks source ``stock`` and the
+    ``stock_batches`` rows recorded in ``hub_transfer_batches``, restores quantities,
+    logs ``'transfer_cancel_refund'``, and preserves ``hub_transfer_batches`` as history.
+    """
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _authorize_admin(int(transfer_id), actor_role, "cancel")
+            row = _fetch_locked_transfer(cur, transfer_id, disaster_id)
+
+            if row["status"] == "cancelled":
+                raise TransferError(
+                    409,
+                    f"Transfer #{transfer_id} is already cancelled.",
+                )
+            if row["status"] in ("dispatched", "completed"):
+                raise TransferError(
+                    400,
+                    f"Transfer #{transfer_id} cannot be cancelled from status '{row['status']}'.",
+                )
+            if row["status"] not in ("suggested", "approved"):
+                raise TransferError(
+                    400,
+                    f"Transfer #{transfer_id} cannot be cancelled from status '{row['status']}'.",
+                )
+
+            if row["status"] == "approved":
+                from_hub_id = int(row["from_hub_id"])
+                item_id = int(row["item_id"])
+                expected_qty = int(row["qty"])
+
+                cur.execute(
+                    """
+                    SELECT qty_available
+                    FROM stock
+                    WHERE hub_id = %s AND item_id = %s
+                    FOR UPDATE;
+                    """,
+                    (from_hub_id, item_id),
+                )
+                cur.fetchone()
+
+                cur.execute(
+                    """
+                    SELECT batch_id, qty
+                    FROM hub_transfer_batches
+                    WHERE transfer_id = %s
+                    ORDER BY batch_id ASC;
+                    """,
+                    (int(transfer_id),),
+                )
+                reserved_batches = cur.fetchall()
+                total_refund = sum(int(b["qty"]) for b in reserved_batches)
+                if not reserved_batches or total_refund != expected_qty:
+                    raise TransferError(
+                        400,
+                        f"Transfer #{transfer_id} batch refund mismatch: reserved {total_refund} != transfer qty {expected_qty}.",
+                    )
+
+                batch_ids = [int(b["batch_id"]) for b in reserved_batches]
+                cur.execute(
+                    """
+                    SELECT batch_id
+                    FROM stock_batches
+                    WHERE batch_id = ANY(%s)
+                    ORDER BY batch_id ASC
+                    FOR UPDATE;
+                    """,
+                    (batch_ids,),
+                )
+                cur.fetchall()
+
+                for b in reserved_batches:
+                    cur.execute(
+                        "UPDATE stock_batches SET qty_remaining = qty_remaining + %s WHERE batch_id = %s;",
+                        (int(b["qty"]), int(b["batch_id"])),
+                    )
+
+                cur.execute(
+                    """
+                    INSERT INTO stock (hub_id, item_id, qty_available, updated_at)
+                    VALUES (%s, %s, %s, now())
+                    ON CONFLICT (hub_id, item_id)
+                    DO UPDATE SET qty_available = stock.qty_available + %s, updated_at = now();
+                    """,
+                    (from_hub_id, item_id, total_refund, total_refund),
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        hub_id, item_id, change_qty, reason,
+                        donation_id, allocation_id, transfer_id, created_by, created_at
+                    )
+                    VALUES (%s, %s, %s, 'transfer_cancel_refund', NULL, NULL, %s, %s, now());
+                    """,
+                    (from_hub_id, item_id, total_refund, int(transfer_id), user_id),
+                )
+
+            cur.execute(
+                f"""
+                UPDATE hub_transfers
+                SET status = 'cancelled'
+                WHERE transfer_id = %s
+                RETURNING {_TRANSFER_RETURNING_COLS};
+                """,
+                (int(transfer_id),),
+            )
+            updated = dict(cur.fetchone())
+
+        conn.commit()
+        return updated
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def dispatch_transfer(
     conn,
     transfer_id: int,
@@ -504,6 +793,24 @@ def confirm_transfer(
 
             cur.execute(
                 """
+                SELECT transfer_batch_id, batch_id, donation_id, expiry_date, qty
+                FROM hub_transfer_batches
+                WHERE transfer_id = %s
+                ORDER BY transfer_batch_id ASC;
+                """,
+                (int(transfer_id),),
+            )
+            transfer_batches = cur.fetchall()
+            total_qty = sum(int(b["qty"]) for b in transfer_batches)
+            if not transfer_batches or total_qty != qty:
+                raise TransferError(
+                    400,
+                    f"Transfer #{transfer_id} has missing or mismatched batch reservation rows "
+                    f"(batched total {total_qty} != transfer qty {qty}).",
+                )
+
+            cur.execute(
+                """
                 SELECT qty_available
                 FROM stock
                 WHERE hub_id = %s AND item_id = %s
@@ -513,6 +820,23 @@ def confirm_transfer(
             )
             cur.fetchone()
 
+            for b in transfer_batches:
+                cur.execute(
+                    """
+                    INSERT INTO stock_batches (
+                        hub_id, item_id, donation_id, qty_remaining, expiry_date, received_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, now());
+                    """,
+                    (
+                        to_hub_id,
+                        item_id,
+                        b["donation_id"],
+                        int(b["qty"]),
+                        b["expiry_date"],
+                    ),
+                )
+
             cur.execute(
                 """
                 INSERT INTO stock (hub_id, item_id, qty_available, updated_at)
@@ -520,7 +844,7 @@ def confirm_transfer(
                 ON CONFLICT (hub_id, item_id)
                 DO UPDATE SET qty_available = stock.qty_available + %s, updated_at = now();
                 """,
-                (to_hub_id, item_id, qty, qty),
+                (to_hub_id, item_id, total_qty, total_qty),
             )
 
             cur.execute(
@@ -531,7 +855,7 @@ def confirm_transfer(
                 )
                 VALUES (%s, %s, %s, 'transfer_in', NULL, NULL, %s, %s, now());
                 """,
-                (to_hub_id, item_id, qty, int(transfer_id), user_id),
+                (to_hub_id, item_id, total_qty, int(transfer_id), user_id),
             )
 
             cur.execute(

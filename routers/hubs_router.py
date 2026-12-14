@@ -11,8 +11,10 @@ Manages permanent government offices and per-disaster relief hub activations:
   - GET  /hubs/{hub_id}          : Hub metadata / redirect to inventory
   - GET  /transfers              : Paginated list of disaster hub transfers (admin, hub_coordinator)
   - POST /transfers/suggest      : Suggest rebalancing transfers (admin)
+  - POST /transfers/{transfer_id}/approve  : Approve suggested transfer & reserve FEFO batches (admin)
   - POST /transfers/{transfer_id}/dispatch : Mark approved transfer dispatched (source hub_coordinator)
   - POST /transfers/{transfer_id}/confirm  : Confirm receipt of dispatched transfer (dest hub_coordinator)
+  - POST /transfers/{transfer_id}/cancel   : Cancel suggested or approved transfer (admin)
 """
 
 import math
@@ -30,6 +32,8 @@ from database import get_conn
 from deps import require_role, get_active_disaster_id
 from engines.transfer_engine import (
     TransferError,
+    approve_transfer,
+    cancel_transfer,
     confirm_transfer,
     dispatch_transfer,
     suggest_transfers,
@@ -559,6 +563,50 @@ async def confirm_hub_transfer(
             transfer_id=transfer_id,
             user_id=user.get("user_id"),
             actor_hub_id=user.get("hub_id"),
+            actor_role=user.get("role"),
+            disaster_id=None,
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(updated))
+    except TransferError as err:
+        raise HTTPException(status_code=err.code, detail=err.message)
+    finally:
+        conn.close()
+
+
+@router.post("/transfers/{transfer_id}/approve")
+async def approve_hub_transfer(
+    transfer_id: int,
+    user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """Approve a suggested transfer and reserve source FEFO stock batches (admin only)."""
+    conn = get_conn()
+    try:
+        updated = approve_transfer(
+            conn,
+            transfer_id=transfer_id,
+            user_id=user.get("user_id"),
+            actor_role=user.get("role"),
+            disaster_id=None,
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(updated))
+    except TransferError as err:
+        raise HTTPException(status_code=err.code, detail=err.message)
+    finally:
+        conn.close()
+
+
+@router.post("/transfers/{transfer_id}/cancel")
+async def cancel_hub_transfer(
+    transfer_id: int,
+    user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """Cancel a suggested or approved transfer, restoring reserved batches if approved (admin only)."""
+    conn = get_conn()
+    try:
+        updated = cancel_transfer(
+            conn,
+            transfer_id=transfer_id,
+            user_id=user.get("user_id"),
             actor_role=user.get("role"),
             disaster_id=None,
         )

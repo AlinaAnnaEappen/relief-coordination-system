@@ -769,6 +769,168 @@ class TestCampSetupAssessmentRoutes(unittest.TestCase):
         self.assertTrue(any("JSON object" in e for e in resp_bad.json()["errors"]))
 
 
+class TestCampsPaginationAndFilters(unittest.TestCase):
+    """Tests for Day 5 GET /camps pagination, open-default, filtering, and ?format=json compatibility."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1})
+        )
+        self.admin_cookie = serializer.dumps(
+            make_session_payload({"user_id": 1, "username": "admin1", "role": "admin", "disaster_id": 1})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    def _sample_row(self, camp_id=1, name="St. Mary Camp", district="Alappuzha", status="active"):
+        return {
+            "camp_id": camp_id,
+            "name": name,
+            "district": district,
+            "capacity": 400,
+            "occupancy": 120,
+            "damage_level": 2,
+            "access_difficulty": 1,
+            "status": status,
+        }
+
+    @patch("routers.camps_router.get_conn")
+    def test_camps_pagination_math_clamping_cap_and_422(self, mock_get_conn):
+        """Verify total_pages math, per_page cap at 50, page < 1 clamping, out-of-range page, and 422."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        for total, expected_pages in ((0, 1), (50, 1), (51, 2)):
+            mock_cur.fetchone.side_effect = [{"total_count": total}]
+            mock_cur.fetchall.side_effect = [[self._sample_row()] if total else []]
+            r = client.get("/camps?format=json&page=1")
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            self.assertEqual(body["total_count"], total)
+            self.assertEqual(body["total_pages"], expected_pages)
+            self.assertEqual(body["page"], 1)
+            self.assertEqual(body["per_page"], 50)
+            self.assertIsInstance(body["camps"], list)
+
+        # Clamping & cap
+        mock_cur.fetchone.side_effect = [{"total_count": 75}]
+        mock_cur.fetchall.side_effect = [[]]
+        r_clamp = client.get("/camps?format=json&page=0&per_page=200")
+        self.assertEqual(r_clamp.status_code, 200)
+        self.assertEqual(r_clamp.json()["page"], 1)
+        self.assertEqual(r_clamp.json()["per_page"], 50)
+
+        # Out-of-range high page returns empty camps without 500
+        mock_cur.fetchone.side_effect = [{"total_count": 6}]
+        mock_cur.fetchall.side_effect = [[]]
+        r_high = client.get("/camps?format=json&page=999")
+        self.assertEqual(r_high.status_code, 200)
+        self.assertEqual(r_high.json()["camps"], [])
+        self.assertEqual(r_high.json()["total_count"], 6)
+        self.assertEqual(r_high.json()["total_pages"], 1)
+
+        # Non-integer query params yield 422
+        self.assertEqual(client.get("/camps?page=abc&format=json").status_code, 422)
+        self.assertEqual(client.get("/camps?per_page=xyz&format=json").status_code, 422)
+
+    @patch("routers.camps_router.get_conn")
+    def test_camps_default_open_and_status_filters_and_like_escape(self, mock_get_conn):
+        """HTML defaults to status=open, status=all drops status filter, and q escapes % and _ literally."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        # Default HTML GET /camps -> dc.status = 'open', LIMIT 50
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[self._sample_row()]]
+        r_html = client.get("/camps")
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn("St. Mary Camp", r_html.text)
+        count_sql = mock_cur.execute.call_args_list[-2][0][0]
+        page_sql, page_params = mock_cur.execute.call_args_list[-1][0]
+        self.assertIn("dc.status = 'open'", count_sql)
+        self.assertIn("LIMIT %s OFFSET %s", page_sql)
+        self.assertEqual(page_params[-2:], (50, 0))
+
+        # ?status=all -> omits dc.status filter
+        mock_cur.fetchone.side_effect = [{"total_count": 6377}]
+        mock_cur.fetchall.side_effect = [[self._sample_row()]]
+        r_all = client.get("/camps?format=json&status=all")
+        self.assertEqual(r_all.status_code, 200)
+        all_sql = mock_cur.execute.call_args_list[-2][0][0]
+        self.assertNotIn("dc.status", all_sql)
+        self.assertEqual(r_all.json()["status"], "all")
+
+        # ?district= and ?q= with % and _ escaped literally
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[self._sample_row(name="100%_School", district="Ernakulam")]]
+        r_search = client.get("/camps?format=json&district=Ernakulam&q=100%25_School")
+        self.assertEqual(r_search.status_code, 200)
+        search_sql, search_params = mock_cur.execute.call_args_list[-2][0]
+        self.assertIn("LOWER(d.name) = LOWER(%s)", search_sql)
+        self.assertIn("c.name ILIKE %s ESCAPE", search_sql)
+        self.assertIn("Ernakulam", search_params)
+        self.assertIn(r"%100\%\_School%", search_params)
+
+    @patch("routers.camps_router.get_conn")
+    def test_camps_officer_always_sees_own_camp_unless_status_explicit(self, mock_get_conn):
+        """Camp officer sees own camp without default dc.status='open' unless ?status= is passed."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[self._sample_row(camp_id=1, status="closed")]]
+        r_default = client.get("/camps")
+        self.assertEqual(r_default.status_code, 200)
+        sql_default, params_default = mock_cur.execute.call_args_list[-2][0]
+        self.assertIn("c.camp_id = %s", sql_default)
+        self.assertNotIn("dc.status = 'open'", sql_default)
+        self.assertEqual(params_default, (1, 1))
+
+        # Explicit ?status=open adds filter
+        mock_cur.fetchone.side_effect = [{"total_count": 0}]
+        mock_cur.fetchall.side_effect = [[]]
+        r_open = client.get("/camps?format=json&status=open")
+        self.assertEqual(r_open.status_code, 200)
+        sql_open = mock_cur.execute.call_args_list[-2][0][0]
+        self.assertIn("dc.status = 'open'", sql_open)
+
+    @patch("routers.camps_router.get_conn")
+    def test_camps_format_json_bare_list_when_unfiltered_vs_paginated_object(self, mock_get_conn):
+        """GET /camps?format=json returns bare list when no page/per_page/status/district/q is given."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        mock_cur.fetchall.side_effect = [[self._sample_row(1), self._sample_row(2)]]
+        r_legacy = client.get("/camps?format=json")
+        self.assertEqual(r_legacy.status_code, 200)
+        self.assertIsInstance(r_legacy.json(), list)
+        self.assertEqual(len(r_legacy.json()), 2)
+
+        mock_cur.fetchone.side_effect = [{"total_count": 2}]
+        mock_cur.fetchall.side_effect = [[self._sample_row(1)]]
+        r_paginated = client.get("/camps?format=json&per_page=1")
+        self.assertEqual(r_paginated.status_code, 200)
+        self.assertIsInstance(r_paginated.json(), dict)
+        self.assertEqual(r_paginated.json()["total_pages"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
 
