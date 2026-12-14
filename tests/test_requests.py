@@ -542,5 +542,119 @@ class TestAdminRequestRBACAndAbsurdQty(unittest.TestCase):
         mock_conn.commit.assert_not_called()
 
 
+class TestConfirmDraftAndManualAfterDraft(unittest.TestCase):
+    """Tests for POST /requests/{id}/confirm-draft and draft-excluded same-day duplicate check."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    @patch("routers.requests_router.get_conn")
+    def test_same_day_duplicate_check_ignores_open_drafts(self, mock_get_conn):
+        """An existing 6 AM draft (is_draft=TRUE) must not block manual requests for the same item today."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            {"camp_id": 1, "name": "St. Mary HSS", "district": "Alappuzha", "status": "open"},
+            {
+                "request_id": 301,
+                "disaster_id": 1,
+                "camp_id": 1,
+                "submitted_by": 2,
+                "status": "pending",
+                "escalated": False,
+                "emergency_override_approved": False,
+                "comment": None,
+                "created_at": "2026-12-14",
+            },
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],  # non-draft same-day check returns empty when only a draft exists
+            [{"item_id": 1, "requires_approval": "No"}],
+        ]
+        officer_user = {"role": "camp_officer", "camp_id": 1, "disaster_id": 1, "user_id": 2}
+        created_req, _, errors = _validate_and_save_request(
+            officer_user,
+            {"camp_id": 1, "items": [{"item_id": 1, "qty": 50}]},
+        )
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(created_req)
+        dup_sql = mock_cur.execute.call_args_list[1][0][0]
+        self.assertIn("r.is_draft = FALSE", dup_sql)
+
+    @patch("routers.requests_router.get_conn")
+    def test_confirm_draft_own_camp_ok(self, mock_get_conn):
+        """Owning officer confirms their camp's open draft -> is_draft flips to FALSE."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [
+            {"request_id": 10, "disaster_id": 1, "camp_id": 1, "status": "pending", "is_draft": True, "auto_generated": True, "draft_date": "2026-12-14"},
+            {"request_id": 10, "disaster_id": 1, "camp_id": 1, "status": "pending", "is_draft": False, "auto_generated": True, "draft_date": "2026-12-14", "created_at": "2026-12-14"},
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post("/requests/10/confirm-draft")
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["is_draft"])
+        self.assertTrue(mock_conn.commit.called)
+
+    @patch("routers.requests_router.get_conn")
+    def test_confirm_draft_other_camp_returns_403(self, mock_get_conn):
+        """Officer from camp 1 attempting to confirm camp 2's draft receives 403."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = {
+            "request_id": 20, "disaster_id": 1, "camp_id": 2, "status": "pending", "is_draft": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post("/requests/20/confirm-draft")
+        self.assertEqual(resp.status_code, 403)
+        self.assertTrue(mock_conn.rollback.called)
+
+    @patch("routers.requests_router.get_conn")
+    def test_confirm_draft_non_draft_or_cancelled_returns_409(self, mock_get_conn):
+        """Confirming a non-draft or cancelled request returns 409 Conflict."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+
+        mock_cur.fetchone.return_value = {
+            "request_id": 30, "disaster_id": 1, "camp_id": 1, "status": "pending", "is_draft": False,
+        }
+        self.assertEqual(client.post("/requests/30/confirm-draft").status_code, 409)
+
+        mock_cur.fetchone.return_value = {
+            "request_id": 31, "disaster_id": 1, "camp_id": 1, "status": "cancelled", "is_draft": True,
+        }
+        self.assertEqual(client.post("/requests/31/confirm-draft").status_code, 409)
+
+    @patch("routers.requests_router.get_conn")
+    def test_confirm_draft_unknown_id_returns_404(self, mock_get_conn):
+        """Unknown request_id returns 404 Not Found."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.return_value = None
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        self.assertEqual(client.post("/requests/99999/confirm-draft").status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()
