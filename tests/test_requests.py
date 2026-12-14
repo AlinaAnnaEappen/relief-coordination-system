@@ -1098,6 +1098,88 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
         self.assertEqual(r_off.status_code, 200)
         self.assertEqual(r_off.json()["camp_id"], 1)
 
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_whitespace_anomaly_reason_without_ack_still_prompts_422(self, mock_get_conn, mock_forecast):
+        """Whitespace-only anomaly_reason without anomaly_ack does not bypass the non-blocking prompt."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_cur.fetchone.side_effect = [self._camp_with_updates(5)]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        resp = client.post(
+            "/requests",
+            json={"camp_id": 1, "anomaly_reason": "    ", "items": [{"item_id": 1, "qty": 900}]},
+        )
+        self.assertEqual(resp.status_code, 422)
+        self.assertTrue(resp.json()["errors"])
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertEqual(insert_calls, [])
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_out_of_range_html_form_prompts_422_and_ack_redirects_303(self, mock_get_conn, mock_forecast):
+        """HTML form POST shows calm 422 prompt on first out-of-range try and 303 redirect on anomaly_ack=on."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+
+        # 1st HTML POST without ack/reason -> 422 form re-render with neutral prompt
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            {"camp_id": 1, "name": "Camp A", "district": "Alappuzha", "status": "open"},
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "group_code": "FW", "group_name": "Food & Water", "group_kind": "core", "unit": "litre", "requires_approval": "No", "item_type": "Consumable"}],
+        ]
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        r_prompt = client.post(
+            "/requests",
+            data={"camp_id": "1", "qty_1": "900"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_prompt.status_code, 422)
+        self.assertIn("expected daily range", r_prompt.text.lower())
+
+        # 2nd HTML POST with anomaly_ack=on -> saves and redirects 303
+        created_row = self._created_row(is_anomaly=True, anomaly_reason=None)
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            created_row,
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+        r_ack = client.post(
+            "/requests",
+            data={"camp_id": "1", "anomaly_ack": "on", "qty_1": "900"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_ack.status_code, 303)
+        self.assertEqual(r_ack.headers["location"], f"/requests/{created_row['request_id']}")
+
 
 if __name__ == "__main__":
     unittest.main()
