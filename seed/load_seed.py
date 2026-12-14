@@ -18,11 +18,13 @@ Supports:
 Reference: DisasterReliefMVP Team Guide - Section 7, 11 (Task C1)
 """
 
-import sys
-import os
-import csv
 import argparse
-from typing import Dict, List, Any, Optional
+import calendar
+import csv
+from datetime import date
+import os
+import sys
+from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -491,6 +493,176 @@ def seed_stock_table(conn, stock: List[Dict[str, str]]) -> int:
     return len(stock)
 
 
+def _add_months(base_date: date, months: int) -> date:
+    """Add calendar months cleanly without external dateutil dependency."""
+    total_months = base_date.year * 12 + (base_date.month - 1) + months
+    year, month_zero = divmod(total_months, 12)
+    month = month_zero + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(base_date.day, last_day))
+
+
+def _expiry_windows_for_item(item_code: str, perishable: str) -> Optional[Tuple[int, int]]:
+    """
+    Return (early_months, late_months) relative to CURRENT_DATE for perishable/semi items,
+    or None for non-perishable items (expiry_date NULL).
+    """
+    if perishable == "No":
+        return None
+    if item_code == "FW19":
+        return (4, 10)
+    if item_code == "SG17":
+        return (6, 12)
+    if item_code.startswith("MF"):
+        return (9, 18)
+    return (4, 10) if perishable == "Semi" else (6, 12)
+
+
+def seed_stock_batches_table(conn) -> Dict[str, Any]:
+    """
+    Idempotently seed FEFO-ready ``stock_batches`` rows for existing ``stock`` rows.
+
+    Rules:
+    - Never alters ``stock.qty_available``, ``camps``, or ``items``.
+    - Only seeds ``(hub_id, item_id)`` pairs with ``qty_available > 0`` and zero
+      existing ``stock_batches`` rows.
+    - If a pair already has batches whose sum differs from ``stock.qty_available``,
+      it is left untouched and reported in ``mismatches``.
+    - Non-perishables (``'No'``): 1 batch with ``expiry_date = NULL``.
+    - Perishables (``'Yes'``, ``'Semi'``): 2 batches summing to ``qty_available``
+      (smaller batch earlier, larger batch later); single batch at later expiry
+      if ``qty_available == 1``.
+    """
+    inserted_rows = 0
+    pairs_seeded = 0
+    skipped_existing = 0
+    mismatches: List[Dict[str, Any]] = []
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT CURRENT_DATE;")
+        current_dt = cur.fetchone()[0]
+
+        cur.execute(
+            """
+            SELECT
+                s.hub_id,
+                s.item_id,
+                i.item_code,
+                i.perishable,
+                s.qty_available,
+                COALESCE(b.batch_count, 0) AS batch_count,
+                COALESCE(b.batch_sum, 0) AS batch_sum
+            FROM stock s
+            JOIN items i ON s.item_id = i.item_id
+            LEFT JOIN (
+                SELECT
+                    hub_id,
+                    item_id,
+                    COUNT(*) AS batch_count,
+                    COALESCE(SUM(qty_remaining), 0) AS batch_sum
+                FROM stock_batches
+                GROUP BY hub_id, item_id
+            ) b ON b.hub_id = s.hub_id AND b.item_id = s.item_id
+            ORDER BY s.hub_id ASC, s.item_id ASC;
+            """
+        )
+        rows = cur.fetchall()
+
+        for hub_id, item_id, item_code, perishable, qty_avail, batch_count, batch_sum in rows:
+            qty_avail = int(qty_avail)
+            batch_count = int(batch_count)
+            batch_sum = int(batch_sum)
+
+            if batch_count > 0:
+                skipped_existing += 1
+                if batch_sum != qty_avail:
+                    mismatches.append(
+                        {
+                            "hub_id": int(hub_id),
+                            "item_id": int(item_id),
+                            "item_code": str(item_code),
+                            "stock_qty": qty_avail,
+                            "batch_sum": batch_sum,
+                            "batch_count": batch_count,
+                        }
+                    )
+                continue
+
+            if qty_avail <= 0:
+                continue
+
+            windows = _expiry_windows_for_item(str(item_code), str(perishable))
+            if windows is None:
+                batches = [(qty_avail, None)]
+            else:
+                early_months, late_months = windows
+                late_exp = _add_months(current_dt, late_months)
+                if qty_avail == 1:
+                    batches = [(1, late_exp)]
+                else:
+                    early_exp = _add_months(current_dt, early_months)
+                    early_qty = max(1, qty_avail // 3)
+                    if early_qty >= qty_avail:
+                        early_qty = 1
+                    late_qty = qty_avail - early_qty
+                    batches = [(early_qty, early_exp), (late_qty, late_exp)]
+
+            for batch_qty, expiry_dt in batches:
+                cur.execute(
+                    """
+                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
+                    VALUES (%s, %s, NULL, %s, %s);
+                    """,
+                    (int(hub_id), int(item_id), int(batch_qty), expiry_dt),
+                )
+                inserted_rows += 1
+            pairs_seeded += 1
+
+    return {
+        "inserted_rows": inserted_rows,
+        "pairs_seeded": pairs_seeded,
+        "skipped_existing": skipped_existing,
+        "mismatches": mismatches,
+    }
+
+
+def validate_stock_batches_balance(conn) -> List[Dict[str, Any]]:
+    """
+    Verify ``stock.qty_available == SUM(stock_batches.qty_remaining)`` for every
+    ``(hub_id, item_id)`` pair across ``stock`` and ``stock_batches``.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COALESCE(s.hub_id, b.hub_id) AS hub_id,
+                COALESCE(s.item_id, b.item_id) AS item_id,
+                COALESCE(i.item_code, '') AS item_code,
+                COALESCE(s.qty_available, 0) AS stock_qty,
+                COALESCE(b.batch_sum, 0) AS batch_sum
+            FROM stock s
+            FULL OUTER JOIN (
+                SELECT hub_id, item_id, COALESCE(SUM(qty_remaining), 0) AS batch_sum
+                FROM stock_batches
+                GROUP BY hub_id, item_id
+            ) b ON b.hub_id = s.hub_id AND b.item_id = s.item_id
+            LEFT JOIN items i ON i.item_id = COALESCE(s.item_id, b.item_id)
+            WHERE COALESCE(s.qty_available, 0) <> COALESCE(b.batch_sum, 0)
+            ORDER BY hub_id ASC, item_id ASC;
+            """
+        )
+        return [
+            {
+                "hub_id": int(r[0]),
+                "item_id": int(r[1]),
+                "item_code": str(r[2]),
+                "stock_qty": int(r[3]),
+                "batch_sum": int(r[4]),
+            }
+            for r in cur.fetchall()
+        ]
+
+
 def seed_requests_tables(conn, request_rows: List[Dict[str, str]]) -> tuple[int, int]:
     """
     Inserts requests and their associated request_items into the database.
@@ -562,11 +734,15 @@ def seed_requests_tables(conn, request_rows: List[Dict[str, str]]) -> tuple[int,
 
 def main():
     parser = argparse.ArgumentParser(description="DisasterReliefMVP Seed Data Loader")
-    parser.add_argument("--only", choices=["items"], help="Load only a specific dataset (e.g. --only items)")
+    parser.add_argument(
+        "--only",
+        choices=["items", "batches"],
+        help="Load only a specific dataset (e.g. --only items, --only batches)",
+    )
     parser.add_argument("--validate", "--dry-run", action="store_true", help="Validate CSVs without database connection")
     args = parser.parse_args()
 
-    # 1. Validate all CSV files
+    # For --only batches we only inspect live DB stock & items; skip CSV validation only? No, keep validation optional or validate CSVs cleanly.
     try:
         data = validate_seed_data()
     except Exception as e:
@@ -577,7 +753,7 @@ def main():
     print("      DISASTER RELIEF MVP - SEED DATA LOADER")
     print("=" * 60)
 
-    # If dry-run requested, print validation report and exit
+    # If dry-run / validation requested, check CSVs plus live stock==batches balance when DB is reachable
     if args.validate:
         print("[SUCCESS] All CSV files validated successfully (Dry-Run Mode):")
         print(f" - items:        {len(data['items'])} rows")
@@ -585,6 +761,19 @@ def main():
         print(f" - hubs:         {len(data['hubs'])} rows")
         print(f" - stock:        {len(data['stock'])} rows")
         print(f" - requests:     {data['unique_requests_count']} requests ({len(data['requests'])} item lines)")
+        vconn = get_db_connection()
+        if vconn is not None:
+            try:
+                mismatches = validate_stock_batches_balance(vconn)
+                print(f" - stock/batch balance mismatches: {len(mismatches)}")
+                if mismatches:
+                    for m in mismatches[:10]:
+                        print(f"   [MISMATCH] hub={m['hub_id']} item={m['item_code']} stock={m['stock_qty']} batches={m['batch_sum']}")
+                    sys.exit(1)
+            finally:
+                vconn.close()
+        else:
+            print(" - stock/batch balance check: skipped (no DB connection)")
         print("=" * 60 + "\n")
         return
 
@@ -609,6 +798,17 @@ def main():
             if args.only == "items":
                 item_count = seed_items_table(conn, data["items"])
                 print(f"[OK] Seeded items catalog: {item_count} items")
+            elif args.only == "batches":
+                batch_res = seed_stock_batches_table(conn)
+                print(
+                    f"[OK] Seeded stock_batches: inserted={batch_res['inserted_rows']} rows "
+                    f"across {batch_res['pairs_seeded']} (hub, item) pairs "
+                    f"(skipped_existing={batch_res['skipped_existing']})"
+                )
+                if batch_res["mismatches"]:
+                    print(f"[WARNING] Pre-existing stock/batch mismatches left untouched: {len(batch_res['mismatches'])}")
+                    for m in batch_res["mismatches"]:
+                        print(f"  - hub_id={m['hub_id']} item_code={m['item_code']} stock={m['stock_qty']} batch_sum={m['batch_sum']}")
             else:
                 district_map = seed_districts_table(conn, data["camps"], data["hubs"])
                 item_count = seed_items_table(conn, data["items"])
@@ -616,6 +816,7 @@ def main():
                 hub_count = seed_hubs_table(conn, data["hubs"], district_map)
                 user_count = seed_users_fallback(conn, district_map)
                 stock_count = seed_stock_table(conn, data["stock"])
+                batch_res = seed_stock_batches_table(conn)
                 req_count, req_item_count = seed_requests_tables(conn, data["requests"])
 
                 print("[SUCCESS] All seed data loaded successfully into database:")
@@ -625,6 +826,7 @@ def main():
                 print(f" - hubs:          {hub_count}")
                 print(f" - users:         {user_count}")
                 print(f" - stock:         {stock_count}")
+                print(f" - stock_batches: +{batch_res['inserted_rows']} (skipped={batch_res['skipped_existing']})")
                 print(f" - requests:      {req_count} requests ({req_item_count} items)")
         conn.close()
     except Exception as e:
