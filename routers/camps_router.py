@@ -22,6 +22,11 @@ from database import get_conn
 from deps import require_role, get_active_disaster_id
 from engines.assessment_engine import (
     ALL_QUESTION_KEYS,
+    PART_A_QUESTIONS,
+    PART_B_QUESTIONS,
+    PROPOSAL_PART_B_TO_ACCESS_DIFFICULTY,
+    PROPOSAL_TOTAL_TO_DAMAGE_LEVEL,
+    TIER_THRESHOLDS,
     apply_assessment,
     score_assessment,
 )
@@ -29,6 +34,101 @@ from engines.assessment_engine import (
 MAX_OPENING_CHECKLIST_BYTES = 20 * 1024  # 20 KB size cap for opening_checklist_json
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 50
+
+KERALA_DISTRICTS = (
+    "Alappuzha",
+    "Ernakulam",
+    "Idukki",
+    "Kannur",
+    "Kasaragod",
+    "Kollam",
+    "Kottayam",
+    "Kozhikode",
+    "Malappuram",
+    "Palakkad",
+    "Pathanamthitta",
+    "Thiruvananthapuram",
+    "Thrissur",
+    "Wayanad",
+)
+
+
+def _assessment_template_context() -> dict[str, Any]:
+    """Expose assessment_engine constants as template context (single source of truth)."""
+    return {
+        "tier_thresholds": [list(item) for item in TIER_THRESHOLDS],
+        "part_a_questions": PART_A_QUESTIONS,
+        "part_b_questions": PART_B_QUESTIONS,
+        "damage_level_map": [list(item) for item in PROPOSAL_TOTAL_TO_DAMAGE_LEVEL],
+        "access_difficulty_map": [list(item) for item in PROPOSAL_PART_B_TO_ACCESS_DIFFICULTY],
+    }
+
+
+def _load_camp_hub_context(cur, disaster_id: int, camp_id: int) -> dict[str, Any]:
+    """Read-only lookup for assigned hub, active hubs, and active camp_hub_blocks with mock-safe defaults."""
+    ctx: dict[str, Any] = {
+        "assigned_hub": None,
+        "active_hubs": [],
+        "active_blocks": [],
+        "blocked_hub_ids": [],
+    }
+    try:
+        cur.execute(
+            """
+            SELECT cha.hub_id, o.name AS hub_name, d.name AS hub_district
+            FROM camp_hub_assignments cha
+            JOIN disaster_hubs dh ON cha.hub_id = dh.hub_id
+            JOIN offices o ON dh.office_id = o.office_id
+            JOIN districts d ON o.district_id = d.district_id
+            WHERE cha.disaster_id = %s AND cha.camp_id = %s AND cha.assigned_to IS NULL
+            ORDER BY cha.assigned_from DESC
+            LIMIT 1;
+            """,
+            (disaster_id, camp_id),
+        )
+        row = cur.fetchone()
+        if isinstance(row, dict) and "hub_id" in row:
+            ctx["assigned_hub"] = dict(row)
+    except Exception:
+        pass
+
+    try:
+        cur.execute(
+            """
+            SELECT dh.hub_id, o.name AS hub_name, d.name AS hub_district
+            FROM disaster_hubs dh
+            JOIN offices o ON dh.office_id = o.office_id
+            JOIN districts d ON o.district_id = d.district_id
+            WHERE dh.disaster_id = %s AND dh.status = 'active'
+            ORDER BY dh.hub_id ASC;
+            """,
+            (disaster_id,),
+        )
+        rows = cur.fetchall() or []
+        ctx["active_hubs"] = [dict(r) for r in rows if isinstance(r, dict) and "hub_id" in r]
+    except Exception:
+        pass
+
+    try:
+        cur.execute(
+            """
+            SELECT chb.block_id, chb.hub_id, chb.reason, chb.blocked_at, o.name AS hub_name
+            FROM camp_hub_blocks chb
+            JOIN disaster_hubs dh ON chb.hub_id = dh.hub_id
+            JOIN offices o ON dh.office_id = o.office_id
+            WHERE chb.disaster_id = %s AND chb.camp_id = %s AND chb.cleared_at IS NULL
+            ORDER BY chb.blocked_at DESC;
+            """,
+            (disaster_id, camp_id),
+        )
+        rows = cur.fetchall() or []
+        blocks = [dict(r) for r in rows if isinstance(r, dict) and "hub_id" in r]
+        ctx["active_blocks"] = blocks
+        ctx["blocked_hub_ids"] = [b["hub_id"] for b in blocks]
+    except Exception:
+        pass
+
+    return ctx
 
 
 def _escape_like(term: str) -> str:
@@ -689,6 +789,7 @@ async def list_camps(
             "selected_status": effective_status or "all",
             "selected_district": district_clean,
             "q": q_clean,
+            "districts": KERALA_DISTRICTS,
         },
     )
 
@@ -710,7 +811,7 @@ async def new_camp_form(
     return templates.TemplateResponse(
         request=request,
         name="camp_form.html",
-        context={"request": request, "camp": empty_form, "errors": [], "user": user, "is_new": True},
+        context={"request": request, "camp": empty_form, "errors": [], "user": user, "is_new": True, "districts": KERALA_DISTRICTS},
     )
 
 
@@ -789,7 +890,7 @@ async def create_camp(
         return templates.TemplateResponse(
             request=request,
             name="camp_form.html",
-            context={"request": request, "camp": form_data, "errors": errors, "user": user, "is_new": True},
+            context={"request": request, "camp": form_data, "errors": errors, "user": user, "is_new": True, "districts": KERALA_DISTRICTS},
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
@@ -804,7 +905,7 @@ async def create_camp(
                 return templates.TemplateResponse(
                     request=request,
                     name="camp_form.html",
-                    context={"request": request, "camp": form_data, "errors": errors, "user": user, "is_new": True},
+                    context={"request": request, "camp": form_data, "errors": errors, "user": user, "is_new": True, "districts": KERALA_DISTRICTS},
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
 
@@ -1092,6 +1193,12 @@ async def get_camp_update_page(
     if role == "camp_officer" and (user_camp_id is None or int(user_camp_id) != camp_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You can only update your own assigned camp.")
 
+    hub_ctx = {
+        "assigned_hub": None,
+        "active_hubs": [],
+        "active_blocks": [],
+        "blocked_hub_ids": [],
+    }
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -1109,6 +1216,7 @@ async def get_camp_update_page(
                        COALESCE(dc.damage_level, 1) AS damage_level,
                        COALESCE(dc.access_difficulty, 1) AS access_difficulty,
                        COALESCE(dc.damage_override, FALSE) AS damage_override,
+                       COALESCE(dc.inactive_flagged, FALSE) AS inactive_flagged,
                        dc.opening_checklist_json,
                        dc.damage_assessment_json,
                        CASE WHEN dc.status = 'open' THEN 'active' ELSE COALESCE(dc.status, 'closed') END AS status,
@@ -1121,6 +1229,8 @@ async def get_camp_update_page(
                 (disaster_id, camp_id),
             )
             camp = cur.fetchone()
+            if camp:
+                hub_ctx = _load_camp_hub_context(cur, disaster_id, camp_id)
     finally:
         conn.close()
 
@@ -1130,7 +1240,15 @@ async def get_camp_update_page(
     return templates.TemplateResponse(
         request=request,
         name="camp_update.html",
-        context={"request": request, "camp": camp, "errors": [], "user": user},
+        context={
+            "request": request,
+            "camp": camp,
+            "errors": [],
+            "user": user,
+            "districts": KERALA_DISTRICTS,
+            **_assessment_template_context(),
+            **hub_ctx,
+        },
     )
 
 
@@ -1170,7 +1288,18 @@ async def _handle_camp_update_submission(
         return templates.TemplateResponse(
             request=request,
             name="camp_update.html",
-            context={"request": request, "camp": form_state, "errors": errors, "user": user},
+            context={
+                "request": request,
+                "camp": form_state,
+                "errors": errors,
+                "user": user,
+                "districts": KERALA_DISTRICTS,
+                "assigned_hub": None,
+                "active_hubs": [],
+                "active_blocks": [],
+                "blocked_hub_ids": [],
+                **_assessment_template_context(),
+            },
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
@@ -1261,7 +1390,7 @@ async def get_camp(
     return templates.TemplateResponse(
         request=request,
         name="camp_form.html",
-        context={"request": request, "camp": camp, "errors": [], "user": user, "is_new": False},
+        context={"request": request, "camp": camp, "errors": [], "user": user, "is_new": False, "districts": KERALA_DISTRICTS},
     )
 
 
