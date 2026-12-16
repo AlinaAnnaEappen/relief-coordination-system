@@ -1,18 +1,42 @@
 {% extends "base.html" %}
 
+{% block title %}New Supply Request — Kerala Relief Coordination System{% endblock %}
+
 {% block content %}
-<div class="request-form-container" style="max-width: 960px; margin: 0 auto; padding: 1.5rem 1rem;">
-  <div class="page-header" style="margin-bottom: 1.5rem; border-bottom: 2px solid #e2e8f0; padding-bottom: 1rem;">
-    <h2>Submit Relief Supply Request</h2>
-    <p style="color: #4a5568; margin-top: 0.25rem;">
-      Select the required supplies for your camp. Items with a quantity greater than zero will be included in the request.
-    </p>
+{% set emergency_param = (request.query_params.get('emergency') in ('1', 'true', 'yes')) if (request is defined and request) else false %}
+{% set is_escalated = (form_state.escalated if form_state else false) or emergency_param %}
+{% set is_admin = (user and user.role == 'admin') %}
+
+{# Restore entered quantities from form_state.items on 422 HTML fallback #}
+{% set qty_ns = namespace(map={}) %}
+{% if form_state and form_state.get('items') %}
+  {% for entry in form_state.get('items', []) %}
+    {% if entry.item_id is defined %}
+      {% set _ = qty_ns.map.update({(entry.item_id | int): entry.qty}) %}
+    {% endif %}
+  {% endfor %}
+{% endif %}
+
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Submit Relief Supply Request</h1>
+      <p class="text-sm text-slate-600 mt-0.5">
+        Request supplies from the 14-group catalog or submit an unlisted emergency item for admin review.
+      </p>
+    </div>
+    <a href="/requests"
+       class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700 self-start">
+      &larr; Back to Requests
+    </a>
   </div>
 
+  {# ── Server Errors & Fetch Feedback ────────────────────────────────────── #}
   {% if errors %}
-    <div class="error-box" style="background-color: #fff5f5; border: 1px solid #feb2b2; color: #c53030; padding: 1rem; border-radius: 6px; margin-bottom: 1.5rem;">
-      <strong>Please correct the following errors:</strong>
-      <ul style="margin: 0.5rem 0 0 1.25rem;">
+    <div class="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900 space-y-1" role="alert">
+      <div class="font-bold">Please review the following:</div>
+      <ul class="list-disc pl-5 space-y-0.5">
         {% for error in errors %}
           <li>{{ error }}</li>
         {% endfor %}
@@ -20,151 +44,526 @@
     </div>
   {% endif %}
 
-  <form action="/requests" method="post" class="request-form" id="request-form">
-    {# Camp context #}
-    <div class="card" style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1.5rem;">
-      {% if user and user.role == 'admin' %}
-        <div class="form-group" style="margin-bottom: 0;">
-          <label for="camp_id" style="font-weight: 600; display: block; margin-bottom: 0.5rem;">Target Camp *</label>
-          <select id="camp_id" name="camp_id" required style="width: 100%; max-width: 400px; padding: 0.5rem; border: 1px solid #cbd5e1; border-radius: 4px;">
-            <option value="">-- Select Active Camp --</option>
+  <div id="request-form-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── 2 Tabs: Catalog Request vs Unlisted Item ──────────────────────────── #}
+  <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist" aria-label="Request form tabs">
+    <button type="button"
+            id="req-tab-btn-catalog"
+            data-tab-target="catalog"
+            role="tab"
+            aria-selected="true"
+            aria-controls="req-tab-panel-catalog"
+            class="req-tab-btn inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-sky-600 text-white shadow-sm">
+      Catalog Request (14 Groups)
+    </button>
+    <button type="button"
+            id="req-tab-btn-unlisted"
+            data-tab-target="unlisted"
+            role="tab"
+            aria-selected="false"
+            aria-controls="req-tab-panel-unlisted"
+            class="req-tab-btn inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50">
+      Request Unlisted Item
+    </button>
+  </div>
+
+  {# ══════════════════════════════════════════════════════════════════════════
+     TAB 1: CATALOG REQUEST
+     ══════════════════════════════════════════════════════════════════════════ #}
+  <section id="req-tab-panel-catalog" role="tabpanel" aria-labelledby="req-tab-btn-catalog" class="space-y-5">
+    <form action="/requests" method="post" id="catalog-request-form" class="space-y-5">
+      <input type="hidden" id="anomaly_ack_input" name="anomaly_ack" value="{% if form_state and form_state.anomaly_ack %}on{% endif %}">
+      <input type="hidden" id="anomaly_reason_hidden" name="anomaly_reason" value="{{ (form_state.anomaly_reason if form_state else '') or '' }}">
+
+      {# Camp Selection Card #}
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm">
+        {% if is_admin %}
+          <label for="camp_id" class="block text-sm font-semibold text-slate-800 mb-1">Target Open Camp *</label>
+          <select id="camp_id" name="camp_id" required
+                  class="w-full sm:max-w-md min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            <option value="">-- Select Open Camp --</option>
             {% for c in camps %}
-              <option value="{{ c.camp_id }}" {% if (selected_camp and selected_camp.camp_id == c.camp_id) or (form_state.camp_id == c.camp_id) %}selected{% endif %}>
+              <option value="{{ c.camp_id }}"
+                      {% if (selected_camp and selected_camp.camp_id == c.camp_id) or (form_state and form_state.camp_id == c.camp_id) %}selected{% endif %}>
                 {{ c.name }} ({{ c.district }})
               </option>
             {% endfor %}
           </select>
-          <span style="display: block; font-size: 0.85em; color: #64748b; margin-top: 0.25rem;">Administrator: choose which active relief camp this request is filed for.</span>
-        </div>
-      {% else %}
-        <div>
-          <span style="font-size: 0.9em; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; font-weight: 600;">Submitting for Assigned Camp</span>
-          <h3 style="margin: 0.25rem 0 0 0; color: #1e293b;">
-            {{ selected_camp.name if selected_camp else "Assigned Camp" }}
+        {% else %}
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Submitting for Assigned Camp</div>
+              <div class="text-base font-bold text-slate-900 mt-0.5">
+                {{ selected_camp.name if selected_camp else ('Camp #' ~ user.camp_id) }}
+              </div>
+            </div>
             {% if selected_camp %}
-              <span class="badge badge-district" style="font-size: 0.75em; background: #e0f2fe; color: #0369a1; padding: 0.2rem 0.5rem; border-radius: 4px; vertical-align: middle; margin-left: 0.5rem;">{{ selected_camp.district }}</span>
+              <span class="px-3 py-1 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">{{ selected_camp.district }}</span>
             {% endif %}
-          </h3>
-          <input type="hidden" name="camp_id" value="{{ user.camp_id }}">
-        </div>
-      {% endif %}
-    </div>
+          </div>
+          <input type="hidden" id="camp_id" name="camp_id" value="{{ user.camp_id }}">
+        {% endif %}
+      </div>
 
-    {# Items Catalog Picker #}
-    <div class="items-selection-section" style="margin-bottom: 2rem;">
-      <div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 0.75rem;">
+      {# Client-Side Catalog Filter Bar #}
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
-          <h3 style="margin: 0; color: #0f172a;">Supplies Catalog (14 Official Groups)</h3>
-          <span style="font-size: 0.88em; color: #64748b;">Core groups (Food, Bedding, Sanitation, Medical, Kitchen, Shelter) are prioritized upfront.</span>
+          <label for="req-item-search" class="block text-xs font-semibold text-slate-700 mb-1">Search Catalog Item</label>
+          <input type="text" id="req-item-search" placeholder="Search code or item name..."
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+        </div>
+        <div>
+          <label for="req-item-kind" class="block text-xs font-semibold text-slate-700 mb-1">Core / Extended</label>
+          <select id="req-item-kind" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">All Groups</option>
+            <option value="core">Core Only</option>
+            <option value="extended">Extended Only</option>
+          </select>
+        </div>
+        <div>
+          <label for="req-item-group" class="block text-xs font-semibold text-slate-700 mb-1">Filter Group</label>
+          <select id="req-item-group" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">All 14 Groups</option>
+            {% for gcode in grouped_items.keys() %}
+              <option value="{{ gcode }}">{{ gcode }} – {{ group_names.get(gcode, gcode) }}</option>
+            {% endfor %}
+          </select>
         </div>
       </div>
 
-      {# Group tables #}
-      {% set ns = namespace(shown_extended_divider=false) %}
+      {# Catalog Groups (One input per item, responsive layout for 375px & 1280px) #}
+      {% set ns = namespace(shown_extended=false) %}
+      <div class="space-y-4">
+        {% for gcode, items in grouped_items.items() %}
+          {% if gcode in extended_codes and not ns.shown_extended %}
+            <div class="flex items-center gap-3 pt-2">
+              <div class="h-px flex-1 bg-slate-300"></div>
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Extended Supply Groups</span>
+              <div class="h-px flex-1 bg-slate-300"></div>
+            </div>
+            {% set ns.shown_extended = true %}
+          {% endif %}
 
-      {% for gcode, items in grouped_items.items() %}
-        {% if gcode in extended_codes and not ns.shown_extended_divider %}
-          <div style="margin: 2.5rem 0 1rem; border-top: 2px dashed #cbd5e1; padding-top: 1rem;">
-            <h4 style="color: #64748b; font-size: 1.05rem; letter-spacing: 0.05em; text-transform: uppercase;">
-              Extended Supply Groups
-            </h4>
-          </div>
-          {% set ns.shown_extended_divider = true %}
-        {% endif %}
+          <div class="req-group-card bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden"
+               data-group-code="{{ gcode }}"
+               data-group-kind="{{ 'extended' if gcode in extended_codes else 'core' }}">
+            <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+              <h2 class="text-sm sm:text-base font-bold text-slate-900">{{ gcode }} – {{ group_names.get(gcode, gcode) }}</h2>
+              <span class="text-xs font-semibold text-slate-500">{{ items | length }} items</span>
+            </div>
 
-        <div class="group-card" style="border: 1px solid #e2e8f0; border-radius: 8px; margin-bottom: 1.25rem; overflow: hidden; background: #ffffff;">
-          <div class="group-header" style="background: #f1f5f9; padding: 0.75rem 1rem; border-bottom: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-weight: 700; color: #1e293b;">
-              {{ gcode }} – {{ group_names.get(gcode, gcode) }}
-            </span>
-            <span style="font-size: 0.85em; color: #64748b;">
-              {{ items|length }} items
-            </span>
-          </div>
-
-          <table class="table" style="width: 100%; border-collapse: collapse; font-size: 0.95em;">
-            <thead>
-              <tr style="background: #f8fafc; border-bottom: 1px solid #e2e8f0; text-align: left; color: #475569;">
-                <th style="padding: 0.6rem 1rem; width: 12%;">Code</th>
-                <th style="padding: 0.6rem 1rem; width: 45%;">Item Name & Notes</th>
-                <th style="padding: 0.6rem 1rem; width: 15%;">Unit</th>
-                <th style="padding: 0.6rem 1rem; width: 28%; text-align: right;">Requested Qty</th>
-              </tr>
-            </thead>
-            <tbody>
+            <div class="divide-y divide-slate-100">
               {% for itm in items %}
-                <tr style="border-bottom: 1px solid #f1f5f9;">
-                  <td style="padding: 0.6rem 1rem; font-family: monospace; font-weight: 600; color: #334155;">
-                    {{ itm.item_code }}
-                  </td>
-                  <td style="padding: 0.6rem 1rem;">
-                    <strong>{{ itm.name }}</strong>
-                    {% if itm.emergency_eligible %}
-                      <span class="badge badge-emergency" style="background: #fee2e2; color: #b91c1c; font-size: 0.75em; padding: 0.15rem 0.4rem; border-radius: 4px; margin-left: 0.35rem; font-weight: 600;">Emergency Item</span>
-                    {% endif %}
+                {% set restored_qty = qty_ns.map.get(itm.item_id | int, '') %}
+                {% set req_appr = (itm.requires_approval and itm.requires_approval | lower in ('yes', 'true')) %}
+                <div class="req-item-row p-3.5 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70"
+                     data-search="{{ (itm.item_code ~ ' ' ~ itm.name) | lower }}">
+                  <div class="min-w-0 space-y-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-mono text-xs font-bold text-sky-800 bg-sky-50 px-2 py-0.5 rounded">{{ itm.item_code }}</span>
+                      <span class="text-sm font-bold text-slate-900">{{ itm.name }}</span>
+                      <span class="text-xs text-slate-500">({{ itm.unit }})</span>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                      <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">{{ itm.item_type }}</span>
+                      {% if itm.emergency_eligible %}
+                        <span class="px-2 py-0.5 rounded-full bg-red-100 text-red-800">Emergency Eligible</span>
+                      {% endif %}
+                      {% if req_appr %}
+                        <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Requires Approval</span>
+                      {% endif %}
+                    </div>
                     {% if itm.notes %}
-                      <div style="font-size: 0.82em; color: #64748b; margin-top: 0.15rem;">{{ itm.notes }}</div>
+                      <p class="text-xs text-slate-500">{{ itm.notes }}</p>
                     {% endif %}
-                  </td>
-                  <td style="padding: 0.6rem 1rem; color: #475569;">
-                    {{ itm.unit }}
-                  </td>
-                  <td style="padding: 0.6rem 1rem; text-align: right;">
+                  </div>
+
+                  <div class="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                    <label for="qty_{{ itm.item_id }}" class="text-xs font-semibold text-slate-600 sm:hidden">Qty ({{ itm.unit }})</label>
                     <input type="number"
                            id="qty_{{ itm.item_id }}"
                            name="qty_{{ itm.item_id }}"
+                           data-item-id="{{ itm.item_id }}"
+                           value="{{ restored_qty }}"
                            min="0"
+                           max="100000"
                            step="1"
                            placeholder="0"
-                           style="width: 110px; padding: 0.35rem 0.5rem; text-align: right; border: 1px solid #cbd5e1; border-radius: 4px;"
-                           aria-label="Quantity for {{ itm.name }}">
-                  </td>
-                </tr>
+                           aria-label="Quantity for {{ itm.name }}"
+                           class="req-qty-input w-28 min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-right text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+                  </div>
+                </div>
               {% endfor %}
-            </tbody>
-          </table>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+
+      {# Urgency & Plain-Text Comment #}
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+        <label class="flex items-start gap-3 p-3.5 rounded-xl border {% if is_escalated %}border-red-300 bg-red-50{% else %}border-slate-200 bg-slate-50{% endif %} cursor-pointer">
+          <input type="checkbox" id="escalated" name="escalated" value="true"
+                 {% if is_escalated %}checked{% endif %}
+                 class="mt-1 h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500">
+          <span>
+            <span class="block text-sm font-bold text-red-900">Escalate as Emergency Request</span>
+            <span class="block text-xs text-slate-600 mt-0.5">
+              Flags this request as urgent for priority ranking and bypasses non-blocking confirmation delays.
+            </span>
+          </span>
+        </label>
+
+        <div>
+          <label for="comment" class="block text-sm font-semibold text-slate-800 mb-1">
+            Officer Comment (Optional, max 500 characters)
+          </label>
+          <textarea id="comment" name="comment" rows="3" maxlength="500"
+                    placeholder="Operational logistics notes or context for district control room..."
+                    class="w-full p-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">{{ (form_state.comment if form_state else '') or '' }}</textarea>
+          <p class="text-xs text-slate-500 mt-1">
+            Plain text for control room visibility only (not scored by the SAW priority engine).
+          </p>
         </div>
-      {% endfor %}
-    </div>
 
-    {# Urgency and Plain-text Comment #}
-    <div class="card" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 1.25rem; background: #fafafa; margin-bottom: 1.5rem;">
-      <h4 style="margin: 0 0 0.75rem 0; color: #0f172a;">Urgency and Camp Remarks</h4>
+        <div class="flex flex-col sm:flex-row gap-2 pt-1">
+          <button type="submit" id="submit-catalog-btn"
+                  class="w-full sm:w-auto min-h-[44px] px-6 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+            Submit Catalog Request
+          </button>
+          <a href="/requests"
+             class="w-full sm:w-auto inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">
+            Cancel
+          </a>
+        </div>
+      </div>
+    </form>
+  </section>
 
-      <div class="form-group" style="margin-bottom: 1.25rem;">
-        <label style="display: flex; align-items: center; gap: 0.5rem; font-weight: 600; cursor: pointer; color: #991b1b;">
-          <input type="checkbox" id="escalated" name="escalated" value="true" {% if form_state.escalated %}checked{% endif %} style="width: 18px; height: 18px;">
-          <span>Mark as Urgent (Escalate Request)</span>
-        </label>
-        <span style="display: block; font-size: 0.85em; color: #64748b; margin-left: 1.7rem; margin-top: 0.2rem;">
-          Flags this request as high urgency for DDMA control room triage and allocation ranking.
-        </span>
+  {# ══════════════════════════════════════════════════════════════════════════
+     TAB 2: UNLISTED ITEM REQUEST (POST /requests/unlisted)
+     ══════════════════════════════════════════════════════════════════════════ #}
+  <section id="req-tab-panel-unlisted" role="tabpanel" aria-labelledby="req-tab-btn-unlisted" class="hidden">
+    <form id="unlisted-request-form" class="max-w-xl bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Request Unlisted Item</h2>
+        <p class="text-xs text-slate-600 mt-0.5">
+          Submit an item not in the standard 196-item catalog to the admin approval queue.
+        </p>
       </div>
 
-      <div class="form-group" style="margin-bottom: 0;">
-        <label for="comment" style="font-weight: 600; display: block; margin-bottom: 0.35rem;">
-          Officer Comment (Optional, max 500 characters)
-        </label>
-        <textarea id="comment"
-                  name="comment"
-                  rows="3"
-                  maxlength="500"
-                  placeholder="Operational details, specific logistics notes, or critical remarks..."
-                  style="width: 100%; box-sizing: border-box; padding: 0.5rem; border: 1px solid #cbd5e1; border-radius: 4px; font-family: inherit;">{{ form_state.comment or '' }}</textarea>
-        <span style="display: block; font-size: 0.85em; color: #64748b; margin-top: 0.25rem;">
-          Note: This comment box is plain text for control room reading. It is <strong>not scored or analysed</strong> by the priority engine.
-        </span>
-      </div>
-    </div>
+      {% if is_admin %}
+        <div>
+          <label for="unlisted-camp-id" class="block text-sm font-semibold text-slate-800 mb-1">Target Open Camp *</label>
+          <select id="unlisted-camp-id" name="camp_id" required
+                  class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+            <option value="">-- Select Open Camp --</option>
+            {% for c in camps %}
+              <option value="{{ c.camp_id }}" {% if selected_camp and selected_camp.camp_id == c.camp_id %}selected{% endif %}>
+                {{ c.name }} ({{ c.district }})
+              </option>
+            {% endfor %}
+          </select>
+        </div>
+      {% else %}
+        <div class="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-semibold text-slate-800">
+          Assigned Camp: {{ selected_camp.name if selected_camp else ('Camp #' ~ user.camp_id) }}
+        </div>
+      {% endif %}
 
-    <div class="form-actions" style="display: flex; gap: 1rem; align-items: center;">
-      <button type="submit" class="btn btn-primary" style="background: #2563eb; color: #ffffff; padding: 0.65rem 1.5rem; font-weight: 600; border: none; border-radius: 6px; cursor: pointer;">
-        Submit Request
+      <div>
+        <label for="unlisted-item-name" class="block text-sm font-semibold text-slate-800 mb-1">Item Name *</label>
+        <input type="text" id="unlisted-item-name" name="item_name" required
+               placeholder="e.g. Pediatric Nebulizer Mask"
+               class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="unlisted-unit" class="block text-sm font-semibold text-slate-800 mb-1">Unit *</label>
+          <input type="text" id="unlisted-unit" name="unit" required
+                 placeholder="e.g. piece / box / litre"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+        </div>
+        <div>
+          <label for="unlisted-qty" class="block text-sm font-semibold text-slate-800 mb-1">Quantity (1–100,000) *</label>
+          <input type="number" id="unlisted-qty" name="qty" min="1" max="100000" step="1" required
+                 placeholder="e.g. 15"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+        </div>
+      </div>
+
+      <div>
+        <label for="unlisted-reason" class="block text-sm font-semibold text-slate-800 mb-1">Justification / Reason</label>
+        <textarea id="unlisted-reason" name="reason" rows="3"
+                  placeholder="Why this unlisted supply is needed at the camp..."
+                  class="w-full p-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"></textarea>
+      </div>
+
+      <button type="submit" id="submit-unlisted-btn"
+              class="w-full min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+        Send Unlisted Item to Admin Queue
       </button>
-      <a href="/requests" class="btn btn-secondary" style="padding: 0.65rem 1.25rem; color: #475569; text-decoration: none; border: 1px solid #cbd5e1; border-radius: 6px;">
-        Cancel
-      </a>
-    </div>
-  </form>
+    </form>
+  </section>
 </div>
+
+{# ── Calm Non-Blocking Anomaly Confirmation Modal ────────────────────────── #}
+<div id="anomaly-prompt-modal"
+     class="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+     role="dialog"
+     aria-modal="true"
+     aria-labelledby="anomaly-modal-title">
+  <div class="bg-white rounded-2xl border border-amber-200 shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-5 space-y-4">
+    <div class="flex items-start justify-between gap-3">
+      <div>
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900">Forecast Check</span>
+        <h2 id="anomaly-modal-title" class="text-lg font-bold text-slate-900 mt-1">Confirm Quantity Outside Expected Range</h2>
+      </div>
+      <button type="button" id="close-anomaly-modal"
+              class="min-h-[44px] min-w-[44px] rounded-xl text-slate-500 hover:bg-slate-100 font-bold">&times;</button>
+    </div>
+
+    <div id="anomaly-modal-messages" class="space-y-2 text-sm text-slate-700 bg-amber-50/70 border border-amber-200 rounded-xl p-3.5"></div>
+
+    <div>
+      <label for="anomaly-modal-reason" class="block text-sm font-semibold text-slate-800 mb-1">
+        Short Reason (Optional, helps district planners)
+      </label>
+      <textarea id="anomaly-modal-reason" rows="3"
+                placeholder="e.g. Incoming families from nearby flooded ward..."
+                class="w-full p-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"></textarea>
+    </div>
+
+    <div class="flex flex-col sm:flex-row justify-end gap-2 pt-1">
+      <button type="button" id="cancel-anomaly-modal"
+              class="min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700">
+        Adjust Quantities
+      </button>
+      <button type="button" id="confirm-anomaly-submit"
+              class="min-h-[44px] px-5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold">
+        Submit anyway with reason
+      </button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/request_anomaly.js"></script>
+<script>
+  (function () {
+    const isAdmin = {{ (user is defined and user and user.role == 'admin') | tojson }};
+    const feedback = document.getElementById("request-form-feedback");
+
+    function showBanner(message, isError) {
+      if (!feedback) return;
+      feedback.textContent = message;
+      feedback.className = "rounded-2xl border px-4 py-3 text-sm font-medium " + (
+        isError
+          ? "border-red-200 bg-red-50 text-red-900"
+          : "border-emerald-200 bg-emerald-50 text-emerald-900"
+      );
+      feedback.classList.remove("hidden");
+    }
+
+    // ── Tabs ────────────────────────────────────────────────────────────────
+    const tabBtns = document.querySelectorAll(".req-tab-btn");
+    const panels = {
+      catalog: document.getElementById("req-tab-panel-catalog"),
+      unlisted: document.getElementById("req-tab-panel-unlisted")
+    };
+    tabBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const target = btn.getAttribute("data-tab-target");
+        tabBtns.forEach(function (b) {
+          const active = b.getAttribute("data-tab-target") === target;
+          b.setAttribute("aria-selected", String(active));
+          b.className = "req-tab-btn inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition " + (
+            active ? "bg-sky-600 text-white shadow-sm" : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+          );
+        });
+        Object.keys(panels).forEach(function (k) {
+          if (panels[k]) panels[k].classList.toggle("hidden", k !== target);
+        });
+      });
+    });
+
+    // ── Catalog Search / Kind / Group Filters ───────────────────────────────
+    const searchEl = document.getElementById("req-item-search");
+    const kindEl = document.getElementById("req-item-kind");
+    const groupEl = document.getElementById("req-item-group");
+
+    function filterCatalog() {
+      const q = (searchEl ? searchEl.value : "").trim().toLowerCase();
+      const kind = kindEl ? kindEl.value : "";
+      const grp = groupEl ? groupEl.value : "";
+      document.querySelectorAll(".req-group-card").forEach(function (card) {
+        const gCode = card.getAttribute("data-group-code");
+        const gKind = card.getAttribute("data-group-kind");
+        const cardMatch = (!kind || gKind === kind) && (!grp || gCode === grp);
+        let anyRow = false;
+        card.querySelectorAll(".req-item-row").forEach(function (row) {
+          const matchRow = cardMatch && (!q || (row.getAttribute("data-search") || "").indexOf(q) !== -1);
+          row.classList.toggle("hidden", !matchRow);
+          if (matchRow) anyRow = true;
+        });
+        card.classList.toggle("hidden", !anyRow);
+      });
+    }
+    if (searchEl) searchEl.addEventListener("input", filterCatalog);
+    if (kindEl) kindEl.addEventListener("change", filterCatalog);
+    if (groupEl) groupEl.addEventListener("change", filterCatalog);
+
+    // ── Tab 1 Submit (fetch JSON + isolated detectAnomalyPrompt) ────────────
+    const catalogForm = document.getElementById("catalog-request-form");
+    const submitCatalogBtn = document.getElementById("submit-catalog-btn");
+    const anomalyModal = document.getElementById("anomaly-prompt-modal");
+    const anomalyMsgsEl = document.getElementById("anomaly-modal-messages");
+    const anomalyReasonEl = document.getElementById("anomaly-modal-reason");
+    const confirmAnomalyBtn = document.getElementById("confirm-anomaly-submit");
+    let pendingCatalogPayload = null;
+
+    function closeAnomalyModal() {
+      if (anomalyModal) anomalyModal.classList.add("hidden");
+    }
+    const closeAnomalyBtn = document.getElementById("close-anomaly-modal");
+    const cancelAnomalyBtn = document.getElementById("cancel-anomaly-modal");
+    if (closeAnomalyBtn) closeAnomalyBtn.addEventListener("click", closeAnomalyModal);
+    if (cancelAnomalyBtn) cancelAnomalyBtn.addEventListener("click", closeAnomalyModal);
+
+    async function sendCatalogRequest(payload) {
+      submitCatalogBtn.disabled = true;
+      try {
+        const resp = await fetch("/requests", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+          },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json().catch(function () { return {}; });
+        if (resp.status === 422 && typeof window.detectAnomalyPrompt === "function") {
+          const check = window.detectAnomalyPrompt(data.errors);
+          if (check.isAnomalyPrompt && anomalyModal) {
+            pendingCatalogPayload = payload;
+            anomalyMsgsEl.innerHTML = "";
+            check.messages.forEach(function (msg) {
+              const p = document.createElement("p");
+              p.textContent = msg;
+              anomalyMsgsEl.appendChild(p);
+            });
+            anomalyReasonEl.value = document.getElementById("anomaly_reason_hidden").value || "";
+            anomalyModal.classList.remove("hidden");
+            submitCatalogBtn.disabled = false;
+            return;
+          }
+        }
+        if (!resp.ok) {
+          const msg = Array.isArray(data.errors) ? data.errors.join(" ") : (data.detail || "Could not submit request.");
+          showBanner(msg, true);
+          submitCatalogBtn.disabled = false;
+          return;
+        }
+        window.location.assign("/requests/" + data.request_id + "?saved=1");
+      } catch (_err) {
+        showBanner("Network error while submitting catalog request.", true);
+        submitCatalogBtn.disabled = false;
+      }
+    }
+
+    if (catalogForm) {
+      catalogForm.addEventListener("submit", function (evt) {
+        evt.preventDefault();
+        if (feedback) feedback.classList.add("hidden");
+        const items = [];
+        document.querySelectorAll(".req-qty-input").forEach(function (inp) {
+          const raw = inp.value.trim();
+          if (raw !== "" && parseInt(raw, 10) > 0) {
+            items.push({
+              item_id: parseInt(inp.getAttribute("data-item-id"), 10),
+              qty: parseInt(raw, 10)
+            });
+          }
+        });
+
+        const payload = {
+          camp_id: document.getElementById("camp_id").value,
+          escalated: document.getElementById("escalated").checked,
+          comment: document.getElementById("comment").value,
+          items: items
+        };
+        const hiddenReason = document.getElementById("anomaly_reason_hidden").value.trim();
+        if (hiddenReason) payload.anomaly_reason = hiddenReason;
+        if (document.getElementById("anomaly_ack_input").value) payload.anomaly_ack = true;
+        sendCatalogRequest(payload);
+      });
+    }
+
+    if (confirmAnomalyBtn) {
+      confirmAnomalyBtn.addEventListener("click", function () {
+        if (!pendingCatalogPayload) return;
+        const reason = anomalyReasonEl.value.trim();
+        pendingCatalogPayload.anomaly_ack = true;
+        if (reason) {
+          pendingCatalogPayload.anomaly_reason = reason;
+          document.getElementById("anomaly_reason_hidden").value = reason;
+        }
+        document.getElementById("anomaly_ack_input").value = "on";
+        closeAnomalyModal();
+        sendCatalogRequest(pendingCatalogPayload);
+      });
+    }
+
+    // ── Tab 2 Submit (POST /requests/unlisted JSON) ─────────────────────────
+    const unlistedForm = document.getElementById("unlisted-request-form");
+    const unlistedBtn = document.getElementById("submit-unlisted-btn");
+    if (unlistedForm) {
+      unlistedForm.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        if (feedback) feedback.classList.add("hidden");
+        unlistedBtn.disabled = true;
+
+        const payload = {
+          item_name: document.getElementById("unlisted-item-name").value.trim(),
+          unit: document.getElementById("unlisted-unit").value.trim(),
+          qty: parseInt(document.getElementById("unlisted-qty").value || "0", 10),
+          reason: document.getElementById("unlisted-reason").value.trim() || null
+        };
+        if (isAdmin) {
+          payload.camp_id = document.getElementById("unlisted-camp-id").value;
+        }
+
+        try {
+          const resp = await fetch("/requests/unlisted", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            showBanner(data.detail || "Could not submit unlisted item request.", true);
+            unlistedBtn.disabled = false;
+            return;
+          }
+          unlistedForm.reset();
+          showBanner(
+            "Unlisted item request #" + data.unlisted_id + " (" + data.item_name + ") sent to the admin approval queue.",
+            false
+          );
+        } catch (_err) {
+          showBanner("Network error while submitting unlisted item request.", true);
+        } finally {
+          unlistedBtn.disabled = false;
+        }
+      });
+    }
+  })();
+</script>
 {% endblock %}

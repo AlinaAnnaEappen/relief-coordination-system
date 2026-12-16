@@ -68,6 +68,81 @@ def _resolve_disaster_id(user: dict, cur) -> int:
     return get_active_disaster_id(cur)
 
 
+def _load_districts_for_html() -> list[str]:
+    """Read Kerala district names for HTML filter dropdowns inside a savepoint-safe read."""
+    try:
+        import database as _db
+
+        conn = _db.get_conn()
+    except Exception as exc:
+        logger.warning("Failed to open DB connection for districts dropdown: %s", exc)
+        return []
+
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            try:
+                cur.execute("SAVEPOINT sp_req_districts;")
+                cur.execute("SELECT name FROM districts ORDER BY name ASC;")
+                rows = cur.fetchall() or []
+                cur.execute("RELEASE SAVEPOINT sp_req_districts;")
+                return [
+                    str(r["name"])
+                    for r in rows
+                    if isinstance(r, dict) and r.get("name")
+                ]
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_req_districts;")
+                    cur.execute("RELEASE SAVEPOINT sp_req_districts;")
+                except Exception as rb_exc:
+                    logger.debug("Savepoint rollback skipped for sp_req_districts: %s", rb_exc)
+                logger.warning("Failed to load districts list for requests UI: %s", exc)
+                return []
+    finally:
+        conn.close()
+
+
+def _load_request_detail_extras(cur, request_id: int) -> dict[str, Any]:
+    """Load anomaly and draft metadata for request_detail.html inside a SAVEPOINT."""
+    defaults: dict[str, Any] = {
+        "is_anomaly": False,
+        "anomaly_reason": None,
+        "is_draft": False,
+        "auto_generated": False,
+    }
+    try:
+        cur.execute("SAVEPOINT sp_req_detail_extras;")
+        cur.execute(
+            """
+            SELECT is_anomaly, anomaly_reason, is_draft, auto_generated
+            FROM requests
+            WHERE request_id = %s;
+            """,
+            (request_id,),
+        )
+        row = cur.fetchone()
+        cur.execute("RELEASE SAVEPOINT sp_req_detail_extras;")
+        if isinstance(row, dict) and "is_anomaly" in row:
+            return {
+                "is_anomaly": bool(row.get("is_anomaly")),
+                "anomaly_reason": row.get("anomaly_reason"),
+                "is_draft": bool(row.get("is_draft")),
+                "auto_generated": bool(row.get("auto_generated")),
+            }
+    except Exception as exc:
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT sp_req_detail_extras;")
+            cur.execute("RELEASE SAVEPOINT sp_req_detail_extras;")
+        except Exception as rb_exc:
+            logger.debug("Savepoint rollback skipped for sp_req_detail_extras: %s", rb_exc)
+        logger.warning(
+            "Failed to load detail extras for request_id=%s: %s",
+            request_id,
+            exc,
+        )
+    return defaults
+
+
 def _group_order_key(item: dict) -> int:
     code = item.get("group_code", "")
     try:
@@ -949,6 +1024,8 @@ async def list_requests(
             )
         )
 
+    districts_list = _load_districts_for_html()
+
     return templates.TemplateResponse(
         request=request,
         name="request_list.html",
@@ -956,6 +1033,7 @@ async def list_requests(
             "request": request,
             "requests": requests_list,
             "user": user,
+            "districts": districts_list,
             "selected_status": status_clean,
             "selected_camp_id": effective_camp_id,
             "selected_district": district_clean,
@@ -1085,6 +1163,7 @@ async def get_request_detail(
                 (request_id,),
             )
             items = cur.fetchall()
+            detail_extras = _load_request_detail_extras(cur, request_id)
     finally:
         conn.close()
 
@@ -1093,10 +1172,11 @@ async def get_request_detail(
     if "application/json" in accept_header and "text/html" not in accept_header:
         return JSONResponse(content=jsonable_encoder(req_record))
 
+    html_req = {**req_record, **detail_extras}
     return templates.TemplateResponse(
         request=request,
         name="request_detail.html",
-        context={"request": request, "req": req_record, "items": items, "user": user, "group_names": GROUP_FULL_NAMES},
+        context={"request": request, "req": html_req, "items": items, "user": user, "group_names": GROUP_FULL_NAMES},
     )
 
 

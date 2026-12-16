@@ -1,0 +1,382 @@
+{% extends "base.html" %}
+
+{% block title %}Admin Approvals — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div>
+    <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Admin Approvals Queue</h1>
+    <p class="text-sm text-slate-600 mt-0.5">
+      Review restricted catalog items, Rule-4 cross-hub emergency overrides, and unlisted item requests.
+    </p>
+  </div>
+
+  <div id="approvals-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── 3 Tabs ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist" aria-label="Admin approvals tabs">
+    <a href="/admin/approvals?tab=items" role="tab" aria-selected="{{ 'true' if tab == 'items' else 'false' }}"
+       class="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if tab == 'items' %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+      <span>Restricted Items</span>
+      <span class="px-2 py-0.5 rounded-full text-xs {% if tab == 'items' %}bg-sky-500 text-white{% else %}bg-amber-100 text-amber-900{% endif %}">{{ counts['items'] }}</span>
+    </a>
+    <a href="/admin/approvals?tab=overrides" role="tab" aria-selected="{{ 'true' if tab == 'overrides' else 'false' }}"
+       class="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if tab == 'overrides' %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+      <span>Emergency Overrides</span>
+      <span class="px-2 py-0.5 rounded-full text-xs {% if tab == 'overrides' %}bg-sky-500 text-white{% else %}bg-red-100 text-red-900{% endif %}">{{ counts.overrides }}</span>
+    </a>
+    <a href="/admin/approvals?tab=unlisted" role="tab" aria-selected="{{ 'true' if tab == 'unlisted' else 'false' }}"
+       class="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if tab == 'unlisted' %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+      <span>Unlisted Items</span>
+      <span class="px-2 py-0.5 rounded-full text-xs {% if tab == 'unlisted' %}bg-sky-500 text-white{% else %}bg-blue-100 text-blue-900{% endif %}">{{ counts.unlisted }}</span>
+    </a>
+  </div>
+
+  {# ── Tab Content ───────────────────────────────────────────────────────── #}
+  {% if rows %}
+    {% if tab == 'items' %}
+      {# Tab 1: Restricted Catalog Items #}
+      <div class="space-y-3 md:hidden">
+        {% for row in rows %}
+          <article class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="text-xs font-semibold text-slate-500">Req #{{ row.request_id }} &middot; {{ row.camp_name }} ({{ row.district }})</div>
+                <h2 class="text-base font-bold text-slate-900">{{ row.item_name }} ({{ row.qty_requested }} {{ row.unit }})</h2>
+              </div>
+              {% if row.is_anomaly %}
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 shrink-0">Anomaly</span>
+              {% endif %}
+            </div>
+            {% if row.anomaly_reason %}
+              <p class="text-xs text-slate-600">Anomaly note: {{ row.anomaly_reason }}</p>
+            {% endif %}
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" data-kind="item" data-id="{{ row.request_item_id }}" data-decision="approved"
+                      class="approval-btn min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                Approve Item
+              </button>
+              <button type="button" data-kind="item" data-id="{{ row.request_item_id }}" data-decision="rejected"
+                      class="approval-btn min-h-[44px] px-3 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold">
+                Reject Item
+              </button>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+
+      <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-x-auto">
+        <table class="min-w-full divide-y divide-slate-200 text-sm">
+          <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-600">
+            <tr>
+              <th class="px-4 py-3 text-left font-semibold">Request / Camp</th>
+              <th class="px-4 py-3 text-left font-semibold">Item</th>
+              <th class="px-4 py-3 text-right font-semibold">Qty</th>
+              <th class="px-4 py-3 text-left font-semibold">Flags &amp; Notes</th>
+              <th class="px-4 py-3 text-right font-semibold">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            {% for row in rows %}
+              <tr>
+                <td class="px-4 py-3">
+                  <a href="/requests/{{ row.request_id }}" class="font-bold text-sky-700 hover:underline">#{{ row.request_id }}</a>
+                  <div class="font-semibold text-slate-900">{{ row.camp_name }}</div>
+                  <div class="text-xs text-slate-500">{{ row.district }}</div>
+                </td>
+                <td class="px-4 py-3">
+                  <span class="font-mono text-xs text-sky-800">{{ row.item_code }}</span>
+                  <span class="font-semibold text-slate-900 ml-1">{{ row.item_name }}</span>
+                </td>
+                <td class="px-4 py-3 text-right font-semibold text-slate-900">{{ row.qty_requested }} {{ row.unit }}</td>
+                <td class="px-4 py-3 text-xs text-slate-600">
+                  {% if row.is_anomaly %}
+                    <span class="px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-semibold">Anomaly</span>
+                  {% endif %}
+                  {% if row.escalated %}
+                    <span class="px-2 py-0.5 rounded-full bg-red-50 text-red-800 font-semibold">Emergency</span>
+                  {% endif %}
+                  {% if row.anomaly_reason %}
+                    <div class="mt-1">{{ row.anomaly_reason }}</div>
+                  {% elif row.comment %}
+                    <div class="mt-1">{{ row.comment }}</div>
+                  {% endif %}
+                </td>
+                <td class="px-4 py-3 text-right whitespace-nowrap">
+                  <div class="inline-flex gap-1.5">
+                    <button type="button" data-kind="item" data-id="{{ row.request_item_id }}" data-decision="approved"
+                            class="approval-btn px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                      Approve Item
+                    </button>
+                    <button type="button" data-kind="item" data-id="{{ row.request_item_id }}" data-decision="rejected"
+                            class="approval-btn px-3 py-1.5 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold">
+                      Reject Item
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+    {% elif tab == 'overrides' %}
+      {# Tab 2: Rule-4 Cross-Hub Emergency Overrides (with informational anomaly badge) #}
+      <div class="space-y-3 md:hidden">
+        {% for row in rows %}
+          <article class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="text-xs font-semibold text-slate-500">Req #{{ row.request_id }} &middot; {{ row.district }}</div>
+                <h2 class="text-base font-bold text-slate-900">{{ row.camp_name }}</h2>
+                <div class="text-xs text-slate-600">{{ row.total_items }} lines &middot; {{ row.total_qty_requested }} units</div>
+              </div>
+              {% if row.is_anomaly %}
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 shrink-0">Anomaly</span>
+              {% endif %}
+            </div>
+            {% if row.anomaly_reason %}
+              <p class="text-xs text-slate-600">Anomaly note: {{ row.anomaly_reason }}</p>
+            {% endif %}
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" data-kind="override" data-id="{{ row.request_id }}" data-approved="true"
+                      class="approval-btn min-h-[44px] px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold">
+                Approve Override
+              </button>
+              <button type="button" data-kind="override" data-id="{{ row.request_id }}" data-approved="false"
+                      class="approval-btn min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold">
+                Keep Declined
+              </button>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+
+      <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-x-auto">
+        <table class="min-w-full divide-y divide-slate-200 text-sm">
+          <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-600">
+            <tr>
+              <th class="px-4 py-3 text-left font-semibold">Request</th>
+              <th class="px-4 py-3 text-left font-semibold">Camp</th>
+              <th class="px-4 py-3 text-left font-semibold">Size</th>
+              <th class="px-4 py-3 text-left font-semibold">Flags &amp; Context</th>
+              <th class="px-4 py-3 text-right font-semibold">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            {% for row in rows %}
+              <tr>
+                <td class="px-4 py-3">
+                  <a href="/requests/{{ row.request_id }}" class="font-mono font-bold text-sky-700 hover:underline">#{{ row.request_id }}</a>
+                </td>
+                <td class="px-4 py-3">
+                  <div class="font-semibold text-slate-900">{{ row.camp_name }}</div>
+                  <div class="text-xs text-slate-500">{{ row.district }}</div>
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-700">
+                  {{ row.total_items }} lines &middot; {{ row.total_qty_requested }} units
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-600">
+                  <span class="px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-semibold">Emergency</span>
+                  {% if row.is_anomaly %}
+                    <span class="ml-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-semibold">Anomaly</span>
+                  {% endif %}
+                  {% if row.anomaly_reason %}
+                    <div class="mt-1">{{ row.anomaly_reason }}</div>
+                  {% elif row.comment %}
+                    <div class="mt-1">{{ row.comment }}</div>
+                  {% endif %}
+                </td>
+                <td class="px-4 py-3 text-right whitespace-nowrap">
+                  <div class="inline-flex gap-1.5">
+                    <button type="button" data-kind="override" data-id="{{ row.request_id }}" data-approved="true"
+                            class="approval-btn px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold">
+                      Approve Override
+                    </button>
+                    <button type="button" data-kind="override" data-id="{{ row.request_id }}" data-approved="false"
+                            class="approval-btn px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold">
+                      Keep Declined
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+    {% else %}
+      {# Tab 3: Unlisted Item Requests #}
+      <div class="space-y-3 md:hidden">
+        {% for row in rows %}
+          <article class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+            <div>
+              <div class="text-xs font-semibold text-slate-500">Unlisted #{{ row.unlisted_id }} &middot; {{ row.camp_name }} ({{ row.district }})</div>
+              <h2 class="text-base font-bold text-slate-900">{{ row.item_name }} ({{ row.qty }} {{ row.unit }})</h2>
+              {% if row.reason %}
+                <p class="text-xs text-slate-600 mt-1">Reason: {{ row.reason }}</p>
+              {% endif %}
+            </div>
+            <input type="text" id="unlisted-note-m-{{ row.unlisted_id }}" placeholder="Optional decision note..."
+                   class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-xs">
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" data-kind="unlisted" data-id="{{ row.unlisted_id }}" data-decision="approve" data-note-input="unlisted-note-m-{{ row.unlisted_id }}"
+                      class="approval-btn min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                Approve
+              </button>
+              <button type="button" data-kind="unlisted" data-id="{{ row.unlisted_id }}" data-decision="reject" data-note-input="unlisted-note-m-{{ row.unlisted_id }}"
+                      class="approval-btn min-h-[44px] px-3 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold">
+                Reject
+              </button>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+
+      <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-x-auto">
+        <table class="min-w-full divide-y divide-slate-200 text-sm">
+          <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-600">
+            <tr>
+              <th class="px-4 py-3 text-left font-semibold">ID / Camp</th>
+              <th class="px-4 py-3 text-left font-semibold">Unlisted Item</th>
+              <th class="px-4 py-3 text-right font-semibold">Qty</th>
+              <th class="px-4 py-3 text-left font-semibold">Reason</th>
+              <th class="px-4 py-3 text-left font-semibold">Note</th>
+              <th class="px-4 py-3 text-right font-semibold">Decision</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            {% for row in rows %}
+              <tr>
+                <td class="px-4 py-3">
+                  <div class="font-mono font-bold text-slate-900">#{{ row.unlisted_id }}</div>
+                  <div class="font-semibold text-slate-900">{{ row.camp_name }}</div>
+                  <div class="text-xs text-slate-500">{{ row.district }}</div>
+                </td>
+                <td class="px-4 py-3 font-semibold text-slate-900">{{ row.item_name }}</td>
+                <td class="px-4 py-3 text-right font-semibold text-slate-900">{{ row.qty }} {{ row.unit }}</td>
+                <td class="px-4 py-3 text-xs text-slate-600 max-w-xs">{{ row.reason or '—' }}</td>
+                <td class="px-4 py-3">
+                  <input type="text" id="unlisted-note-d-{{ row.unlisted_id }}" placeholder="Optional note..."
+                         class="w-40 min-h-[38px] px-2.5 rounded-lg border border-slate-300 text-xs">
+                </td>
+                <td class="px-4 py-3 text-right whitespace-nowrap">
+                  <div class="inline-flex gap-1.5">
+                    <button type="button" data-kind="unlisted" data-id="{{ row.unlisted_id }}" data-decision="approve" data-note-input="unlisted-note-d-{{ row.unlisted_id }}"
+                            class="approval-btn px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                      Approve
+                    </button>
+                    <button type="button" data-kind="unlisted" data-id="{{ row.unlisted_id }}" data-decision="reject" data-note-input="unlisted-note-d-{{ row.unlisted_id }}"
+                            class="approval-btn px-3 py-1.5 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold">
+                      Reject
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  {% else %}
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-600">
+      No pending items in this approval tab.
+    </div>
+  {% endif %}
+
+  {# ── Pagination ────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm">
+    <div class="text-slate-600">
+      Page <strong>{{ page }}</strong> of <strong>{{ total_pages }}</strong>
+      &middot; <span>{{ total_count }} total</span>
+      &middot; <span>{{ per_page }} per page</span>
+    </div>
+    <div class="flex items-center gap-2">
+      {% if page > 1 %}
+        <a href="/admin/approvals?tab={{ tab }}&page={{ page - 1 }}&per_page={{ per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700">
+          &larr; Previous
+        </a>
+      {% else %}
+        <span class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-200 bg-slate-100 font-semibold text-slate-400">
+          &larr; Previous
+        </span>
+      {% endif %}
+      {% if page < total_pages %}
+        <a href="/admin/approvals?tab={{ tab }}&page={{ page + 1 }}&per_page={{ per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700">
+          Next &rarr;
+        </a>
+      {% else %}
+        <span class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-200 bg-slate-100 font-semibold text-slate-400">
+          Next &rarr;
+        </span>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const feedback = document.getElementById("approvals-feedback");
+    function showFeedback(msg, isError) {
+      if (!feedback) return;
+      feedback.textContent = msg;
+      feedback.className = "rounded-2xl border px-4 py-3 text-sm font-medium " + (
+        isError ? "border-red-200 bg-red-50 text-red-900" : "border-emerald-200 bg-emerald-50 text-emerald-900"
+      );
+      feedback.classList.remove("hidden");
+    }
+
+    document.querySelectorAll(".approval-btn").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const kind = btn.getAttribute("data-kind");
+        const id = btn.getAttribute("data-id");
+        let url = "";
+        const fetchOpts = {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" }
+        };
+
+        if (kind === "item") {
+          const decision = btn.getAttribute("data-decision");
+          url = "/admin/requests/approve-item/" + id + "?decision=" + encodeURIComponent(decision);
+        } else if (kind === "override") {
+          const approved = btn.getAttribute("data-approved");
+          url = "/admin/requests/" + id + "/approve-override?approved=" + encodeURIComponent(approved);
+        } else if (kind === "unlisted") {
+          const decision = btn.getAttribute("data-decision");
+          const noteId = btn.getAttribute("data-note-input");
+          const noteEl = noteId ? document.getElementById(noteId) : null;
+          const noteVal = noteEl ? noteEl.value.trim() : "";
+          url = "/admin/requests/unlisted/" + id + "/decide";
+          fetchOpts.headers["Content-Type"] = "application/json";
+          fetchOpts.body = JSON.stringify({
+            decision: decision,
+            note: noteVal || null
+          });
+        }
+
+        btn.disabled = true;
+        try {
+          const resp = await fetch(url, fetchOpts);
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            showFeedback(data.detail || "Could not process approval decision.", true);
+            btn.disabled = false;
+            return;
+          }
+          window.location.reload();
+        } catch (_err) {
+          showFeedback("Network error while saving approval decision.", true);
+          btn.disabled = false;
+        }
+      });
+    });
+  })();
+</script>
+{% endblock %}

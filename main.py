@@ -24,6 +24,7 @@ from routers.allocation_router import router as allocation_router
 from routers.donors_router import router as donors_router
 from routers.forecast_router import router as forecast_router
 from routers.dashboard_router import router as dashboard_router
+from routers.approvals_router import router as approvals_router
 
 
 app = FastAPI(
@@ -96,6 +97,7 @@ app.include_router(allocation_router)
 app.include_router(donors_router)
 app.include_router(forecast_router)
 app.include_router(dashboard_router)
+app.include_router(approvals_router)
 
 # Mount static assets if directory exists
 _static_dir = Path(__file__).resolve().parent / "static"
