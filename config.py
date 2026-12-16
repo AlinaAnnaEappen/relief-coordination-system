@@ -1,8 +1,10 @@
 # config.py
 # System configuration and environment loading
 
+import logging
 import os
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 _BASE_DIR = Path(__file__).resolve().parent
@@ -16,7 +18,39 @@ DEV_FAKE_ROLE = os.getenv("DEV_FAKE_ROLE", "admin")
 DEV_FAKE_CAMP_ID = int(os.getenv("DEV_FAKE_CAMP_ID", "1")) if os.getenv("DEV_FAKE_CAMP_ID") else 1
 DEV_FAKE_HUB_ID = int(os.getenv("DEV_FAKE_HUB_ID", "1")) if os.getenv("DEV_FAKE_HUB_ID") else 1
 
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-relief-coordination-2026")
+_DEFAULT_DEV_SECRET_KEY = "dev-secret-key-relief-coordination-2026"
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower() or "development"
+
+
+def resolve_secret_key(
+    app_env: Optional[str] = None,
+    raw_secret: Optional[str] = None,
+) -> str:
+    """Validate and resolve SECRET_KEY according to APP_ENV without logging the secret value."""
+    env_name = (app_env if app_env is not None else APP_ENV).strip().lower() or "development"
+    candidate = raw_secret.strip() if isinstance(raw_secret, str) else ""
+    is_default_or_empty = (not candidate) or (candidate == _DEFAULT_DEV_SECRET_KEY)
+
+    if env_name == "production":
+        if is_default_or_empty:
+            raise RuntimeError(
+                "SECRET_KEY must be set to a unique non-default value when APP_ENV=production. "
+                'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
+        return candidate
+
+    if is_default_or_empty:
+        logging.getLogger(__name__).warning(
+            "APP_ENV=%s is using the built-in development SECRET_KEY default; "
+            "set a unique SECRET_KEY in .env before deploying to production.",
+            env_name,
+        )
+        return _DEFAULT_DEV_SECRET_KEY
+
+    return candidate
+
+
+SECRET_KEY = resolve_secret_key(APP_ENV, os.getenv("SECRET_KEY"))
 SESSION_MAX_AGE_SECONDS = int(os.getenv("SESSION_MAX_AGE_SECONDS", "28800"))
 QR_TOKEN_MAX_AGE_SECONDS = 7 * 24 * 3600
 
