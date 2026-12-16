@@ -1197,5 +1197,85 @@ class TestDay6ForecastMetricsAndMultiSeedEval(unittest.TestCase):
             self.assertLessEqual(res["interval_coverage_80"], 1.0)
 
 
+@unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+class TestDay8QrfDeterminism(unittest.TestCase):
+
+    def setUp(self):
+        forecast_engine.invalidate_model_cache()
+
+    def tearDown(self):
+        forecast_engine.invalidate_model_cache()
+
+    def test_cached_and_after_invalidate_forced_retrain_exact_identical(self):
+        fixed_kwargs = dict(
+            occupancy=240,
+            vulnerable_share=0.35,
+            damage_level=3,
+            access_difficulty=2,
+            item_group="FW",
+            day_index=6,
+            item_code="FW01",
+            n_updates=6,
+        )
+        b_cached = get_blended_model(conn=None, disaster_id=1)
+        p_a1 = forecast_demand(**fixed_kwargs, model_bundle=b_cached)
+        p_a2 = forecast_demand(**fixed_kwargs, model_bundle=b_cached)
+        self.assertEqual(p_a1["source"], "qrf")
+        self.assertEqual(
+            (p_a1["low"], p_a1["median"], p_a1["high"]),
+            (p_a2["low"], p_a2["median"], p_a2["high"]),
+        )
+        self.assertLessEqual(p_a1["low"], p_a1["median"])
+        self.assertLessEqual(p_a1["median"], p_a1["high"])
+
+        forecast_engine.invalidate_model_cache()
+        b_retrained = get_blended_model(conn=None, force=True, disaster_id=1)
+        self.assertIsNot(b_cached, b_retrained)
+        p_b = forecast_demand(**fixed_kwargs, model_bundle=b_retrained)
+        self.assertEqual(
+            (p_b["low"], p_b["median"], p_b["high"]),
+            (p_a1["low"], p_a1["median"], p_a1["high"]),
+        )
+
+    def test_two_independent_model_builds_identical(self):
+        fixed_kwargs = dict(
+            occupancy=310,
+            vulnerable_share=0.28,
+            damage_level=4,
+            access_difficulty=3,
+            item_group="FW",
+            day_index=4,
+            item_code="FW02",
+            n_updates=5,
+        )
+        m1 = train_qrf(seed=42, use_cache=False)
+        m2 = train_qrf(seed=42, use_cache=False)
+        self.assertIsNot(m1, m2)
+        r1 = forecast_demand(**fixed_kwargs, model_bundle=m1)
+        r2 = forecast_demand(**fixed_kwargs, model_bundle=m2)
+        self.assertEqual(r1["source"], "qrf")
+        self.assertEqual(
+            (r1["low"], r1["median"], r1["high"]),
+            (r2["low"], r2["median"], r2["high"]),
+        )
+        self.assertLessEqual(r1["low"], r1["median"])
+        self.assertLessEqual(r1["median"], r1["high"])
+
+    def test_forecast_camp_item_twice_identical_13_keys(self):
+        fake_conn_1 = TestPilotBlendingAndCampForecast()._make_camp_item_conn(
+            camp_exists=True, item_code="FW01", n_updates=5, occupancy=220
+        )
+        fake_conn_2 = TestPilotBlendingAndCampForecast()._make_camp_item_conn(
+            camp_exists=True, item_code="FW01", n_updates=5, occupancy=220
+        )
+        res1 = forecast_camp_item(fake_conn_1, disaster_id=1, camp_id=1, item_id=1)
+        res2 = forecast_camp_item(fake_conn_2, disaster_id=1, camp_id=1, item_id=1)
+        self.assertEqual(set(res1.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+        self.assertEqual(res1["source"], "qrf")
+        self.assertEqual(res1, res2)
+        self.assertLessEqual(res1["low"], res1["median"])
+        self.assertLessEqual(res1["median"], res1["high"])
+
+
 if __name__ == "__main__":
     unittest.main()
