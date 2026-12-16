@@ -4,15 +4,20 @@ allocation_router.py (Owner: Member D)
 FastAPI router for Disaster-Scoped Relief Supply Allocation Runs and Dispatch Confirmation.
 """
 
+import io
 from pathlib import Path
 from typing import Optional, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 import psycopg2.extras
+from pydantic import BaseModel
+import qrcode
 
+import config
 from database import get_conn
 from deps import require_role, get_active_disaster_id
 from engines.allocation_engine import run_allocation
@@ -21,6 +26,189 @@ router = APIRouter(tags=["allocation"])
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 templates = Jinja2Templates(directory=str(_PROJECT_ROOT / "templates"))
+
+
+class VerifyQrRequest(BaseModel):
+    token: str
+
+
+def _get_qr_serializer() -> URLSafeTimedSerializer:
+    """Return a timed serializer isolated from session cookies via the 'allocation-qr' salt."""
+    return URLSafeTimedSerializer(config.SECRET_KEY, salt="allocation-qr")
+
+
+def create_allocation_qr_token(allocation_id: int, camp_id: int, disaster_id: int) -> str:
+    """Sign a stateless QR payload identifying an allocation, camp, and disaster."""
+    return _get_qr_serializer().dumps(
+        {
+            "allocation_id": int(allocation_id),
+            "camp_id": int(camp_id),
+            "disaster_id": int(disaster_id),
+        }
+    )
+
+
+def decode_allocation_qr_token(token: str) -> Dict[str, int]:
+    """Verify signature and max_age of a QR token, returning validated integer IDs or raising 400."""
+    if not isinstance(token, str) or not token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid QR token.",
+        )
+    try:
+        payload = _get_qr_serializer().loads(
+            token.strip(),
+            max_age=config.QR_TOKEN_MAX_AGE_SECONDS,
+        )
+    except (BadSignature, SignatureExpired):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired QR token.",
+        )
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed QR token payload.",
+        )
+    try:
+        return {
+            "allocation_id": int(payload["allocation_id"]),
+            "camp_id": int(payload["camp_id"]),
+            "disaster_id": int(payload["disaster_id"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed QR token payload.",
+        )
+
+
+def _mark_allocation_delivered(
+    cur,
+    allocation_id: int,
+    user: Dict[str, Any],
+    expected_camp_id: Optional[int] = None,
+    expected_disaster_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Lock allocation FOR UPDATE, enforce camp and status rules, and mark delivered."""
+    cur.execute(
+        """
+        SELECT a.allocation_id, a.camp_id, a.hub_id, a.qty, a.status,
+               a.delivered_at, a.delivered_by, ar.disaster_id
+        FROM allocations a
+        JOIN allocation_runs ar ON a.run_id = ar.run_id
+        WHERE a.allocation_id = %s
+        FOR UPDATE OF a;
+        """,
+        (int(allocation_id),),
+    )
+    alloc = cur.fetchone()
+    if not alloc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Allocation #{allocation_id} not found.",
+        )
+
+    if expected_camp_id is not None and int(alloc["camp_id"]) != int(expected_camp_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="QR token camp does not match the allocation record.",
+        )
+    if expected_disaster_id is not None and int(alloc["disaster_id"]) != int(expected_disaster_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="QR token disaster does not match the allocation record.",
+        )
+
+    role = user.get("role")
+    user_camp_id = user.get("camp_id")
+    if role == "camp_officer":
+        if user_camp_id is None or int(user_camp_id) != int(alloc["camp_id"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only confirm deliveries for your assigned camp.",
+            )
+
+    current_status = alloc["status"]
+    if current_status == "delivered":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Allocation #{allocation_id} has already been marked delivered.",
+        )
+    if current_status != "dispatched":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Only 'dispatched' allocations can be marked delivered. Current status is '{current_status}'.",
+        )
+
+    user_id = user.get("user_id")
+    cur.execute(
+        """
+        UPDATE allocations
+        SET status = 'delivered',
+            delivered_at = now(),
+            delivered_by = %s
+        WHERE allocation_id = %s
+          AND status = 'dispatched'
+        RETURNING allocation_id, camp_id, hub_id, qty, status, delivered_at, delivered_by;
+        """,
+        (user_id, int(allocation_id)),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Allocation #{allocation_id} was concurrently modified.",
+        )
+    updated = cur.fetchone()
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Allocation #{allocation_id} was concurrently modified.",
+        )
+
+    return {
+        "allocation_id": int(updated["allocation_id"]),
+        "camp_id": int(updated["camp_id"]),
+        "hub_id": int(updated["hub_id"]),
+        "disaster_id": int(alloc["disaster_id"]),
+        "qty": int(updated["qty"]),
+        "status": updated["status"],
+        "delivered_at": updated["delivered_at"],
+        "delivered_by": updated["delivered_by"],
+    }
+
+
+def _run_deliver_transaction(
+    allocation_id: int,
+    user: Dict[str, Any],
+    expected_camp_id: Optional[int] = None,
+    expected_disaster_id: Optional[int] = None,
+) -> JSONResponse:
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            result = _mark_allocation_delivered(
+                cur=cur,
+                allocation_id=allocation_id,
+                user=user,
+                expected_camp_id=expected_camp_id,
+                expected_disaster_id=expected_disaster_id,
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to confirm delivery for allocation #{allocation_id}: {exc}",
+        )
+    finally:
+        conn.close()
+
+    return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(result))
 
 
 @router.post("/allocation/run")
@@ -334,3 +522,95 @@ async def dispatch_allocation(
         return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "dispatched", "allocation_id": allocation_id})
 
     return RedirectResponse(url=f"/stock?hub_id={alloc['hub_id']}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/allocation/{id}/qr.png")
+async def get_allocation_qr_png(
+    id: int,
+    user: Dict[str, Any] = Depends(require_role("admin", "hub_coordinator")),
+):
+    """Generate a stateless signed QR code PNG for a planned or dispatched allocation."""
+    allocation_id = id
+    role = user.get("role")
+    user_hub_id = user.get("hub_id")
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT a.allocation_id, a.camp_id, a.hub_id, a.status, ar.disaster_id
+                FROM allocations a
+                JOIN allocation_runs ar ON a.run_id = ar.run_id
+                WHERE a.allocation_id = %s;
+                """,
+                (allocation_id,),
+            )
+            alloc = cur.fetchone()
+    finally:
+        conn.close()
+
+    if not alloc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Allocation #{allocation_id} not found.",
+        )
+
+    if role == "hub_coordinator":
+        if user_hub_id is None or int(user_hub_id) != int(alloc["hub_id"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only fetch QR codes for allocations originating from your assigned hub.",
+            )
+
+    if alloc["status"] not in ("planned", "dispatched"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"QR codes are only available for 'planned' or 'dispatched' allocations (current status: '{alloc['status']}').",
+        )
+
+    token = create_allocation_qr_token(
+        allocation_id=int(alloc["allocation_id"]),
+        camp_id=int(alloc["camp_id"]),
+        disaster_id=int(alloc["disaster_id"]),
+    )
+    qr_img = qrcode.make(token)
+    buf = io.BytesIO()
+    qr_img.save(buf, format="PNG")
+    return Response(
+        content=buf.getvalue(),
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/allocation/verify-qr")
+async def verify_allocation_qr(
+    payload: VerifyQrRequest,
+    user: Dict[str, Any] = Depends(require_role("camp_officer", "admin")),
+):
+    """Verify a signed allocation QR token and transition a dispatched allocation to delivered."""
+    token_data = decode_allocation_qr_token(payload.token)
+    if user.get("role") == "camp_officer":
+        user_camp_id = user.get("camp_id")
+        if user_camp_id is None or int(user_camp_id) != token_data["camp_id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You can only confirm deliveries for your assigned camp.",
+            )
+
+    return _run_deliver_transaction(
+        allocation_id=token_data["allocation_id"],
+        user=user,
+        expected_camp_id=token_data["camp_id"],
+        expected_disaster_id=token_data["disaster_id"],
+    )
+
+
+@router.post("/allocation/{id}/deliver")
+async def deliver_allocation(
+    id: int,
+    user: Dict[str, Any] = Depends(require_role("camp_officer", "admin")),
+):
+    """Manually mark a dispatched allocation as delivered when QR scanning is unavailable."""
+    return _run_deliver_transaction(allocation_id=id, user=user)
