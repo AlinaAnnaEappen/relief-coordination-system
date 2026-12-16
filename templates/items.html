@@ -1,115 +1,564 @@
 {% extends "base.html" %}
 
+{% block title %}Items Catalog — Kerala Relief Coordination System{% endblock %}
+
 {% block content %}
-<h1>Item Catalog</h1>
+{% set is_admin = (user is defined and user and user.role == 'admin') %}
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Relief Items Catalog</h1>
+      <div class="flex flex-wrap items-center gap-2 mt-1.5 text-xs font-semibold">
+        <span class="px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-800">
+          <span id="visible-items-count">{{ total }}</span> items shown
+        </span>
+        <span class="px-2.5 py-0.5 rounded-full bg-red-100 text-red-800">
+          {{ emergency_count }} emergency-eligible
+        </span>
+        <span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+          {{ approval_count }} require approval
+        </span>
+      </div>
+    </div>
 
-{# ── Summary line ──────────────────────────────────────────────────── #}
-<p style="margin-bottom:1em; font-size:0.95em; color:#555;">
-  <strong>{{ total }}</strong> items shown
-  &nbsp;·&nbsp;
-  <strong>{{ emergency_count }}</strong> emergency-eligible
-  &nbsp;·&nbsp;
-  <strong>{{ approval_count }}</strong> need approval
-</p>
+    {% if is_admin %}
+      <button type="button" id="open-add-item-modal"
+              class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold shadow-sm transition self-start sm:self-auto">
+        + Add Catalog Item
+      </button>
+    {% endif %}
+  </div>
 
-{# ── Filter form ───────────────────────────────────────────────────── #}
-<form method="get" action="/items"
-      style="display:flex; flex-wrap:wrap; gap:0.7em; align-items:center;
-             margin-bottom:1.5em; padding:0.8em; border:1px solid #ccc;
-             border-radius:4px; background:#fafafa;">
+  <div id="items-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
 
-  <label for="filter-group">Group:</label>
-  <select id="filter-group" name="group_code">
-    <option value="">All</option>
-    {% for code in all_codes %}
-    <option value="{{ code }}"
-      {% if sel_group == code %}selected{% endif %}>
-      {{ code }} – {{ group_names[code] }}
-    </option>
+  {# ── Server-Side + Client-Side Filters ─────────────────────────────────── #}
+  <form method="get" action="/items" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+      <div>
+        <label for="filter-group" class="block text-xs font-semibold text-slate-700 mb-1">Item Group (14 Groups)</label>
+        <select id="filter-group" name="group_code"
+                class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+          <option value="">All Groups</option>
+          {% for code in all_codes %}
+            <option value="{{ code }}" {% if sel_group == code %}selected{% endif %}>
+              {{ code }} – {{ group_names[code] }}
+            </option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div>
+        <label for="filter-kind" class="block text-xs font-semibold text-slate-700 mb-1">Core / Extended</label>
+        <select id="filter-kind" name="group_kind"
+                class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+          <option value="">All</option>
+          <option value="core" {% if sel_kind == 'core' %}selected{% endif %}>Core</option>
+          <option value="extended" {% if sel_kind == 'extended' %}selected{% endif %}>Extended</option>
+        </select>
+      </div>
+
+      <div>
+        <label for="client-item-type" class="block text-xs font-semibold text-slate-700 mb-1">Item Type</label>
+        <select id="client-item-type"
+                class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+          <option value="">All Types</option>
+          <option value="Consumable">Consumable</option>
+          <option value="Durable">Durable</option>
+          <option value="Infrastructure">Infrastructure</option>
+          <option value="Service">Service</option>
+        </select>
+      </div>
+
+      <div>
+        <label for="client-item-search" class="block text-xs font-semibold text-slate-700 mb-1">Instant Code / Name Search</label>
+        <input type="text" id="client-item-search" placeholder="e.g. FW01 or rice..."
+               class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="inline-flex items-center gap-2 min-h-[44px] px-2.5 text-xs font-semibold text-slate-800 cursor-pointer">
+          <input type="checkbox" name="emergency_only" value="true"
+                 {% if sel_emergency == 'true' %}checked{% endif %}
+                 class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">
+          Emergency only
+        </label>
+        <button type="submit"
+                class="flex-1 min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+          Apply
+        </button>
+      </div>
+    </div>
+  </form>
+
+  {# ── Grouped Item Catalog ──────────────────────────────────────────────── #}
+  {% set ns = namespace(shown_extended_header=false) %}
+  <div id="catalog-groups" class="space-y-5">
+    {% for code, items in grouped.items() %}
+      {% if code in extended_codes and not ns.shown_extended_header %}
+        <div class="flex items-center gap-3 pt-2">
+          <div class="h-px flex-1 bg-slate-300"></div>
+          <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Extended Groups</span>
+          <div class="h-px flex-1 bg-slate-300"></div>
+        </div>
+        {% set ns.shown_extended_header = true %}
+      {% endif %}
+
+      <section class="catalog-group-section bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+          <h2 class="text-sm sm:text-base font-bold text-slate-900">
+            {{ code }} – {{ group_names.get(code, code) }}
+          </h2>
+          <span class="group-item-count px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">
+            {{ items | length }} item{{ '' if items | length == 1 else 's' }}
+          </span>
+        </div>
+
+        {# Mobile Cards (< md) #}
+        <div class="divide-y divide-slate-100 md:hidden">
+          {% for item in items %}
+            {% set req_appr = (item.requires_approval and item.requires_approval | lower in ('yes', 'true')) %}
+            <div class="catalog-item-row p-4 space-y-2"
+                 data-search="{{ (item.item_code ~ ' ' ~ item.name) | lower }}"
+                 data-item-type="{{ item.item_type }}">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <span class="font-mono text-xs font-bold text-sky-700 bg-sky-50 px-2 py-0.5 rounded">{{ item.item_code }}</span>
+                  <h3 class="text-sm font-bold text-slate-900 mt-1">{{ item.name }}</h3>
+                  <div class="text-xs text-slate-500">Unit: {{ item.unit }} &middot; {{ item.item_type }}</div>
+                </div>
+                {% if is_admin and item.item_id %}
+                  <button type="button"
+                          class="edit-item-btn min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 shrink-0"
+                          data-item-id="{{ item.item_id }}"
+                          data-item-code="{{ item.item_code }}"
+                          data-name="{{ item.name }}"
+                          data-unit="{{ item.unit }}"
+                          data-item-type="{{ item.item_type }}"
+                          data-perishable="{{ item.perishable }}"
+                          data-requires-approval="{{ item.requires_approval }}"
+                          data-emergency-eligible="{{ 'true' if item.emergency_eligible else 'false' }}"
+                          data-notes="{{ item.notes or '' }}">
+                    Edit
+                  </button>
+                {% endif %}
+              </div>
+              <div class="flex flex-wrap gap-1.5 text-xs font-semibold">
+                <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">Perishable: {{ item.perishable }}</span>
+                {% if req_appr %}
+                  <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Needs Approval</span>
+                {% endif %}
+                {% if item.emergency_eligible %}
+                  <span class="px-2 py-0.5 rounded-full bg-red-100 text-red-800">Emergency Eligible</span>
+                {% endif %}
+              </div>
+              {% if item.notes %}
+                <p class="text-xs text-slate-600">{{ item.notes }}</p>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+
+        {# Desktop Table (>= md) #}
+        <div class="hidden md:block overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-200 text-sm">
+            <thead class="bg-slate-50/70 text-xs uppercase tracking-wide text-slate-600">
+              <tr>
+                <th class="px-4 py-2.5 text-left font-semibold">Code</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Name</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Unit</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Type</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Perishable</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Approval</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Emergency</th>
+                <th class="px-4 py-2.5 text-left font-semibold">Notes</th>
+                {% if is_admin %}
+                  <th class="px-4 py-2.5 text-right font-semibold">Actions</th>
+                {% endif %}
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              {% for item in items %}
+                {% set req_appr = (item.requires_approval and item.requires_approval | lower in ('yes', 'true')) %}
+                <tr class="catalog-item-row hover:bg-slate-50/70"
+                    data-search="{{ (item.item_code ~ ' ' ~ item.name) | lower }}"
+                    data-item-type="{{ item.item_type }}">
+                  <td class="px-4 py-2.5 font-mono text-xs font-semibold text-sky-800">{{ item.item_code }}</td>
+                  <td class="px-4 py-2.5 font-semibold text-slate-900">{{ item.name }}</td>
+                  <td class="px-4 py-2.5 text-slate-700">{{ item.unit }}</td>
+                  <td class="px-4 py-2.5">
+                    <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-800">{{ item.item_type }}</span>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    <span class="px-2 py-0.5 rounded-full text-xs font-semibold {% if item.perishable == 'Yes' %}bg-amber-100 text-amber-800{% elif item.perishable == 'Semi' %}bg-blue-100 text-blue-800{% else %}bg-slate-100 text-slate-600{% endif %}">
+                      {{ item.perishable }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    {% if req_appr %}
+                      <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800">Yes</span>
+                    {% else %}
+                      <span class="text-xs text-slate-500">No</span>
+                    {% endif %}
+                  </td>
+                  <td class="px-4 py-2.5">
+                    {% if item.emergency_eligible %}
+                      <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800">Emergency</span>
+                    {% else %}
+                      <span class="text-xs text-slate-400">&mdash;</span>
+                    {% endif %}
+                  </td>
+                  <td class="px-4 py-2.5 text-xs text-slate-600">{{ item.notes or '' }}</td>
+                  {% if is_admin %}
+                    <td class="px-4 py-2.5 text-right">
+                      {% if item.item_id %}
+                        <button type="button"
+                                class="edit-item-btn px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800"
+                                data-item-id="{{ item.item_id }}"
+                                data-item-code="{{ item.item_code }}"
+                                data-name="{{ item.name }}"
+                                data-unit="{{ item.unit }}"
+                                data-item-type="{{ item.item_type }}"
+                                data-perishable="{{ item.perishable }}"
+                                data-requires-approval="{{ item.requires_approval }}"
+                                data-emergency-eligible="{{ 'true' if item.emergency_eligible else 'false' }}"
+                                data-notes="{{ item.notes or '' }}">
+                          Edit
+                        </button>
+                      {% else %}
+                        <span class="text-xs text-slate-400">CSV</span>
+                      {% endif %}
+                    </td>
+                  {% endif %}
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {% else %}
+      <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-600">
+        No items match the current filters.
+      </div>
     {% endfor %}
-  </select>
+  </div>
+</div>
 
-  <label for="filter-kind">Kind:</label>
-  <select id="filter-kind" name="group_kind">
-    <option value="">All</option>
-    <option value="core"     {% if sel_kind == 'core' %}selected{% endif %}>Core</option>
-    <option value="extended" {% if sel_kind == 'extended' %}selected{% endif %}>Extended</option>
-  </select>
+{% if is_admin %}
+  {# ── Admin Modal: Add Catalog Item (POST /items Form + Accept JSON) ────── #}
+  <div id="add-item-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="add-item-title">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-5 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 id="add-item-title" class="text-lg font-bold text-slate-900">Add Catalog Item</h2>
+        <button type="button" class="close-item-modal min-h-[44px] min-w-[44px] rounded-xl text-slate-500 hover:bg-slate-100 font-bold" data-modal="add-item-modal">&times;</button>
+      </div>
+      <div id="add-item-error" class="hidden rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-900"></div>
+      <form id="add-item-form" class="space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="add-item-code" class="block text-xs font-semibold text-slate-700 mb-1">Item Code *</label>
+            <input type="text" id="add-item-code" name="item_code" required placeholder="e.g. FW99"
+                   class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm">
+          </div>
+          <div>
+            <label for="add-group-code" class="block text-xs font-semibold text-slate-700 mb-1">Group *</label>
+            <select id="add-group-code" name="group_code" required class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              {% for code in all_codes %}
+                <option value="{{ code }}">{{ code }} – {{ group_names[code] }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="add-name" class="block text-xs font-semibold text-slate-700 mb-1">Item Name *</label>
+            <input type="text" id="add-name" name="name" required class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm">
+          </div>
+          <div>
+            <label for="add-unit" class="block text-xs font-semibold text-slate-700 mb-1">Unit *</label>
+            <input type="text" id="add-unit" name="unit" required placeholder="kg / litre / pack"
+                   class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm">
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="add-item-type" class="block text-xs font-semibold text-slate-700 mb-1">Item Type</label>
+            <select id="add-item-type" name="item_type" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              <option value="Consumable">Consumable</option>
+              <option value="Durable">Durable</option>
+              <option value="Infrastructure">Infrastructure</option>
+              <option value="Service">Service</option>
+            </select>
+          </div>
+          <div>
+            <label for="add-perishable" class="block text-xs font-semibold text-slate-700 mb-1">Perishable</label>
+            <select id="add-perishable" name="perishable" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              <option value="No">No</option>
+              <option value="Semi">Semi</option>
+              <option value="Yes">Yes</option>
+            </select>
+          </div>
+          <div>
+            <label for="add-requires-approval" class="block text-xs font-semibold text-slate-700 mb-1">Approval</label>
+            <select id="add-requires-approval" name="requires_approval" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              <option value="No">No</option>
+              <option value="Yes">Yes</option>
+            </select>
+          </div>
+        </div>
+        <label class="flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+          <input type="checkbox" id="add-emergency-eligible" name="emergency_eligible" value="true" class="h-4 w-4 rounded border-slate-300 text-sky-600">
+          Emergency Eligible
+        </label>
+        <div>
+          <label for="add-notes" class="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
+          <textarea id="add-notes" name="notes" rows="2" class="w-full p-3 rounded-xl border border-slate-300 text-sm"></textarea>
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="close-item-modal min-h-[44px] px-4 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700" data-modal="add-item-modal">Cancel</button>
+          <button type="submit" id="add-item-submit" class="min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold">Create Item</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
-  <label>
-    <input type="checkbox" name="emergency_only" value="true"
-      {% if sel_emergency == 'true' %}checked{% endif %}>
-    Emergency only
-  </label>
+  {# ── Admin Modal: Edit Catalog Item (PUT /items/{id} JSON) ─────────────── #}
+  <div id="edit-item-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="edit-item-title">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-5 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 id="edit-item-title" class="text-lg font-bold text-slate-900">Edit Item <span id="edit-item-code-label" class="font-mono text-sky-700"></span></h2>
+        <button type="button" class="close-item-modal min-h-[44px] min-w-[44px] rounded-xl text-slate-500 hover:bg-slate-100 font-bold" data-modal="edit-item-modal">&times;</button>
+      </div>
+      <div id="edit-item-error" class="hidden rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-900"></div>
+      <form id="edit-item-form" class="space-y-3">
+        <input type="hidden" id="edit-item-id">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="edit-name" class="block text-xs font-semibold text-slate-700 mb-1">Item Name *</label>
+            <input type="text" id="edit-name" required class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm">
+          </div>
+          <div>
+            <label for="edit-unit" class="block text-xs font-semibold text-slate-700 mb-1">Unit *</label>
+            <input type="text" id="edit-unit" required class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 text-sm">
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="edit-item-type" class="block text-xs font-semibold text-slate-700 mb-1">Item Type</label>
+            <select id="edit-item-type" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              <option value="Consumable">Consumable</option>
+              <option value="Durable">Durable</option>
+              <option value="Infrastructure">Infrastructure</option>
+              <option value="Service">Service</option>
+            </select>
+          </div>
+          <div>
+            <label for="edit-perishable" class="block text-xs font-semibold text-slate-700 mb-1">Perishable</label>
+            <select id="edit-perishable" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              <option value="No">No</option>
+              <option value="Semi">Semi</option>
+              <option value="Yes">Yes</option>
+            </select>
+          </div>
+          <div>
+            <label for="edit-requires-approval" class="block text-xs font-semibold text-slate-700 mb-1">Approval</label>
+            <select id="edit-requires-approval" class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm">
+              <option value="No">No</option>
+              <option value="Yes">Yes</option>
+            </select>
+          </div>
+        </div>
+        <label class="flex items-center gap-2.5 min-h-[44px] text-sm font-medium text-slate-800 cursor-pointer">
+          <input type="checkbox" id="edit-emergency-eligible" class="h-4 w-4 rounded border-slate-300 text-sky-600">
+          Emergency Eligible
+        </label>
+        <div>
+          <label for="edit-notes" class="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
+          <textarea id="edit-notes" rows="2" class="w-full p-3 rounded-xl border border-slate-300 text-sm"></textarea>
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="close-item-modal min-h-[44px] px-4 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700" data-modal="edit-item-modal">Cancel</button>
+          <button type="submit" id="edit-item-submit" class="min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+{% endif %}
+{% endblock %}
 
-  <button type="submit">Show</button>
-</form>
+{% block scripts %}
+<script>
+  (function () {
+    // ── Client-side instant search & item_type filtering ────────────────────
+    const searchInput = document.getElementById("client-item-search");
+    const typeSelect = document.getElementById("client-item-type");
+    const visibleCountEl = document.getElementById("visible-items-count");
 
-{# ── Grouped item tables ──────────────────────────────────────────── #}
-{% set ns = namespace(shown_extended_header=false) %}
+    function applyClientFilters() {
+      const q = (searchInput ? searchInput.value : "").trim().toLowerCase();
+      const itemType = typeSelect ? typeSelect.value : "";
+      let visibleDesktop = 0;
+      let hasDesktop = false;
 
-{% for code, items in grouped.items() %}
+      document.querySelectorAll(".catalog-group-section").forEach(function (sec) {
+        let groupVisible = 0;
+        sec.querySelectorAll(".catalog-item-row").forEach(function (row) {
+          const matchesQ = !q || (row.getAttribute("data-search") || "").indexOf(q) !== -1;
+          const matchesType = !itemType || row.getAttribute("data-item-type") === itemType;
+          const show = matchesQ && matchesType;
+          row.classList.toggle("hidden", !show);
+          if (row.tagName === "TR") {
+            hasDesktop = true;
+            if (show) {
+              groupVisible += 1;
+              visibleDesktop += 1;
+            }
+          }
+        });
+        sec.classList.toggle("hidden", groupVisible === 0);
+        const countBadge = sec.querySelector(".group-item-count");
+        if (countBadge) {
+          countBadge.textContent = groupVisible + (groupVisible === 1 ? " item" : " items");
+        }
+      });
 
-  {# Show divider before the first extended group #}
-  {% if code in extended_codes and not ns.shown_extended_header %}
-    <hr style="margin:2em 0 1em; border:none; border-top:2px dashed #aaa;">
-    <h2 style="color:#666; font-size:1.1em; letter-spacing:0.05em;">
-      ── Extended Groups ──
-    </h2>
-    {% set ns.shown_extended_header = true %}
-  {% endif %}
+      if (visibleCountEl && hasDesktop) {
+        visibleCountEl.textContent = String(visibleDesktop);
+      }
+    }
 
-  <h3 style="margin-top:1.5em;">
-    {{ code }} – {{ group_names.get(code, code) }}
-    <span style="font-weight:normal; font-size:0.85em; color:#888;">
-      ({{ items | length }} item{{ 's' if items | length != 1 else '' }})
-    </span>
-  </h3>
+    if (searchInput) searchInput.addEventListener("input", applyClientFilters);
+    if (typeSelect) typeSelect.addEventListener("change", applyClientFilters);
 
-  <table border="1" cellpadding="5" cellspacing="0"
-         style="border-collapse:collapse; width:100%; margin-bottom:1em;
-                font-size:0.9em;">
-    <thead style="background:#f0f0f0;">
-      <tr>
-        <th>Code</th>
-        <th>Name</th>
-        <th>Unit</th>
-        <th>Type</th>
-        <th>Perishable</th>
-        <th>Approval</th>
-        <th>Emergency</th>
-        <th>Notes</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for item in items %}
-      <tr>
-        <td><code>{{ item.item_code }}</code></td>
-        <td>{{ item.name }}</td>
-        <td>{{ item.unit }}</td>
-        <td>{{ item.item_type }}</td>
-        <td>{{ item.perishable }}</td>
-        <td>{{ item.requires_approval }}</td>
-        <td>
-          {% if item.emergency_eligible %}
-            <span style="display:inline-block; padding:2px 8px;
-                         background:#d4edda; color:#155724;
-                         border-radius:3px; font-size:0.8em;
-                         font-weight:bold;">
-              Emergency
-            </span>
-          {% else %}
-            –
-          {% endif %}
-        </td>
-        <td style="font-size:0.85em; color:#666;">{{ item.notes or '' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+    {% set is_admin = (user is defined and user and user.role == 'admin') %}
+    {% if is_admin %}
+      // ── Admin Add / Edit Modals ───────────────────────────────────────────
+      const addModal = document.getElementById("add-item-modal");
+      const editModal = document.getElementById("edit-item-modal");
+      const openAddBtn = document.getElementById("open-add-item-modal");
 
-{% else %}
-  <p style="color:#999; margin-top:2em;">No items match the current filters.</p>
-{% endfor %}
+      if (openAddBtn && addModal) {
+        openAddBtn.addEventListener("click", function () {
+          addModal.classList.remove("hidden");
+        });
+      }
 
+      document.querySelectorAll(".close-item-modal").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const target = document.getElementById(btn.getAttribute("data-modal"));
+          if (target) target.classList.add("hidden");
+        });
+      });
+
+      const addForm = document.getElementById("add-item-form");
+      if (addForm) {
+        addForm.addEventListener("submit", async function (evt) {
+          evt.preventDefault();
+          const errBox = document.getElementById("add-item-error");
+          errBox.classList.add("hidden");
+          const submitBtn = document.getElementById("add-item-submit");
+          submitBtn.disabled = true;
+
+          const body = new URLSearchParams();
+          body.set("item_code", document.getElementById("add-item-code").value);
+          body.set("name", document.getElementById("add-name").value);
+          body.set("group_code", document.getElementById("add-group-code").value);
+          body.set("unit", document.getElementById("add-unit").value);
+          body.set("item_type", document.getElementById("add-item-type").value);
+          body.set("perishable", document.getElementById("add-perishable").value);
+          body.set("requires_approval", document.getElementById("add-requires-approval").value);
+          body.set("emergency_eligible", document.getElementById("add-emergency-eligible").checked ? "true" : "false");
+          body.set("notes", document.getElementById("add-notes").value);
+
+          try {
+            const resp = await fetch("/items", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded"
+              },
+              body: body.toString()
+            });
+            const data = await resp.json().catch(function () { return {}; });
+            if (!resp.ok) {
+              errBox.textContent = data.detail || "Could not create item.";
+              errBox.classList.remove("hidden");
+              submitBtn.disabled = false;
+              return;
+            }
+            window.location.reload();
+          } catch (_err) {
+            errBox.textContent = "Network error while creating item.";
+            errBox.classList.remove("hidden");
+            submitBtn.disabled = false;
+          }
+        });
+      }
+
+      document.querySelectorAll(".edit-item-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          if (!editModal) return;
+          document.getElementById("edit-item-id").value = btn.getAttribute("data-item-id");
+          document.getElementById("edit-item-code-label").textContent = btn.getAttribute("data-item-code");
+          document.getElementById("edit-name").value = btn.getAttribute("data-name") || "";
+          document.getElementById("edit-unit").value = btn.getAttribute("data-unit") || "";
+          document.getElementById("edit-item-type").value = btn.getAttribute("data-item-type") || "Consumable";
+          document.getElementById("edit-perishable").value = btn.getAttribute("data-perishable") || "No";
+          document.getElementById("edit-requires-approval").value = btn.getAttribute("data-requires-approval") || "No";
+          document.getElementById("edit-emergency-eligible").checked = btn.getAttribute("data-emergency-eligible") === "true";
+          document.getElementById("edit-notes").value = btn.getAttribute("data-notes") || "";
+          document.getElementById("edit-item-error").classList.add("hidden");
+          editModal.classList.remove("hidden");
+        });
+      });
+
+      const editForm = document.getElementById("edit-item-form");
+      if (editForm) {
+        editForm.addEventListener("submit", async function (evt) {
+          evt.preventDefault();
+          const errBox = document.getElementById("edit-item-error");
+          errBox.classList.add("hidden");
+          const submitBtn = document.getElementById("edit-item-submit");
+          submitBtn.disabled = true;
+
+          const itemId = document.getElementById("edit-item-id").value;
+          const payload = {
+            name: document.getElementById("edit-name").value.trim(),
+            unit: document.getElementById("edit-unit").value.trim(),
+            item_type: document.getElementById("edit-item-type").value,
+            perishable: document.getElementById("edit-perishable").value,
+            requires_approval: document.getElementById("edit-requires-approval").value,
+            emergency_eligible: document.getElementById("edit-emergency-eligible").checked,
+            notes: document.getElementById("edit-notes").value.trim() || null
+          };
+
+          try {
+            const resp = await fetch("/items/" + itemId, {
+              method: "PUT",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json"
+              },
+              body: JSON.stringify(payload)
+            });
+            const data = await resp.json().catch(function () { return {}; });
+            if (!resp.ok) {
+              errBox.textContent = data.detail || "Could not update item.";
+              errBox.classList.remove("hidden");
+              submitBtn.disabled = false;
+              return;
+            }
+            window.location.reload();
+          } catch (_err) {
+            errBox.textContent = "Network error while updating item.";
+            errBox.classList.remove("hidden");
+            submitBtn.disabled = false;
+          }
+        });
+      }
+    {% endif %}
+  })();
+</script>
 {% endblock %}

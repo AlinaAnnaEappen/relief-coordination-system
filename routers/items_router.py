@@ -14,7 +14,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from deps import require_role
+from deps import get_current_user, require_role
 
 router = APIRouter()
 
@@ -175,10 +175,13 @@ async def list_items(
         1 for i in items if i.get("requires_approval", "").lower() in ("yes", "true")
     )
 
+    user = get_current_user(request)
+
     return templates.TemplateResponse(
         request=request,
         name="items.html",
         context={
+            "user": user,
             "grouped": grouped,
             "total": total,
             "emergency_count": emergency_count,

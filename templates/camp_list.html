@@ -1,57 +1,338 @@
 {% extends "base.html" %}
 
+{% block title %}Relief Camps — Kerala Relief Coordination System{% endblock %}
+
 {% block content %}
-<div class="camps-container">
-  <div class="page-header">
-    <h2>Relief Camps</h2>
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Relief Camps Directory</h1>
+      <p class="text-sm text-slate-600 mt-0.5">
+        Showing <strong>{{ camps | length }}</strong> on this page of <strong>{{ total_count }}</strong> matching shelter{{ '' if total_count == 1 else 's' }}.
+      </p>
+    </div>
     {% if user and user.role == 'admin' %}
-      <a href="/camps/new" class="btn btn-primary">Add camp</a>
+      <a href="/camps/new"
+         class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold shadow-sm transition shrink-0">
+        + Add Master Camp
+      </a>
     {% endif %}
   </div>
 
+  <div id="camp-list-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── Status Tabs (Open / Closed / All) ─────────────────────────────────── #}
+  {% set qs_district = '&district=' ~ (selected_district | urlencode) if selected_district else '' %}
+  {% set qs_q = '&q=' ~ (q | urlencode) if q else '' %}
+  <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist" aria-label="Camp status tabs">
+    {% set status_tabs = [
+      ('open', 'Open in Disaster'),
+      ('closed', 'Closed / Standby'),
+      ('all', 'All Shelters')
+    ] %}
+    {% for st_key, st_label in status_tabs %}
+      <a href="/camps?status={{ st_key }}{{ qs_district }}{{ qs_q }}"
+         role="tab"
+         aria-selected="{{ 'true' if selected_status == st_key else 'false' }}"
+         class="inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if selected_status == st_key %}bg-sky-600 text-white shadow-sm{% else %}bg-white border border-slate-200 text-slate-700 hover:bg-slate-50{% endif %}">
+        {{ st_label }}
+      </a>
+    {% endfor %}
+  </div>
+
+  {# ── Filter Form ───────────────────────────────────────────────────────── #}
+  <form method="get" action="/camps" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+    <input type="hidden" name="status" value="{{ selected_status }}">
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+      <div>
+        <label for="filter-district" class="block text-xs font-semibold text-slate-700 mb-1">District</label>
+        <select id="filter-district" name="district"
+                class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          <option value="">All Districts</option>
+          {% for dist in districts | default([]) %}
+            <option value="{{ dist }}" {% if selected_district and selected_district | lower == dist | lower %}selected{% endif %}>{{ dist }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="lg:col-span-2">
+        <label for="filter-q" class="block text-xs font-semibold text-slate-700 mb-1">Search Camp Name</label>
+        <input type="text" id="filter-q" name="q" value="{{ q or '' }}"
+               placeholder="Search by camp or school name..."
+               class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+      </div>
+      <div class="flex gap-2">
+        <button type="submit"
+                class="flex-1 min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+          Filter
+        </button>
+        <a href="/camps?status={{ selected_status }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">
+          Reset
+        </a>
+      </div>
+    </div>
+  </form>
+
+  {# ── Camp List ─────────────────────────────────────────────────────────── #}
   {% if camps %}
-    <table class="table camp-table">
-      <thead>
-        <tr>
-          <th>Name</th>
-          <th>District</th>
-          <th>Capacity</th>
-          <th>Occupancy</th>
-          <th>Damage Level</th>
-          <th>Access Difficulty</th>
-          <th>Status</th>
-          <th>Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for camp in camps %}
-          <tr>
-            <td>
-              <a href="/camps/{{ camp.camp_id }}">{{ camp.name }}</a>
-            </td>
-            <td>{{ camp.district }}</td>
-            <td>{{ camp.capacity if camp.capacity is not none else "—" }}</td>
-            <td>{{ camp.occupancy }}</td>
-            <td>{{ camp.damage_level }} / 5</td>
-            <td>{{ camp.access_difficulty }} / 5</td>
-            <td>
-              {% if camp.status == 'active' %}
-                <span class="badge badge-active">Active</span>
+    {# Mobile Cards (< md, 375px safe) #}
+    <div class="space-y-3 md:hidden">
+      {% for camp in camps %}
+        {% set is_open = (camp.status == 'active') %}
+        <article class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="text-xs font-medium text-slate-500">#{{ camp.camp_id }} &middot; {{ camp.district }}</div>
+              <h2 class="text-base font-bold text-slate-900 break-words">
+                <a href="/camps/{{ camp.camp_id }}" class="hover:text-sky-700">{{ camp.name }}</a>
+              </h2>
+            </div>
+            <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0 {% if is_open %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+              {% if is_open %}Open{% else %}Closed{% endif %}
+            </span>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 text-xs text-slate-700 bg-slate-50 rounded-xl p-3">
+            <div>
+              <span class="text-slate-500 block">Occupancy / Cap</span>
+              <span class="font-semibold text-slate-900">{{ camp.occupancy }} / {{ camp.capacity if camp.capacity is not none else '—' }}</span>
+            </div>
+            <div>
+              <span class="text-slate-500 block">Assigned Hub</span>
+              <span class="font-semibold text-slate-900">{% if camp.assigned_hub_id %}Hub #{{ camp.assigned_hub_id }}{% else %}Unassigned{% endif %}</span>
+            </div>
+            <div>
+              <span class="text-slate-500 block">Damage Level</span>
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full font-semibold {% if camp.damage_level >= 4 %}bg-red-100 text-red-800{% elif camp.damage_level >= 3 %}bg-amber-100 text-amber-800{% else %}bg-slate-200 text-slate-800{% endif %}">
+                {{ camp.damage_level }} / 5
+              </span>
+            </div>
+            <div>
+              <span class="text-slate-500 block">Access Difficulty</span>
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full font-semibold {% if camp.access_difficulty >= 4 %}bg-red-100 text-red-800{% elif camp.access_difficulty >= 3 %}bg-amber-100 text-amber-800{% else %}bg-slate-200 text-slate-800{% endif %}">
+                {{ camp.access_difficulty }} / 5
+              </span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <a href="/camps/{{ camp.camp_id }}"
+               class="inline-flex items-center justify-center min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800">
+              View Details
+            </a>
+            <a href="/camps/{{ camp.camp_id }}/update"
+               class="inline-flex items-center justify-center min-h-[44px] px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-xs font-semibold text-white">
+              Update / 8-Q
+            </a>
+            <a href="/camps/{{ camp.camp_id }}/allocations"
+               class="inline-flex items-center justify-center min-h-[44px] px-3 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-xs font-semibold text-sky-800 {% if not (user and user.role == 'admin') %}col-span-2{% endif %}">
+              Supplies Coming
+            </a>
+            {% if user and user.role == 'admin' %}
+              {% if is_open %}
+                <button type="button"
+                        data-camp-id="{{ camp.camp_id }}"
+                        data-camp-name="{{ camp.name }}"
+                        data-action="close"
+                        class="camp-status-btn inline-flex items-center justify-center min-h-[44px] px-3 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-800">
+                  Close Camp
+                </button>
               {% else %}
-                <span class="badge badge-closed">Closed</span>
+                <button type="button"
+                        data-camp-id="{{ camp.camp_id }}"
+                        data-camp-name="{{ camp.name }}"
+                        data-action="open"
+                        class="camp-status-btn inline-flex items-center justify-center min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white">
+                  Open Camp
+                </button>
               {% endif %}
-            </td>
-            <td>
-              <a href="/camps/{{ camp.camp_id }}" class="btn btn-sm">View</a>
-              <a href="/camps/{{ camp.camp_id }}/update" class="btn btn-sm">Update</a>
-              <a href="/camps/{{ camp.camp_id }}/allocations" class="btn btn-sm" style="color: #2563eb; font-weight: 600;">Supplies Coming</a>
-            </td>
+            {% endif %}
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+
+    {# Desktop Table (>= md) #}
+    <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-x-auto">
+      <table class="min-w-full divide-y divide-slate-200 text-sm">
+        <thead class="bg-slate-50 text-xs uppercase tracking-wide text-slate-600">
+          <tr>
+            <th class="px-4 py-3 text-left font-semibold">ID</th>
+            <th class="px-4 py-3 text-left font-semibold">Camp Name</th>
+            <th class="px-4 py-3 text-left font-semibold">District</th>
+            <th class="px-4 py-3 text-left font-semibold">Occupancy / Cap</th>
+            <th class="px-4 py-3 text-left font-semibold">Assigned Hub</th>
+            <th class="px-4 py-3 text-left font-semibold">Damage</th>
+            <th class="px-4 py-3 text-left font-semibold">Access</th>
+            <th class="px-4 py-3 text-left font-semibold">Status</th>
+            <th class="px-4 py-3 text-right font-semibold">Actions</th>
           </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {% for camp in camps %}
+            {% set is_open = (camp.status == 'active') %}
+            <tr class="hover:bg-slate-50/70">
+              <td class="px-4 py-3 font-mono text-xs text-slate-500">#{{ camp.camp_id }}</td>
+              <td class="px-4 py-3 font-semibold text-slate-900">
+                <a href="/camps/{{ camp.camp_id }}" class="hover:text-sky-700">{{ camp.name }}</a>
+              </td>
+              <td class="px-4 py-3 text-slate-700">{{ camp.district }}</td>
+              <td class="px-4 py-3 text-slate-800 font-medium">
+                {{ camp.occupancy }} / {{ camp.capacity if camp.capacity is not none else '—' }}
+              </td>
+              <td class="px-4 py-3 text-slate-700">
+                {% if camp.assigned_hub_id %}
+                  <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-800">Hub #{{ camp.assigned_hub_id }}</span>
+                {% else %}
+                  <span class="text-xs text-slate-400">Unassigned</span>
+                {% endif %}
+              </td>
+              <td class="px-4 py-3">
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold {% if camp.damage_level >= 4 %}bg-red-100 text-red-800{% elif camp.damage_level >= 3 %}bg-amber-100 text-amber-800{% else %}bg-slate-100 text-slate-700{% endif %}">
+                  {{ camp.damage_level }} / 5
+                </span>
+              </td>
+              <td class="px-4 py-3">
+                <span class="px-2 py-0.5 rounded-full text-xs font-semibold {% if camp.access_difficulty >= 4 %}bg-red-100 text-red-800{% elif camp.access_difficulty >= 3 %}bg-amber-100 text-amber-800{% else %}bg-slate-100 text-slate-700{% endif %}">
+                  {{ camp.access_difficulty }} / 5
+                </span>
+              </td>
+              <td class="px-4 py-3">
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold {% if is_open %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+                  {% if is_open %}Open{% else %}Closed{% endif %}
+                </span>
+              </td>
+              <td class="px-4 py-3 text-right whitespace-nowrap">
+                <div class="inline-flex items-center gap-1.5">
+                  <a href="/camps/{{ camp.camp_id }}"
+                     class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+                    View
+                  </a>
+                  <a href="/camps/{{ camp.camp_id }}/update"
+                     class="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-xs font-semibold text-white">
+                    Update / 8-Q
+                  </a>
+                  <a href="/camps/{{ camp.camp_id }}/allocations"
+                     class="px-2.5 py-1.5 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-xs font-semibold text-sky-800">
+                    Supplies
+                  </a>
+                  {% if user and user.role == 'admin' %}
+                    {% if is_open %}
+                      <button type="button"
+                              data-camp-id="{{ camp.camp_id }}"
+                              data-camp-name="{{ camp.name }}"
+                              data-action="close"
+                              class="camp-status-btn px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-xs font-semibold text-red-800">
+                        Close
+                      </button>
+                    {% else %}
+                      <button type="button"
+                              data-camp-id="{{ camp.camp_id }}"
+                              data-camp-name="{{ camp.name }}"
+                              data-action="open"
+                              class="camp-status-btn px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white">
+                        Open
+                      </button>
+                    {% endif %}
+                  {% endif %}
+                </div>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
   {% else %}
-    <p class="empty-state">No camps found.</p>
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-600">
+      No camps match the selected status or filters.
+    </div>
   {% endif %}
+
+  {# ── Pagination ────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm">
+    <div class="text-slate-600">
+      Page <strong>{{ page }}</strong> of <strong>{{ total_pages }}</strong>
+      &middot; <span>{{ total_count }} total</span>
+      &middot; <span>{{ per_page }} per page</span>
+    </div>
+    <div class="flex items-center gap-2">
+      {% if page > 1 %}
+        <a href="/camps?status={{ selected_status }}{{ qs_district }}{{ qs_q }}&page={{ page - 1 }}&per_page={{ per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700">
+          &larr; Previous
+        </a>
+      {% else %}
+        <span class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-200 bg-slate-100 font-semibold text-slate-400">
+          &larr; Previous
+        </span>
+      {% endif %}
+
+      {% if page < total_pages %}
+        <a href="/camps?status={{ selected_status }}{{ qs_district }}{{ qs_q }}&page={{ page + 1 }}&per_page={{ per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-semibold text-slate-700">
+          Next &rarr;
+        </a>
+      {% else %}
+        <span class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-200 bg-slate-100 font-semibold text-slate-400">
+          Next &rarr;
+        </span>
+      {% endif %}
+    </div>
+  </div>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const feedback = document.getElementById("camp-list-feedback");
+
+    function showFeedback(message, isError) {
+      if (!feedback) return;
+      feedback.textContent = message;
+      feedback.className = "rounded-2xl border px-4 py-3 text-sm font-medium " + (
+        isError
+          ? "border-red-200 bg-red-50 text-red-900"
+          : "border-emerald-200 bg-emerald-50 text-emerald-900"
+      );
+      feedback.classList.remove("hidden");
+    }
+
+    document.querySelectorAll(".camp-status-btn").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const campId = btn.getAttribute("data-camp-id");
+        const campName = btn.getAttribute("data-camp-name") || ("Camp #" + campId);
+        const action = btn.getAttribute("data-action");
+
+        if (action === "close") {
+          const ok = window.confirm(
+            "Close '" + campName + "' in the active disaster?\n\n" +
+            "This will cancel open requests, refund planned hub allocations, and cancel pending direct pledges for this camp."
+          );
+          if (!ok) return;
+        }
+
+        btn.disabled = true;
+        try {
+          const resp = await fetch("/camps/" + campId + "/" + action, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            showFeedback(data.detail || "Could not update camp status.", true);
+            btn.disabled = false;
+            return;
+          }
+          window.location.reload();
+        } catch (_err) {
+          showFeedback("Network error while updating camp status.", true);
+          btn.disabled = false;
+        }
+      });
+    });
+  })();
+</script>
 {% endblock %}

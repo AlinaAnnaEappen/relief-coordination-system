@@ -1,15 +1,28 @@
 {% extends "base.html" %}
 
+{% block title %}{% if is_new %}Add Master Camp{% else %}{{ camp.name }}{% endif %} — Kerala Relief Coordination System{% endblock %}
+
 {% block content %}
-<div class="camp-form-container">
+<div class="max-w-3xl mx-auto space-y-5">
   {% if is_new %}
-    <h2>Register New Relief Camp</h2>
-    <p class="form-intro">Enter the camp information below. Initial vulnerable counts and damage levels will start at default values.</p>
+    {# ── Create New Master Shelter ──────────────────────────────────────── #}
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div>
+        <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Register New Relief Camp</h1>
+        <p class="text-sm text-slate-600 mt-0.5">
+          Add a permanent shelter record and set its initial status in the active disaster.
+        </p>
+      </div>
+      <a href="/camps"
+         class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700 self-start">
+        &larr; Back to Camps
+      </a>
+    </div>
 
     {% if errors %}
-      <div class="error-box">
-        <strong>Please correct the following:</strong>
-        <ul>
+      <div class="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900 space-y-1" role="alert">
+        <div class="font-bold">Please correct the following:</div>
+        <ul class="list-disc pl-5 space-y-0.5">
           {% for error in errors %}
             <li>{{ error }}</li>
           {% endfor %}
@@ -17,115 +30,142 @@
       </div>
     {% endif %}
 
-    <form action="/camps" method="post" class="camp-form">
-      <div class="form-group">
-        <label for="name">Camp Name *</label>
-        <input type="text" id="name" name="name" value="{{ camp.name or '' }}" required>
-        <span class="help-text">Official name of the relief camp or shelter center.</span>
+    <form action="/camps" method="post" class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div class="sm:col-span-2">
+          <label for="name" class="block text-sm font-semibold text-slate-800 mb-1">Camp / Shelter Name *</label>
+          <input type="text" id="name" name="name" value="{{ camp.name or '' }}" required
+                 placeholder="e.g. Govt. HSS Alappuzha"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div>
+          <label for="district" class="block text-sm font-semibold text-slate-800 mb-1">District *</label>
+          <select id="district" name="district" required
+                  class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            <option value="">-- Select Kerala District --</option>
+            {% set fallback_districts = [
+              'Alappuzha', 'Ernakulam', 'Idukki', 'Kannur', 'Kasaragod',
+              'Kollam', 'Kottayam', 'Kozhikode', 'Malappuram', 'Palakkad',
+              'Pathanamthitta', 'Thiruvananthapuram', 'Thrissur', 'Wayanad'
+            ] %}
+            {% for dist in (districts if districts is defined and districts else fallback_districts) %}
+              <option value="{{ dist }}" {% if camp.district and camp.district | lower == dist | lower %}selected{% endif %}>{{ dist }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div>
+          <label for="capacity" class="block text-sm font-semibold text-slate-800 mb-1">Shelter Capacity</label>
+          <input type="number" min="0" step="1" id="capacity" name="capacity"
+                 value="{{ camp.capacity if camp.capacity is not none else '' }}"
+                 placeholder="Max persons (optional)"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div>
+          <label for="latitude" class="block text-sm font-semibold text-slate-800 mb-1">Latitude *</label>
+          <input type="number" step="any" id="latitude" name="latitude" value="{{ camp.latitude or '' }}" required
+                 placeholder="e.g. 9.498100"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div>
+          <label for="longitude" class="block text-sm font-semibold text-slate-800 mb-1">Longitude *</label>
+          <input type="number" step="any" id="longitude" name="longitude" value="{{ camp.longitude or '' }}" required
+                 placeholder="e.g. 76.338800"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div class="sm:col-span-2">
+          <label for="address" class="block text-sm font-semibold text-slate-800 mb-1">Address / Landmark</label>
+          <textarea id="address" name="address" rows="3"
+                    placeholder="Street, LSG, village, or nearest landmark"
+                    class="w-full p-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">{{ camp.address or '' }}</textarea>
+        </div>
+
+        <div class="sm:col-span-2">
+          <label for="status" class="block text-sm font-semibold text-slate-800 mb-1">Initial Disaster Status *</label>
+          <select id="status" name="status"
+                  class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            <option value="open" {% if camp.status in ('open', 'active') or not camp.status %}selected{% endif %}>Open in Active Disaster</option>
+            <option value="closed" {% if camp.status == 'closed' %}selected{% endif %}>Closed (Standby Shelter)</option>
+          </select>
+        </div>
       </div>
 
-      <div class="form-group">
-        <label for="district">District *</label>
-        <input type="text" id="district" name="district" value="{{ camp.district or '' }}" required list="district-options">
-        <datalist id="district-options">
-          <option value="Alappuzha">
-          <option value="Ernakulam">
-          <option value="Idukki">
-          <option value="Kannur">
-          <option value="Kasaragod">
-          <option value="Kollam">
-          <option value="Kottayam">
-          <option value="Kozhikode">
-          <option value="Malappuram">
-          <option value="Palakkad">
-          <option value="Pathanamthitta">
-          <option value="Thiruvananthapuram">
-          <option value="Thrissur">
-          <option value="Wayanad">
-        </datalist>
-        <span class="help-text">Administrative district in Kerala where the camp is situated.</span>
-      </div>
-
-      <div class="form-group">
-        <label for="address">Address</label>
-        <textarea id="address" name="address" rows="3">{{ camp.address or '' }}</textarea>
-        <span class="help-text">Full physical location, village, or nearest landmark.</span>
-      </div>
-
-      <div class="form-group">
-        <label for="latitude">Latitude *</label>
-        <input type="number" step="any" id="latitude" name="latitude" value="{{ camp.latitude or '' }}" required>
-        <span class="help-text">GPS latitude in decimal degrees (-90.0 to 90.0; e.g. 9.981600).</span>
-      </div>
-
-      <div class="form-group">
-        <label for="longitude">Longitude *</label>
-        <input type="number" step="any" id="longitude" name="longitude" value="{{ camp.longitude or '' }}" required>
-        <span class="help-text">GPS longitude in decimal degrees (-180.0 to 180.0; e.g. 76.299900).</span>
-      </div>
-
-      <div class="form-group">
-        <label for="capacity">Capacity</label>
-        <input type="number" min="0" step="1" id="capacity" name="capacity" value="{{ camp.capacity if camp.capacity is not none else '' }}">
-        <span class="help-text">Maximum persons the camp can safely house (leave empty or ≥ 0).</span>
-      </div>
-
-      <div class="form-group">
-        <label for="status">Status *</label>
-        <select id="status" name="status">
-          <option value="active" {% if camp.status == 'active' or not camp.status %}selected{% endif %}>Active</option>
-          <option value="closed" {% if camp.status == 'closed' %}selected{% endif %}>Closed</option>
-        </select>
-        <span class="help-text">Active camps can submit requests and receive supply allocations.</span>
-      </div>
-
-      <div class="form-actions">
-        <button type="submit" class="btn btn-primary">Save Camp</button>
-        <a href="/camps" class="btn btn-secondary">Cancel</a>
+      <div class="flex flex-col sm:flex-row gap-2 pt-2">
+        <button type="submit"
+                class="w-full sm:w-auto min-h-[44px] px-6 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+          Save Shelter
+        </button>
+        <a href="/camps"
+           class="w-full sm:w-auto inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">
+          Cancel
+        </a>
       </div>
     </form>
 
   {% else %}
-    {# View existing camp details #}
-    <div class="page-header">
-      <h2>{{ camp.name }}</h2>
-      <a href="/camps" class="btn btn-secondary">Back to Camps</a>
+    {# ── Camp Detail View ───────────────────────────────────────────────── #}
+    {% set is_open = (camp.status in ('active', 'open')) %}
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">#{{ camp.camp_id }}</span>
+          <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">{{ camp.district }}</span>
+          <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold {% if is_open %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+            {% if is_open %}Open{% else %}Closed{% endif %}
+          </span>
+        </div>
+        <h1 class="text-xl sm:text-2xl font-bold text-slate-900 mt-1">{{ camp.name }}</h1>
+      </div>
+
+      <div class="flex flex-wrap gap-2">
+        <a href="/camps/{{ camp.camp_id }}/update"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+          Update / 8-Q
+        </a>
+        <a href="/camps/{{ camp.camp_id }}/allocations"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800 text-sm font-semibold transition">
+          Supplies Coming
+        </a>
+        <a href="/camps"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">
+          Back to Camps
+        </a>
+      </div>
     </div>
 
-    <div class="camp-details">
-      <h3>Camp Information</h3>
-      <table class="table camp-detail-table">
-        <tbody>
-          <tr><th>Camp ID</th><td>{{ camp.camp_id }}</td></tr>
-          <tr><th>District</th><td>{{ camp.district }}</td></tr>
-          <tr><th>Address</th><td>{{ camp.address or '—' }}</td></tr>
-          <tr><th>Coordinates</th><td>{{ camp.latitude }}, {{ camp.longitude }}</td></tr>
-          <tr><th>Status</th>
-            <td>
-              {% if camp.status == 'active' %}
-                <span class="badge badge-active">Active</span>
-              {% else %}
-                <span class="badge badge-closed">Closed</span>
-              {% endif %}
-            </td>
-          </tr>
-          <tr><th>Capacity</th><td>{{ camp.capacity if camp.capacity is not none else '—' }}</td></tr>
-          <tr><th>Current Occupancy</th><td>{{ camp.occupancy }}</td></tr>
-          <tr><th>Vulnerable Counts</th>
-            <td>
-              Children: {{ camp.children_count }} |
-              Elderly: {{ camp.elderly_count }} |
-              Pregnant: {{ camp.pregnant_count }} |
-              Disabled: {{ camp.disabled_count }}
-            </td>
-          </tr>
-          <tr><th>Damage Level</th><td>{{ camp.damage_level }} / 5</td></tr>
-          <tr><th>Access Difficulty</th><td>{{ camp.access_difficulty }} / 5</td></tr>
-          <tr><th>Last Supply At</th><td>{{ camp.last_supply_at or 'Never' }}</td></tr>
-          <tr><th>Created At</th><td>{{ camp.created_at }}</td></tr>
-          <tr><th>Updated At</th><td>{{ camp.updated_at }}</td></tr>
-        </tbody>
-      </table>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <section class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+        <h2 class="text-base font-bold text-slate-900 border-b border-slate-100 pb-2">Shelter Metadata</h2>
+        <dl class="space-y-2 text-sm">
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">District</dt><dd class="font-medium text-slate-900 text-right">{{ camp.district }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">LSG / Village</dt><dd class="font-medium text-slate-900 text-right">{{ camp.lsg or '—' }} / {{ camp.village or '—' }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Camp Type</dt><dd class="font-medium text-slate-900 text-right">{{ camp.camp_type or '—' }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Disabled Friendly</dt><dd class="font-medium text-slate-900 text-right">{% if camp.disabled_friendly %}Yes{% elif camp.disabled_friendly is false %}No{% else %}—{% endif %}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Address</dt><dd class="font-medium text-slate-900 text-right">{{ camp.address or '—' }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Coordinates</dt><dd class="font-mono text-xs text-slate-800 text-right">{{ camp.latitude }}, {{ camp.longitude }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Capacity</dt><dd class="font-semibold text-slate-900 text-right">{{ camp.capacity if camp.capacity is not none else '—' }}</dd></div>
+        </dl>
+      </section>
+
+      <section class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+        <h2 class="text-base font-bold text-slate-900 border-b border-slate-100 pb-2">Operational Snapshot</h2>
+        <dl class="space-y-2 text-sm">
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Current Occupancy</dt><dd class="font-bold text-slate-900">{{ camp.occupancy }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Children</dt><dd class="font-medium text-slate-900">{{ camp.children_count }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Elderly</dt><dd class="font-medium text-slate-900">{{ camp.elderly_count }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Pregnant</dt><dd class="font-medium text-slate-900">{{ camp.pregnant_count }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Persons with Disabilities</dt><dd class="font-medium text-slate-900">{{ camp.disabled_count }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Damage Level</dt><dd class="font-semibold text-slate-900">{{ camp.damage_level }} / 5</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Access Difficulty</dt><dd class="font-semibold text-slate-900">{{ camp.access_difficulty }} / 5</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Damage Override</dt><dd class="font-medium text-slate-900">{{ 'Active (Admin)' if camp.damage_override else 'Auto' }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Last Supply At</dt><dd class="text-slate-700 text-right">{{ camp.last_supply_at or 'Never' }}</dd></div>
+          <div class="flex justify-between gap-4"><dt class="text-slate-500">Updated At</dt><dd class="text-slate-700 text-right">{{ camp.updated_at }}</dd></div>
+        </dl>
+      </section>
     </div>
   {% endif %}
 </div>

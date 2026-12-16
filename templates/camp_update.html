@@ -1,21 +1,62 @@
 {% extends "base.html" %}
 
+{% block title %}Update &amp; 8-Q Assessment — {{ camp.name }}{% endblock %}
+
 {% block content %}
-<div class="camp-form-container">
-  <div class="page-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
-    <div>
-      <h2 style="margin: 0 0 0.25rem 0;">Update Camp: {{ camp.name }}</h2>
-      <span class="badge badge-district">{{ camp.district }}</span>
+{% set is_open = (camp.status in ('active', 'open')) %}
+{% set checklist_data = camp.opening_checklist_json if camp.opening_checklist_json is mapping else {} %}
+{% set assessment_doc = camp.damage_assessment_json if camp.damage_assessment_json is mapping else {} %}
+{% set saved_answers = assessment_doc.get('answers', {}) if assessment_doc is mapping else {} %}
+{% set saved_scores = assessment_doc.get('scores', {}) if assessment_doc is mapping else {} %}
+
+<div class="space-y-5">
+  {# ── Header Strip ──────────────────────────────────────────────────────── #}
+  <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-center gap-2 text-xs font-semibold">
+        <span class="px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700">Camp #{{ camp.camp_id }}</span>
+        <span class="px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-800">{{ camp.district }}</span>
+        <span class="px-2.5 py-0.5 rounded-full {% if is_open %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+          {% if is_open %}Open{% else %}Closed{% endif %}
+        </span>
+        <span class="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700">
+          Capacity: {{ camp.capacity if camp.capacity is not none else '—' }}
+        </span>
+        {% if assigned_hub %}
+          <span class="px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800">
+            Assigned Hub: #{{ assigned_hub.hub_id }} ({{ assigned_hub.hub_name }})
+          </span>
+        {% else %}
+          <span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+            Hub: Unassigned
+          </span>
+        {% endif %}
+        {% if camp.inactive_flagged %}
+          <span class="px-2.5 py-0.5 rounded-full bg-red-100 text-red-800">
+            Inactive &ge; 2 Days Flagged
+          </span>
+        {% endif %}
+      </div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">{{ camp.name }}</h1>
     </div>
-    <a href="/camps/{{ camp.camp_id }}/allocations" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-weight: 600; padding: 0.45rem 0.9rem; border-radius: 6px; text-decoration: none; font-size: 0.9rem;">
-      &larr; View Incoming Supplies
-    </a>
+
+    <div class="flex flex-wrap gap-2">
+      <a href="/camps/{{ camp.camp_id }}/allocations"
+         class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sm font-semibold text-sky-800 transition">
+        Incoming Supplies
+      </a>
+      <a href="/camps"
+         class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700 transition">
+        Back to Camps
+      </a>
+    </div>
   </div>
 
+  {# ── Server Errors & Dynamic Fetch Feedback ────────────────────────────── #}
   {% if errors %}
-    <div class="error-box">
-      <strong>Please correct the following:</strong>
-      <ul>
+    <div class="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900 space-y-1" role="alert">
+      <div class="font-bold">Please correct the following:</div>
+      <ul class="list-disc pl-5 space-y-0.5">
         {% for error in errors %}
           <li>{{ error }}</li>
         {% endfor %}
@@ -23,138 +64,730 @@
     </div>
   {% endif %}
 
-  <form action="/camps/{{ camp.camp_id }}/update" method="post" class="camp-form">
-    {# Admin-only fields: only shown and editable when logged in as admin #}
-    {% if user and user.role == 'admin' %}
-      <fieldset class="admin-fields">
-        <legend>Administrative Details (Admin Only)</legend>
-        
-        <div class="form-group">
-          <label for="name">Camp Name *</label>
-          <input type="text" id="name" name="name" value="{{ camp.name or '' }}" required>
-          <span class="help-text">Official name of the relief camp or shelter center.</span>
-        </div>
+  <div id="camp-update-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
 
-        <div class="form-group">
-          <label for="district">District *</label>
-          <input type="text" id="district" name="district" value="{{ camp.district or '' }}" required list="district-options">
-          <datalist id="district-options">
-            <option value="Alappuzha">
-            <option value="Ernakulam">
-            <option value="Idukki">
-            <option value="Kannur">
-            <option value="Kasaragod">
-            <option value="Kollam">
-            <option value="Kottayam">
-            <option value="Kozhikode">
-            <option value="Malappuram">
-            <option value="Palakkad">
-            <option value="Pathanamthitta">
-            <option value="Thiruvananthapuram">
-            <option value="Thrissur">
-            <option value="Wayanad">
-          </datalist>
-          <span class="help-text">Administrative district in Kerala where the camp is situated.</span>
-        </div>
+  {# ── Two Page Tabs ─────────────────────────────────────────────────────── #}
+  <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist" aria-label="Camp update tabs">
+    <button type="button"
+            id="tab-btn-daily"
+            data-tab-target="daily"
+            role="tab"
+            aria-selected="true"
+            aria-controls="tab-panel-daily"
+            class="camp-tab-btn inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-sky-600 text-white shadow-sm">
+      Daily Headcount &amp; Needs
+    </button>
+    <button type="button"
+            id="tab-btn-assessment"
+            data-tab-target="assessment"
+            role="tab"
+            aria-selected="false"
+            aria-controls="tab-panel-assessment"
+            class="camp-tab-btn inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50">
+      Opening Checklist &amp; 8-Q Assessment
+    </button>
+  </div>
 
-        <div class="form-group">
-          <label for="address">Address</label>
-          <textarea id="address" name="address" rows="3">{{ camp.address or '' }}</textarea>
-          <span class="help-text">Full physical location, village, or nearest landmark.</span>
-        </div>
-
-        <div class="form-group">
-          <label for="latitude">Latitude *</label>
-          <input type="number" step="any" id="latitude" name="latitude" value="{{ camp.latitude or '' }}" required>
-          <span class="help-text">GPS latitude in decimal degrees (-90.0 to 90.0; e.g. 9.981600).</span>
-        </div>
-
-        <div class="form-group">
-          <label for="longitude">Longitude *</label>
-          <input type="number" step="any" id="longitude" name="longitude" value="{{ camp.longitude or '' }}" required>
-          <span class="help-text">GPS longitude in decimal degrees (-180.0 to 180.0; e.g. 76.299900).</span>
-        </div>
-
-        <div class="form-group">
-          <label for="capacity">Capacity</label>
-          <input type="number" min="0" step="1" id="capacity" name="capacity" value="{{ camp.capacity if camp.capacity is not none else '' }}">
-          <span class="help-text">Maximum persons the camp can safely house (leave empty or ≥ 0).</span>
-        </div>
-
-        <div class="form-group">
-          <label for="status">Status *</label>
-          <select id="status" name="status">
-            <option value="active" {% if camp.status == 'active' %}selected{% endif %}>Active</option>
-            <option value="closed" {% if camp.status == 'closed' %}selected{% endif %}>Closed</option>
-          </select>
-          <span class="help-text">Active camps can submit requests and receive supply allocations.</span>
-        </div>
-      </fieldset>
-    {% endif %}
-
-    {# Camp Officer operational fields (editable by officer and admin) #}
-    <fieldset class="operational-fields">
-      <legend>Occupancy and Camp Conditions</legend>
-
-      <div class="form-group">
-        <label for="occupancy">Occupancy *</label>
-        <input type="number" min="0" step="1" id="occupancy" name="occupancy" value="{{ camp.occupancy if camp.occupancy is not none else 0 }}" required>
-        <span class="help-text">how many people are staying in the camp today</span>
+  {# ══════════════════════════════════════════════════════════════════════════
+     TAB 1: DAILY HEADCOUNT & NEEDS
+     ══════════════════════════════════════════════════════════════════════════ #}
+  <section id="tab-panel-daily" role="tabpanel" aria-labelledby="tab-btn-daily" class="space-y-5">
+    {# Read-only Condition & Tier Status Cards (Visible to Officer & Admin) #}
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm">
+        <div class="text-xs font-medium text-slate-500">Damage Level</div>
+        <div id="badge-damage-level" class="text-lg font-bold text-slate-900 mt-0.5">{{ camp.damage_level }} / 5</div>
       </div>
-
-      <div class="form-group">
-        <label for="children_count">Children Count</label>
-        <input type="number" min="0" step="1" id="children_count" name="children_count" value="{{ camp.children_count if camp.children_count is not none else 0 }}">
-        <span class="help-text">how many people in that group (a person may be in more than one group)</span>
+      <div class="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm">
+        <div class="text-xs font-medium text-slate-500">Access Difficulty</div>
+        <div id="badge-access-difficulty" class="text-lg font-bold text-slate-900 mt-0.5">{{ camp.access_difficulty }} / 5</div>
       </div>
-
-      <div class="form-group">
-        <label for="elderly_count">Elderly Count</label>
-        <input type="number" min="0" step="1" id="elderly_count" name="elderly_count" value="{{ camp.elderly_count if camp.elderly_count is not none else 0 }}">
-        <span class="help-text">how many people in that group (a person may be in more than one group)</span>
+      <div class="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm">
+        <div class="text-xs font-medium text-slate-500">8-Q Assessment Tier</div>
+        <div id="badge-tier" class="text-lg font-bold text-slate-900 mt-0.5">{{ saved_scores.get('tier', 'Not assessed') }}</div>
       </div>
-
-      <div class="form-group">
-        <label for="pregnant_count">Pregnant Women Count</label>
-        <input type="number" min="0" step="1" id="pregnant_count" name="pregnant_count" value="{{ camp.pregnant_count if camp.pregnant_count is not none else 0 }}">
-        <span class="help-text">how many people in that group (a person may be in more than one group)</span>
+      <div class="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm">
+        <div class="text-xs font-medium text-slate-500">Tier Source</div>
+        <div id="badge-override" class="text-sm font-bold mt-1">
+          {% if camp.damage_override %}
+            <span class="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900">Admin Override Active</span>
+          {% else %}
+            <span class="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">Auto (8-Q Engine)</span>
+          {% endif %}
+        </div>
       </div>
-
-      <div class="form-group">
-        <label for="disabled_count">Persons with Disabilities Count</label>
-        <input type="number" min="0" step="1" id="disabled_count" name="disabled_count" value="{{ camp.disabled_count if camp.disabled_count is not none else 0 }}">
-        <span class="help-text">how many people in that group (a person may be in more than one group)</span>
-      </div>
-
-      <div class="form-group">
-        <label for="damage_level">Damage Level (1 to 5) *</label>
-        <select id="damage_level" name="damage_level">
-          <option value="1" {% if camp.damage_level == 1 %}selected{% endif %}>1 - Little or no damage</option>
-          <option value="2" {% if camp.damage_level == 2 %}selected{% endif %}>2 - Minor damage</option>
-          <option value="3" {% if camp.damage_level == 3 %}selected{% endif %}>3 - Moderate damage</option>
-          <option value="4" {% if camp.damage_level == 4 %}selected{% endif %}>4 - Major damage</option>
-          <option value="5" {% if camp.damage_level == 5 %}selected{% endif %}>5 - Severe damage</option>
-        </select>
-        <span class="help-text">1 = little damage, 5 = severe damage</span>
-      </div>
-
-      <div class="form-group">
-        <label for="access_difficulty">Access Difficulty (1 to 5) *</label>
-        <select id="access_difficulty" name="access_difficulty">
-          <option value="1" {% if camp.access_difficulty == 1 %}selected{% endif %}>1 - Easy road access</option>
-          <option value="2" {% if camp.access_difficulty == 2 %}selected{% endif %}>2 - Minor road blockages</option>
-          <option value="3" {% if camp.access_difficulty == 3 %}selected{% endif %}>3 - Partial inundation / heavy vehicles only</option>
-          <option value="4" {% if camp.access_difficulty == 4 %}selected{% endif %}>4 - Highly restricted access</option>
-          <option value="5" {% if camp.access_difficulty == 5 %}selected{% endif %}>5 - Flooded roads or boat only</option>
-        </select>
-        <span class="help-text">1 = easy to reach by road, 5 = very hard to reach (for example flooded roads or boat only)</span>
-      </div>
-    </fieldset>
-
-    <div class="form-actions">
-      <button type="submit" class="btn btn-primary">Save Changes</button>
-      <a href="/camps" class="btn btn-secondary">Cancel</a>
     </div>
-  </form>
+
+    <form id="daily-update-form" action="/camps/{{ camp.camp_id }}/update" method="post"
+          class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-5">
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Daily Headcount Snapshot</h2>
+        <p class="text-xs text-slate-600 mt-0.5">
+          Update today's resident occupancy and vulnerable group counts. A person may belong to more than one vulnerable group, but each group count cannot exceed total occupancy.
+        </p>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div>
+          <label for="occupancy" class="block text-sm font-semibold text-slate-800 mb-1">Total Occupancy *</label>
+          <input type="number" min="0" step="1"
+                 {% if camp.capacity is not none and camp.capacity > 0 %}max="{{ camp.capacity }}"{% endif %}
+                 id="occupancy" name="occupancy"
+                 value="{{ camp.occupancy if camp.occupancy is not none else 0 }}" required
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          <span class="text-xs text-slate-500 mt-1 block">
+            {% if camp.capacity is not none and camp.capacity > 0 %}Max capacity: {{ camp.capacity }}{% else %}Current residents in camp{% endif %}
+          </span>
+        </div>
+
+        <div>
+          <label for="children_count" class="block text-sm font-semibold text-slate-800 mb-1">Children</label>
+          <input type="number" min="0" step="1" id="children_count" name="children_count"
+                 value="{{ camp.children_count if camp.children_count is not none else 0 }}"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div>
+          <label for="elderly_count" class="block text-sm font-semibold text-slate-800 mb-1">Elderly</label>
+          <input type="number" min="0" step="1" id="elderly_count" name="elderly_count"
+                 value="{{ camp.elderly_count if camp.elderly_count is not none else 0 }}"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div>
+          <label for="pregnant_count" class="block text-sm font-semibold text-slate-800 mb-1">Pregnant / Lactating</label>
+          <input type="number" min="0" step="1" id="pregnant_count" name="pregnant_count"
+                 value="{{ camp.pregnant_count if camp.pregnant_count is not none else 0 }}"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+
+        <div>
+          <label for="disabled_count" class="block text-sm font-semibold text-slate-800 mb-1">Persons with Disabilities</label>
+          <input type="number" min="0" step="1" id="disabled_count" name="disabled_count"
+                 value="{{ camp.disabled_count if camp.disabled_count is not none else 0 }}"
+                 class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+        </div>
+      </div>
+
+      {% if user and user.role == 'admin' %}
+        {# Admin-Only Override Tier & Master Details Accordion #}
+        <details class="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 space-y-4">
+          <summary class="cursor-pointer text-sm font-bold text-amber-950 select-none">
+            Override Tier &amp; Admin Details (Admin Only)
+          </summary>
+
+          <div class="pt-3 space-y-4">
+            <label class="flex items-start gap-3 p-3 rounded-xl border border-amber-200 bg-white cursor-pointer">
+              <input type="checkbox" id="damage_override" name="damage_override" value="true"
+                     {% if camp.damage_override %}checked{% endif %}
+                     class="mt-1 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">
+              <span class="text-sm">
+                <span class="font-semibold text-slate-900 block">Enable Manual Damage Override (`damage_override`)</span>
+                <span class="text-xs text-slate-600">When checked, manual Damage Level below is preserved even if an officer submits 8-Q answers.</span>
+              </span>
+            </label>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label for="damage_level" class="block text-xs font-semibold text-slate-700 mb-1">Manual Damage Level (1 to 5)</label>
+                <select id="damage_level" name="damage_level"
+                        class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+                  <option value="1" {% if camp.damage_level == 1 %}selected{% endif %}>1 - Minimal</option>
+                  <option value="2" {% if camp.damage_level == 2 %}selected{% endif %}>2 - Minor</option>
+                  <option value="3" {% if camp.damage_level == 3 %}selected{% endif %}>3 - Moderate</option>
+                  <option value="4" {% if camp.damage_level == 4 %}selected{% endif %}>4 - Major</option>
+                  <option value="5" {% if camp.damage_level == 5 %}selected{% endif %}>5 - Severe</option>
+                </select>
+              </div>
+              <div>
+                <label for="access_difficulty" class="block text-xs font-semibold text-slate-700 mb-1">Manual Access Difficulty (1 to 5)</label>
+                <select id="access_difficulty" name="access_difficulty"
+                        class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+                  <option value="1" {% if camp.access_difficulty == 1 %}selected{% endif %}>1 - Easy road access</option>
+                  <option value="2" {% if camp.access_difficulty == 2 %}selected{% endif %}>2 - Minor disruption</option>
+                  <option value="3" {% if camp.access_difficulty == 3 %}selected{% endif %}>3 - Moderate difficulty</option>
+                  <option value="4" {% if camp.access_difficulty == 4 %}selected{% endif %}>4 - Severe disruption</option>
+                  <option value="5" {% if camp.access_difficulty == 5 %}selected{% endif %}>5 - Cut off / boat only</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="border-t border-amber-200/80 pt-3 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label for="name" class="block text-xs font-semibold text-slate-700 mb-1">Camp Name</label>
+                <input type="text" id="name" name="name" value="{{ camp.name or '' }}"
+                       class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+              </div>
+              <div>
+                <label for="district" class="block text-xs font-semibold text-slate-700 mb-1">District</label>
+                <select id="district" name="district"
+                        class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+                  {% for dist in districts | default([]) %}
+                    <option value="{{ dist }}" {% if camp.district and camp.district | lower == dist | lower %}selected{% endif %}>{{ dist }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div>
+                <label for="latitude" class="block text-xs font-semibold text-slate-700 mb-1">Latitude</label>
+                <input type="number" step="any" id="latitude" name="latitude" value="{{ camp.latitude or '' }}"
+                       class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+              </div>
+              <div>
+                <label for="longitude" class="block text-xs font-semibold text-slate-700 mb-1">Longitude</label>
+                <input type="number" step="any" id="longitude" name="longitude" value="{{ camp.longitude or '' }}"
+                       class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+              </div>
+              <div>
+                <label for="capacity" class="block text-xs font-semibold text-slate-700 mb-1">Capacity</label>
+                <input type="number" min="0" step="1" id="capacity" name="capacity" value="{{ camp.capacity if camp.capacity is not none else '' }}"
+                       class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+              </div>
+              <div>
+                <label for="status" class="block text-xs font-semibold text-slate-700 mb-1">Disaster Status</label>
+                <select id="status" name="status"
+                        class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+                  <option value="active" {% if camp.status in ('active', 'open') %}selected{% endif %}>Open</option>
+                  <option value="closed" {% if camp.status == 'closed' %}selected{% endif %}>Closed</option>
+                </select>
+              </div>
+              <div class="sm:col-span-2">
+                <label for="address" class="block text-xs font-semibold text-slate-700 mb-1">Address</label>
+                <textarea id="address" name="address" rows="2"
+                          class="w-full p-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">{{ camp.address or '' }}</textarea>
+              </div>
+            </div>
+          </div>
+        </details>
+      {% endif %}
+
+      <div class="flex flex-col sm:flex-row gap-2 pt-2">
+        <button type="submit" id="save-daily-btn"
+                class="w-full sm:w-auto min-h-[44px] px-6 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+          Save Daily Update
+        </button>
+        <a href="/requests/new"
+           class="w-full sm:w-auto inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold transition">
+          Create Requisition &rarr;
+        </a>
+      </div>
+    </form>
+  </section>
+
+  {# ══════════════════════════════════════════════════════════════════════════
+     TAB 2: OPENING CHECKLIST, 8-Q ASSESSMENT & ROAD-BLOCK TOGGLE
+     ══════════════════════════════════════════════════════════════════════════ #}
+  <section id="tab-panel-assessment" role="tabpanel" aria-labelledby="tab-btn-assessment" class="hidden space-y-5">
+    <form id="assessment-setup-form" class="space-y-5">
+      {# 1. Opening Facilities Checklist #}
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-3">
+        <div>
+          <h2 class="text-base font-bold text-slate-900">Opening Facilities Checklist</h2>
+          <p class="text-xs text-slate-600 mt-0.5">Confirm basic shelter readiness items available on site.</p>
+        </div>
+
+        {% set checklist_items = [
+          ('water_available', 'Drinking Water Available'),
+          ('power_working', 'Power / Generator Working'),
+          ('toilets_functional', 'Separate Toilets Functional'),
+          ('medical_kit_present', 'Basic Medical Kit Present'),
+          ('kitchen_ready', 'Kitchen / Cooking Setup Ready')
+        ] %}
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {% for cl_key, cl_label in checklist_items %}
+            <label class="flex items-center gap-3 min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50/70 hover:bg-slate-100/70 cursor-pointer">
+              <input type="checkbox" name="checklist_{{ cl_key }}" data-checklist-key="{{ cl_key }}"
+                     {% if checklist_data.get(cl_key) %}checked{% endif %}
+                     class="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">
+              <span class="text-sm font-medium text-slate-800">{{ cl_label }}</span>
+            </label>
+          {% endfor %}
+        </div>
+      </div>
+
+      {# 2. Live Score & Tier Calculator Card #}
+      <div class="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <div class="text-xs font-semibold uppercase tracking-wide text-slate-300">Live 8-Question Assessment Score</div>
+            <div class="flex items-baseline gap-3 mt-1">
+              <span class="text-2xl font-extrabold"><span id="score-total">{{ saved_scores.get('total', 0) }}</span> / 16</span>
+              <span id="live-tier-badge" class="px-3 py-0.5 rounded-full text-xs font-bold bg-slate-700 text-slate-100">
+                {{ saved_scores.get('tier', 'Incomplete') }}
+              </span>
+            </div>
+          </div>
+          <div class="flex flex-wrap gap-3 text-xs">
+            <div class="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
+              <span class="text-slate-400 block">Part A (Human Impact)</span>
+              <span class="font-bold text-sm"><span id="score-part-a">{{ saved_scores.get('part_a', 0) }}</span> / 8</span>
+            </div>
+            <div class="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
+              <span class="text-slate-400 block">Part B (Infrastructure)</span>
+              <span class="font-bold text-sm"><span id="score-part-b">{{ saved_scores.get('part_b', 0) }}</span> / 8</span>
+            </div>
+            <div class="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
+              <span class="text-slate-400 block">Computed Levels</span>
+              <span class="font-bold text-sm">Dmg <span id="live-damage-level">{{ camp.damage_level }}</span>/5 &middot; Acc <span id="live-access-difficulty">{{ camp.access_difficulty }}</span>/5</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="text-xs text-slate-300 flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800">
+          <span class="font-semibold text-slate-200">Engine Tier Cut-offs:</span>
+          {% set prev = namespace(val=0) %}
+          {% for upper, label in tier_thresholds %}
+            <span class="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700">{{ label }}: {{ prev.val }}–{{ upper }}</span>
+            {% set prev.val = upper + 1 %}
+          {% endfor %}
+          {% if camp.damage_override %}
+            <span class="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-200 border border-amber-400/30">
+              Admin override active — manual Damage Level ({{ camp.damage_level }}/5) will be preserved
+            </span>
+          {% endif %}
+        </div>
+      </div>
+
+      {# 3. Part A — Human Impact (from assessment_engine.PART_A_QUESTIONS) #}
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+        <div class="border-b border-slate-100 pb-2">
+          <h2 class="text-base font-bold text-slate-900">Part A — Human Impact (0–8 pts)</h2>
+          <p class="text-xs text-slate-600 mt-0.5">Answer all 4 factual questions based on direct camp observation.</p>
+        </div>
+
+        <div class="space-y-4">
+          {% for q_key, q in part_a_questions.items() %}
+            <fieldset class="border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+              <legend class="text-sm font-semibold text-slate-900 px-1">{{ q_key | upper }}. {{ q.prompt }}</legend>
+              <div class="grid grid-cols-1 sm:grid-cols-{{ q.options | length }} gap-2">
+                {% for pts, opt_label in q.options.items() %}
+                  <label class="flex items-start gap-2.5 min-h-[44px] p-2.5 rounded-xl border border-slate-200 hover:bg-sky-50/50 cursor-pointer">
+                    <input type="radio" name="{{ q_key }}" value="{{ pts }}" data-part="a" required
+                           {% if saved_answers.get(q_key) is not none and (saved_answers.get(q_key) | int) == pts %}checked{% endif %}
+                           class="mt-0.5 h-4 w-4 text-sky-600 border-slate-300 focus:ring-sky-500">
+                    <span class="text-xs sm:text-sm text-slate-800">
+                      <span class="font-bold text-slate-900">[{{ pts }} pt{{ '' if pts == 1 else 's' }}]</span> {{ opt_label }}
+                    </span>
+                  </label>
+                {% endfor %}
+              </div>
+            </fieldset>
+          {% endfor %}
+        </div>
+      </div>
+
+      {# 4. Part B — Infrastructure & Access (from assessment_engine.PART_B_QUESTIONS) #}
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+        <div class="border-b border-slate-100 pb-2">
+          <h2 class="text-base font-bold text-slate-900">Part B — Infrastructure &amp; Road Access (0–8 pts)</h2>
+          <p class="text-xs text-slate-600 mt-0.5">Answer all 4 factual questions covering access, power, water, and building condition.</p>
+        </div>
+
+        <div class="space-y-4">
+          {% for q_key, q in part_b_questions.items() %}
+            <fieldset class="border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+              <legend class="text-sm font-semibold text-slate-900 px-1">{{ q_key | upper }}. {{ q.prompt }}</legend>
+              <div class="grid grid-cols-1 sm:grid-cols-{{ q.options | length }} gap-2">
+                {% for pts, opt_label in q.options.items() %}
+                  <label class="flex items-start gap-2.5 min-h-[44px] p-2.5 rounded-xl border border-slate-200 hover:bg-sky-50/50 cursor-pointer">
+                    <input type="radio" name="{{ q_key }}" value="{{ pts }}" data-part="b" required
+                           {% if saved_answers.get(q_key) is not none and (saved_answers.get(q_key) | int) == pts %}checked{% endif %}
+                           class="mt-0.5 h-4 w-4 text-sky-600 border-slate-300 focus:ring-sky-500">
+                    <span class="text-xs sm:text-sm text-slate-800">
+                      <span class="font-bold text-slate-900">[{{ pts }} pt{{ '' if pts == 1 else 's' }}]</span> {{ opt_label }}
+                    </span>
+                  </label>
+                {% endfor %}
+              </div>
+            </fieldset>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="flex flex-col sm:flex-row gap-2">
+        <button type="submit" id="save-assessment-btn"
+                class="w-full sm:w-auto min-h-[44px] px-6 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+          Submit Opening Assessment
+        </button>
+      </div>
+    </form>
+
+    {# 5. Hub Reachability / Flood Road-Block Toggle #}
+    <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Hub Route Reachability Guard</h2>
+        <p class="text-xs text-slate-600 mt-0.5">
+          Flag a hub-to-camp road route as temporarily unreachable (e.g. flooded bridge or landslide) so allocation skips that pair without blocking other camps.
+        </p>
+      </div>
+
+      <div id="road-block-feedback" class="hidden rounded-xl border px-3.5 py-2.5 text-sm font-medium" role="alert"></div>
+
+      {% if active_blocks %}
+        <div class="space-y-2">
+          <div class="text-xs font-semibold uppercase tracking-wide text-red-700">Active Road Blocks for This Camp</div>
+          {% for blk in active_blocks %}
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3">
+              <div class="text-sm">
+                <div class="font-bold text-red-950">Hub #{{ blk.hub_id }} — {{ blk.hub_name }}</div>
+                <div class="text-xs text-red-800">Reason: {{ blk.reason or 'Not specified' }}</div>
+              </div>
+              <button type="button"
+                      data-hub-id="{{ blk.hub_id }}"
+                      class="unblock-hub-btn min-h-[44px] px-4 rounded-xl border border-red-300 bg-white hover:bg-red-100 text-red-900 text-xs font-semibold transition shrink-0">
+                Clear Road Block
+              </button>
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+
+      {% if active_hubs %}
+        <form id="block-hub-form" class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <div>
+            <label for="block-hub-id" class="block text-xs font-semibold text-slate-700 mb-1">Active Hub</label>
+            <select id="block-hub-id" name="hub_id" required
+                    class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+              {% for hub in active_hubs %}
+                <option value="{{ hub.hub_id }}" {% if assigned_hub and assigned_hub.hub_id == hub.hub_id %}selected{% endif %}>
+                  Hub #{{ hub.hub_id }} — {{ hub.hub_name }} ({{ hub.hub_district }})
+                </option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="block-reason" class="block text-xs font-semibold text-slate-700 mb-1">Road Block Reason (Optional)</label>
+            <input type="text" id="block-reason" name="reason" placeholder="e.g. Bridge submerged / landslide"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+          </div>
+          <div>
+            <button type="submit" id="block-hub-btn"
+                    class="w-full min-h-[44px] px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold transition">
+              Flag Hub Route Unreachable
+            </button>
+          </div>
+        </form>
+      {% else %}
+        <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+          No active disaster hubs are currently registered to block or unblock.
+        </div>
+      {% endif %}
+    </div>
+  </section>
 </div>
+
+{# Engine source-of-truth config passed from engines/assessment_engine.py #}
+<script type="application/json" id="assessment-engine-config">
+{{ {
+  "tier_thresholds": tier_thresholds,
+  "damage_level_map": damage_level_map,
+  "access_difficulty_map": access_difficulty_map,
+  "part_a_keys": part_a_keys | default(part_a_questions.keys() | list),
+  "part_b_keys": part_b_keys | default(part_b_questions.keys() | list)
+} | tojson }}
+</script>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const campId = {{ camp.camp_id | tojson }};
+    const isAdmin = {{ (user and user.role == 'admin') | tojson }};
+    const engineCfg = JSON.parse(document.getElementById("assessment-engine-config").textContent);
+
+    const feedback = document.getElementById("camp-update-feedback");
+    const roadFeedback = document.getElementById("road-block-feedback");
+
+    function showBanner(el, message, isError) {
+      if (!el) return;
+      el.textContent = message;
+      el.className = "rounded-2xl border px-4 py-3 text-sm font-medium " + (
+        isError
+          ? "border-red-200 bg-red-50 text-red-900"
+          : "border-emerald-200 bg-emerald-50 text-emerald-900"
+      );
+      el.classList.remove("hidden");
+    }
+
+    // ── Tab switching ───────────────────────────────────────────────────────
+    const tabButtons = document.querySelectorAll(".camp-tab-btn");
+    const panels = {
+      daily: document.getElementById("tab-panel-daily"),
+      assessment: document.getElementById("tab-panel-assessment")
+    };
+
+    function activateTab(tabKey) {
+      tabButtons.forEach(function (btn) {
+        const active = btn.getAttribute("data-tab-target") === tabKey;
+        btn.setAttribute("aria-selected", String(active));
+        btn.className = "camp-tab-btn inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition " + (
+          active
+            ? "bg-sky-600 text-white shadow-sm"
+            : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+        );
+      });
+      Object.keys(panels).forEach(function (key) {
+        if (panels[key]) {
+          panels[key].classList.toggle("hidden", key !== tabKey);
+        }
+      });
+    }
+
+    tabButtons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        activateTab(btn.getAttribute("data-tab-target"));
+      });
+    });
+
+    // ── Live 8-Q Score & Tier Calculator (using engine constants) ───────────
+    function lookupThreshold(value, pairs, fallback) {
+      for (let i = 0; i < pairs.length; i += 1) {
+        if (value <= pairs[i][0]) {
+          return pairs[i][1];
+        }
+      }
+      return fallback;
+    }
+
+    function updateLiveAssessmentPreview() {
+      let partA = 0;
+      let partB = 0;
+      let answered = 0;
+      const totalQuestions = engineCfg.part_a_keys.length + engineCfg.part_b_keys.length;
+
+      engineCfg.part_a_keys.forEach(function (qKey) {
+        const checked = document.querySelector('input[name="' + qKey + '"]:checked');
+        if (checked) {
+          partA += parseInt(checked.value, 10);
+          answered += 1;
+        }
+      });
+      engineCfg.part_b_keys.forEach(function (qKey) {
+        const checked = document.querySelector('input[name="' + qKey + '"]:checked');
+        if (checked) {
+          partB += parseInt(checked.value, 10);
+          answered += 1;
+        }
+      });
+
+      const total = partA + partB;
+      const tier = lookupThreshold(total, engineCfg.tier_thresholds, engineCfg.tier_thresholds[engineCfg.tier_thresholds.length - 1][1]);
+      const dmg = lookupThreshold(total, engineCfg.damage_level_map, 5);
+      const acc = lookupThreshold(partB, engineCfg.access_difficulty_map, 5);
+
+      document.getElementById("score-part-a").textContent = String(partA);
+      document.getElementById("score-part-b").textContent = String(partB);
+      document.getElementById("score-total").textContent = String(total);
+      document.getElementById("live-damage-level").textContent = String(dmg);
+      document.getElementById("live-access-difficulty").textContent = String(acc);
+
+      const tierBadge = document.getElementById("live-tier-badge");
+      if (answered === totalQuestions) {
+        tierBadge.textContent = tier;
+      } else {
+        tierBadge.textContent = tier + " (" + answered + "/" + totalQuestions + " answered)";
+      }
+
+      if (tier === "Severe") {
+        tierBadge.className = "px-3 py-0.5 rounded-full text-xs font-bold bg-red-500 text-white";
+      } else if (tier === "Moderate") {
+        tierBadge.className = "px-3 py-0.5 rounded-full text-xs font-bold bg-amber-400 text-slate-950";
+      } else {
+        tierBadge.className = "px-3 py-0.5 rounded-full text-xs font-bold bg-emerald-500 text-white";
+      }
+    }
+
+    document.querySelectorAll('#assessment-setup-form input[type="radio"]').forEach(function (radio) {
+      radio.addEventListener("change", updateLiveAssessmentPreview);
+    });
+    updateLiveAssessmentPreview();
+
+    // ── Tab 1: Daily Update Submit (fetch JSON) ─────────────────────────────
+    const dailyForm = document.getElementById("daily-update-form");
+    const dailyBtn = document.getElementById("save-daily-btn");
+    if (dailyForm) {
+      dailyForm.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        const payload = {
+          occupancy: parseInt(document.getElementById("occupancy").value || "0", 10),
+          children_count: parseInt(document.getElementById("children_count").value || "0", 10),
+          elderly_count: parseInt(document.getElementById("elderly_count").value || "0", 10),
+          pregnant_count: parseInt(document.getElementById("pregnant_count").value || "0", 10),
+          disabled_count: parseInt(document.getElementById("disabled_count").value || "0", 10)
+        };
+
+        if (isAdmin) {
+          const ovrEl = document.getElementById("damage_override");
+          const dmgEl = document.getElementById("damage_level");
+          const accEl = document.getElementById("access_difficulty");
+          const nameEl = document.getElementById("name");
+          const distEl = document.getElementById("district");
+          const latEl = document.getElementById("latitude");
+          const lonEl = document.getElementById("longitude");
+          const capEl = document.getElementById("capacity");
+          const statusEl = document.getElementById("status");
+          const addrEl = document.getElementById("address");
+
+          if (ovrEl) payload.damage_override = ovrEl.checked;
+          if (dmgEl) payload.damage_level = parseInt(dmgEl.value, 10);
+          if (accEl) payload.access_difficulty = parseInt(accEl.value, 10);
+          if (nameEl) payload.name = nameEl.value;
+          if (distEl) payload.district = distEl.value;
+          if (latEl && latEl.value !== "") payload.latitude = latEl.value;
+          if (lonEl && lonEl.value !== "") payload.longitude = lonEl.value;
+          if (capEl) payload.capacity = capEl.value === "" ? null : parseInt(capEl.value, 10);
+          if (statusEl) payload.status = statusEl.value;
+          if (addrEl) payload.address = addrEl.value;
+        }
+
+        dailyBtn.disabled = true;
+        try {
+          const resp = await fetch("/camps/" + campId + "/update", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            const msg = Array.isArray(data.errors) ? data.errors.join(" ") : (data.detail || "Could not save daily update.");
+            showBanner(feedback, msg, true);
+            dailyBtn.disabled = false;
+            return;
+          }
+          document.getElementById("badge-damage-level").textContent = data.damage_level + " / 5";
+          document.getElementById("badge-access-difficulty").textContent = data.access_difficulty + " / 5";
+          showBanner(feedback, "Daily headcount saved successfully.", false);
+        } catch (_err) {
+          showBanner(feedback, "Network error while saving daily update.", true);
+        } finally {
+          dailyBtn.disabled = false;
+        }
+      });
+    }
+
+    // ── Tab 2: Opening Checklist & 8-Q Submit (fetch JSON to /setup) ────────
+    const setupForm = document.getElementById("assessment-setup-form");
+    const setupBtn = document.getElementById("save-assessment-btn");
+    if (setupForm) {
+      setupForm.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+
+        const checklist = {};
+        setupForm.querySelectorAll("[data-checklist-key]").forEach(function (cb) {
+          checklist[cb.getAttribute("data-checklist-key")] = cb.checked;
+        });
+
+        const payload = {
+          occupancy: parseInt(document.getElementById("occupancy").value || "0", 10),
+          opening_checklist: checklist
+        };
+
+        const allKeys = engineCfg.part_a_keys.concat(engineCfg.part_b_keys);
+        for (let i = 0; i < allKeys.length; i += 1) {
+          const qKey = allKeys[i];
+          const checked = document.querySelector('input[name="' + qKey + '"]:checked');
+          if (!checked) {
+            showBanner(feedback, "Please answer all 8 factual assessment questions before submitting.", true);
+            return;
+          }
+          payload[qKey] = parseInt(checked.value, 10);
+        }
+
+        setupBtn.disabled = true;
+        try {
+          const resp = await fetch("/camps/" + campId + "/setup", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            const msg = Array.isArray(data.errors) ? data.errors.join(" ") : (data.detail || "Could not save opening assessment.");
+            showBanner(feedback, msg, true);
+            setupBtn.disabled = false;
+            return;
+          }
+          document.getElementById("badge-damage-level").textContent = data.damage_level + " / 5";
+          document.getElementById("badge-access-difficulty").textContent = data.access_difficulty + " / 5";
+          if (data.assessment && data.assessment.scores && data.assessment.scores.tier) {
+            document.getElementById("badge-tier").textContent = data.assessment.scores.tier;
+          }
+          showBanner(feedback, "Opening checklist and 8-question assessment saved.", false);
+        } catch (_err) {
+          showBanner(feedback, "Network error while submitting opening assessment.", true);
+        } finally {
+          setupBtn.disabled = false;
+        }
+      });
+    }
+
+    // ── Road-block toggle (POST /block-hub & /unblock-hub) ──────────────────
+    const blockForm = document.getElementById("block-hub-form");
+    if (blockForm) {
+      blockForm.addEventListener("submit", async function (evt) {
+        evt.preventDefault();
+        const hubId = parseInt(document.getElementById("block-hub-id").value, 10);
+        const reason = document.getElementById("block-reason").value.trim();
+        const btn = document.getElementById("block-hub-btn");
+        btn.disabled = true;
+        try {
+          const resp = await fetch("/camps/" + campId + "/block-hub", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify({ hub_id: hubId, reason: reason || null })
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            showBanner(roadFeedback, data.detail || "Could not flag hub route unreachable.", true);
+            btn.disabled = false;
+            return;
+          }
+          window.location.reload();
+        } catch (_err) {
+          showBanner(roadFeedback, "Network error while flagging hub route.", true);
+          btn.disabled = false;
+        }
+      });
+    }
+
+    document.querySelectorAll(".unblock-hub-btn").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const hubId = parseInt(btn.getAttribute("data-hub-id"), 10);
+        btn.disabled = true;
+        try {
+          const resp = await fetch("/camps/" + campId + "/unblock-hub", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json"
+            },
+            body: JSON.stringify({ hub_id: hubId })
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            showBanner(roadFeedback, data.detail || "Could not clear road block.", true);
+            btn.disabled = false;
+            return;
+          }
+          window.location.reload();
+        } catch (_err) {
+          showBanner(roadFeedback, "Network error while clearing road block.", true);
+          btn.disabled = false;
+        }
+      });
+    });
+  })();
+</script>
 {% endblock %}

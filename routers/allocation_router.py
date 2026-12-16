@@ -5,6 +5,7 @@ FastAPI router for Disaster-Scoped Relief Supply Allocation Runs and Dispatch Co
 """
 
 import io
+import math
 from pathlib import Path
 from typing import Optional, Dict, Any
 
@@ -379,16 +380,19 @@ async def list_allocations(
     request: Request,
     camp_id: Optional[int] = Query(None),
     hub_id: Optional[int] = Query(None),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=50),
     format: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("admin", "camp_officer", "hub_coordinator")),
 ):
-    """List allocations with role-based filtering inside the active disaster."""
+    """List allocations with role-based filtering and pagination inside the active disaster."""
     role = user.get("role")
     user_camp_id = user.get("camp_id")
     user_hub_id = user.get("hub_id")
 
     query_params = []
     where_clauses = ["ar.disaster_id = %s"]
+    offset = (page - 1) * per_page
 
     conn = get_conn()
     try:
@@ -411,6 +415,21 @@ async def list_allocations(
                     query_params.append(hub_id)
 
             where_sql = "WHERE " + " AND ".join(where_clauses)
+
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS total_count
+                FROM allocations a
+                JOIN allocation_runs ar ON a.run_id = ar.run_id
+                {where_sql};
+                """,
+                tuple(query_params),
+            )
+            count_row = cur.fetchone()
+            total_count = int(count_row["total_count"]) if count_row else 0
+            total_pages = max(1, math.ceil(total_count / per_page))
+
+            select_params = list(query_params) + [per_page, offset]
             cur.execute(
                 f"""
                 SELECT a.allocation_id, a.run_id, a.camp_id, a.hub_id, a.item_id,
@@ -427,16 +446,27 @@ async def list_allocations(
                 JOIN districts dhub ON o.district_id = dhub.district_id
                 JOIN items i ON a.item_id = i.item_id
                 {where_sql}
-                ORDER BY a.created_at DESC, a.allocation_id DESC;
+                ORDER BY a.created_at DESC, a.allocation_id DESC
+                LIMIT %s OFFSET %s;
                 """,
-                tuple(query_params),
+                tuple(select_params),
             )
             allocations = cur.fetchall()
     finally:
         conn.close()
 
     if format == "json" or "application/json" in request.headers.get("accept", ""):
-        return JSONResponse(content=jsonable_encoder(allocations))
+        return JSONResponse(
+            content=jsonable_encoder(
+                {
+                    "total_count": total_count,
+                    "total_pages": total_pages,
+                    "page": page,
+                    "per_page": per_page,
+                    "allocations": allocations,
+                }
+            )
+        )
 
     return templates.TemplateResponse(
         request=request,
@@ -451,6 +481,10 @@ async def list_allocations(
             "current_user": user,
             "filter_camp_id": camp_id or user_camp_id,
             "filter_hub_id": hub_id or user_hub_id,
+            "total_count": total_count,
+            "total_pages": total_pages,
+            "page": page,
+            "per_page": per_page,
         },
     )
 
