@@ -1123,5 +1123,72 @@ class TestDay7PriorityTemplateContracts(unittest.TestCase):
             conn.close()
 
 
+class TestDay8PriorityRunTimezone(unittest.TestCase):
+    """Regression test: POST /priority/run must use timezone-aware UTC now with TIMESTAMPTZ DB rows."""
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        app.dependency_overrides.clear()
+
+    def test_post_priority_run_uses_tz_aware_now_and_scores_open_camps(self):
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                row_d = cur.fetchone()
+                self.assertIsNotNone(row_d)
+                disaster_id = int(row_d[0])
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM disaster_camps WHERE disaster_id = %s AND status = 'open';",
+                    (disaster_id,),
+                )
+                open_camps_count = int(cur.fetchone()[0])
+                self.assertGreater(open_camps_count, 0)
+
+                cur.execute("SELECT user_id FROM users WHERE role = 'admin' ORDER BY user_id ASC LIMIT 1;")
+                row_u = cur.fetchone()
+                admin_user_id = int(row_u[0]) if row_u else None
+
+            app.dependency_overrides[deps.get_current_user] = lambda: {
+                "user_id": admin_user_id,
+                "username": "admin1",
+                "role": "admin",
+                "camp_id": None,
+                "hub_id": None,
+                "disaster_id": disaster_id,
+            }
+
+            proxy = _RolledBackPriorityConnProxy(conn)
+            with patch.object(priority_router, "get_conn", return_value=proxy):
+                client = TestClient(app)
+                resp = client.post("/priority/run", headers={"Accept": "application/json"})
+
+            self.assertEqual(resp.status_code, 200, msg=resp.text)
+            body = resp.json()
+            self.assertEqual(body.get("status"), "ok")
+            self.assertIsNotNone(body.get("run_id"))
+            self.assertEqual(body.get("camps_ranked"), open_camps_count)
+            self.assertEqual(len(body.get("rankings", [])), open_camps_count)
+        finally:
+            conn.rollback()
+            conn.close()
+
+        verify_conn = get_conn()
+        try:
+            with verify_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM priority_runs;")
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+                cur.execute("SELECT COUNT(*) FROM priority_scores;")
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+        finally:
+            verify_conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,8 @@
 | **Mean** | `7,840 / 1,960` | **`10.3232`** | **`19.5337`** | **`2.2621`** | **`5.1616`** | **`2.4746`** | **`3.2994`** | **`9.7669`** | **`0.8554`** | **`1.1833`** |
 | **Spread (`max - min`)** | `—` | `2.8005` | `7.0244` | `0.4057` | `1.4003` | `0.6918` | `0.6950` | `3.5122` | `0.0643` | `0.0303` |
 
+- **Determinism Check (Day 8, `2026-12-16`):** `tests.test_forecast.TestDay8QrfDeterminism` verified `0.0` exact float difference across `[low, median, high]` for the same fixed input from the cached model, after `invalidate_model_cache()` + forced full retrain, across two independent `train_qrf(seed=42, use_cache=False)` builds, and across repeated 13-key `forecast_camp_item()` calls.
+
 ---
 
 ## 4. Latency Benchmarks (1,000-Camp Batch Priority & Forecast Cache)

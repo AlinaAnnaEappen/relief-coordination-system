@@ -12,7 +12,7 @@ import os
 import sys
 import json
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 import psycopg2.extras
@@ -133,6 +133,13 @@ def insert_priority_scores_batch(
     return len(rows)
 
 
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Attach UTC tzinfo to naive datetimes so aware UTC arithmetic stays safe."""
+    if isinstance(dt, datetime) and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 @router.post("/run")
 def run_priority_calculation(
     request: Request,
@@ -143,7 +150,7 @@ def run_priority_calculation(
     """
     conn = get_conn()
     weights, time_cap = get_weights_and_time_cap()
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
 
     try:
         with conn.cursor() as cur:
@@ -212,10 +219,10 @@ def run_priority_calculation(
                     "disabled_count": r[7],
                     "damage_level": eff_damage,
                     "access_difficulty": r[9],
-                    "last_supply_at": r[10],
-                    "created_at": r[11],
+                    "last_supply_at": _ensure_utc(r[10]),
+                    "created_at": _ensure_utc(r[11]),
                     "has_escalation": r[12],
-                    "oldest_open_request_at": r[13],
+                    "oldest_open_request_at": _ensure_utc(r[13]),
                     "damage_override": ovr_flag,
                     "assessment_tier": tier,
                 })
