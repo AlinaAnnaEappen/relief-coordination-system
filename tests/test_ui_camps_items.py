@@ -365,6 +365,53 @@ class TestCampsAndItemsUI(unittest.TestCase):
             self.assertIn("open-add-item-modal", csv_resp.text)
             self.assertNotIn('class="edit-item-btn', csv_resp.text)
 
+    def test_load_camp_hub_context_rolls_back_savepoint_logs_warning_and_continues(self):
+        from routers.camps_router import _load_camp_hub_context
+
+        mock_cur = MagicMock()
+        executed_sql = []
+
+        def _exec(sql, params=None):
+            executed_sql.append(sql)
+            if "FROM disaster_hubs dh" in sql:
+                raise RuntimeError("simulated disaster_hubs failure")
+
+        mock_cur.execute.side_effect = _exec
+        mock_cur.fetchone.return_value = {
+            "hub_id": 3,
+            "hub_name": "Alappuzha Civil Station",
+            "hub_district": "Alappuzha",
+        }
+        mock_cur.fetchall.return_value = [
+            {
+                "block_id": 12,
+                "hub_id": 4,
+                "reason": "Bridge flooded",
+                "blocked_at": "2026-12-16",
+                "hub_name": "Kottayam Hub",
+            }
+        ]
+
+        with self.assertLogs("routers.camps_router", level="WARNING") as cm:
+            ctx = _load_camp_hub_context(mock_cur, disaster_id=2, camp_id=1)
+
+        # Second lookup fell back to safe default while first and third still populated
+        self.assertEqual(ctx["active_hubs"], [])
+        self.assertEqual(ctx["assigned_hub"]["hub_id"], 3)
+        self.assertEqual(len(ctx["active_blocks"]), 1)
+        self.assertEqual(ctx["blocked_hub_ids"], [4])
+
+        # Savepoint lifecycle executed including rollback on failure
+        self.assertTrue(any("SAVEPOINT sp_camp_active_hubs" in s for s in executed_sql))
+        self.assertTrue(any("ROLLBACK TO SAVEPOINT sp_camp_active_hubs" in s for s in executed_sql))
+        self.assertTrue(any("FROM camp_hub_blocks chb" in s for s in executed_sql))
+
+        # Warning log includes camp_id and disaster_id and the failure
+        log_text = "\n".join(cm.output)
+        self.assertIn("camp_id=1", log_text)
+        self.assertIn("disaster_id=2", log_text)
+        self.assertIn("simulated disaster_hubs failure", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

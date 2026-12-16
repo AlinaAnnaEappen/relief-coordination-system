@@ -7,6 +7,7 @@ incoming supply tracking, and direct camp donation confirmation.
 """
 
 import json
+import logging
 import math
 from decimal import Decimal
 from pathlib import Path
@@ -65,14 +66,35 @@ def _assessment_template_context() -> dict[str, Any]:
 
 
 def _load_camp_hub_context(cur, disaster_id: int, camp_id: int) -> dict[str, Any]:
-    """Read-only lookup for assigned hub, active hubs, and active camp_hub_blocks with mock-safe defaults."""
+    """Read-only lookup for assigned hub, active hubs, and active camp_hub_blocks with savepoint safety."""
     ctx: dict[str, Any] = {
         "assigned_hub": None,
         "active_hubs": [],
         "active_blocks": [],
         "blocked_hub_ids": [],
     }
-    try:
+    log = logging.getLogger(__name__)
+
+    def _run_lookup(sp_name: str, label: str, fn) -> None:
+        try:
+            cur.execute(f"SAVEPOINT {sp_name};")
+            fn()
+            cur.execute(f"RELEASE SAVEPOINT {sp_name};")
+        except Exception as exc:
+            try:
+                cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                cur.execute(f"RELEASE SAVEPOINT {sp_name};")
+            except Exception:
+                pass
+            log.warning(
+                "Failed to load %s for camp_id=%s disaster_id=%s: %s",
+                label,
+                camp_id,
+                disaster_id,
+                exc,
+            )
+
+    def _fetch_assigned_hub() -> None:
         cur.execute(
             """
             SELECT cha.hub_id, o.name AS hub_name, d.name AS hub_district
@@ -89,10 +111,8 @@ def _load_camp_hub_context(cur, disaster_id: int, camp_id: int) -> dict[str, Any
         row = cur.fetchone()
         if isinstance(row, dict) and "hub_id" in row:
             ctx["assigned_hub"] = dict(row)
-    except Exception:
-        pass
 
-    try:
+    def _fetch_active_hubs() -> None:
         cur.execute(
             """
             SELECT dh.hub_id, o.name AS hub_name, d.name AS hub_district
@@ -106,10 +126,8 @@ def _load_camp_hub_context(cur, disaster_id: int, camp_id: int) -> dict[str, Any
         )
         rows = cur.fetchall() or []
         ctx["active_hubs"] = [dict(r) for r in rows if isinstance(r, dict) and "hub_id" in r]
-    except Exception:
-        pass
 
-    try:
+    def _fetch_active_blocks() -> None:
         cur.execute(
             """
             SELECT chb.block_id, chb.hub_id, chb.reason, chb.blocked_at, o.name AS hub_name
@@ -125,8 +143,10 @@ def _load_camp_hub_context(cur, disaster_id: int, camp_id: int) -> dict[str, Any
         blocks = [dict(r) for r in rows if isinstance(r, dict) and "hub_id" in r]
         ctx["active_blocks"] = blocks
         ctx["blocked_hub_ids"] = [b["hub_id"] for b in blocks]
-    except Exception:
-        pass
+
+    _run_lookup("sp_camp_assigned_hub", "assigned_hub", _fetch_assigned_hub)
+    _run_lookup("sp_camp_active_hubs", "active_hubs", _fetch_active_hubs)
+    _run_lookup("sp_camp_hub_blocks", "active_blocks", _fetch_active_blocks)
 
     return ctx
 
