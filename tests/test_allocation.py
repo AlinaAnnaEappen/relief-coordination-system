@@ -7,7 +7,7 @@ and hub/stock RBAC routes.
 """
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import copy
 import sys
 import os
@@ -16,7 +16,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from engines.allocation_engine import plan_allocation, calculate_haversine_metres
+from engines.allocation_engine import plan_allocation, run_allocation, calculate_haversine_metres
 from fastapi.testclient import TestClient
 from main import app
 from deps import serializer, make_session_payload
@@ -215,6 +215,140 @@ class TestAllocationEngine(unittest.TestCase):
         dist = calculate_haversine_metres(9.49, 76.33, 9.59, 76.52)
         self.assertGreater(dist, 20000.0)
         self.assertLess(dist, 26000.0)
+
+    def test_shortages_blocked_only_hub_reports_full_unmet_qty(self):
+        shortages = []
+        allocations = plan_allocation(
+            ranked_camp_ids=[1],
+            open_needs={1: {5: 45}},
+            hub_stock={1: {5: 100}},
+            distances={(1, 1): 200.0},
+            blocked_pairs={(1, 1)},
+            shortages_out=shortages,
+        )
+        self.assertEqual(allocations, [])
+        self.assertEqual(
+            shortages,
+            [{"camp_id": 1, "item_id": 5, "unmet_qty": 45, "reason": "blocked"}],
+        )
+
+    def test_shortages_fully_served_and_zero_need_camp_omitted(self):
+        shortages = []
+        allocations = plan_allocation(
+            ranked_camp_ids=[1, 2],
+            open_needs={1: {1: 30}, 2: {1: 0}},
+            hub_stock={1: {1: 50}},
+            distances={(1, 1): 100.0, (2, 1): 150.0},
+            shortages_out=shortages,
+        )
+        self.assertEqual(allocations, [{"camp_id": 1, "hub_id": 1, "item_id": 1, "qty": 30}])
+        self.assertEqual(shortages, [])
+
+    def test_shortages_remainder_when_stock_runs_out(self):
+        shortages = []
+        allocations = plan_allocation(
+            ranked_camp_ids=[10, 20],
+            open_needs={10: {2: 35}, 20: {2: 25}},
+            hub_stock={1: {2: 40}},
+            distances={(10, 1): 100.0, (20, 1): 200.0},
+            camp_scores={10: 90.0, 20: 10.0},
+            camp_assigned_hub={10: 1, 20: 1},
+            shortages_out=shortages,
+        )
+        self.assertEqual(
+            allocations,
+            [
+                {"camp_id": 10, "hub_id": 1, "item_id": 2, "qty": 35},
+                {"camp_id": 20, "hub_id": 1, "item_id": 2, "qty": 5},
+            ],
+        )
+        self.assertEqual(
+            shortages,
+            [{"camp_id": 20, "item_id": 2, "unmet_qty": 20, "reason": "exhausted_by_priority"}],
+        )
+
+    def test_shortage_reason_classification_all_cases_and_tie_order(self):
+        # Camp 20 ranked before Camp 10; Camp 30 ranked last.
+        # - Item 1: only hub with stock (Hub 1) is blocked for Camp 20 -> 'blocked'
+        # - Item 2: reachable Hub 2 exists with 0 stock (no hub has stock) -> 'no_stock'
+        # - Item 3: higher-priority Camp 20 consumes Hub 2's stock (20) -> Camp 10 left short -> 'exhausted_by_priority'
+        shortages = []
+        allocations = plan_allocation(
+            ranked_camp_ids=[20, 10, 30],
+            open_needs={
+                20: {1: 15, 3: 20},
+                10: {3: 25},
+                30: {2: 12},
+            },
+            hub_stock={
+                1: {1: 50, 2: 0, 3: 0},
+                2: {1: 0, 2: 0, 3: 20},
+            },
+            distances={
+                (20, 1): 100.0, (20, 2): 200.0,
+                (10, 1): 100.0, (10, 2): 200.0,
+                (30, 1): 100.0, (30, 2): 200.0,
+            },
+            camp_scores={20: 80.0, 10: 50.0, 30: 20.0},
+            emergency_camp_ids={20},
+            blocked_pairs={(20, 1)},
+            shortages_out=shortages,
+        )
+        self.assertEqual(allocations, [{"camp_id": 20, "hub_id": 2, "item_id": 3, "qty": 20}])
+        self.assertEqual(
+            shortages,
+            [
+                {"camp_id": 20, "item_id": 1, "unmet_qty": 15, "reason": "blocked"},
+                {"camp_id": 10, "item_id": 3, "unmet_qty": 25, "reason": "exhausted_by_priority"},
+                {"camp_id": 30, "item_id": 2, "unmet_qty": 12, "reason": "no_stock"},
+            ],
+        )
+
+    def test_run_allocation_returns_shortages_and_existing_keys_mocked(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+        cur.fetchone.side_effect = [
+            {"disaster_id": 1},        # priority_runs lookup
+            {"qty_available": 30},     # locked stock row
+            {"run_id": 77},            # INSERT INTO allocation_runs RETURNING run_id
+            {"allocation_id": 900},    # INSERT INTO allocations RETURNING allocation_id
+        ]
+        cur.fetchall.side_effect = [
+            [{"camp_id": 1, "rank": 1, "score": 80.0}, {"camp_id": 2, "rank": 2, "score": 40.0}],
+            [
+                {"camp_id": 1, "item_id": 5, "still_needed": 30, "has_emergency": True, "has_override": False},
+                {"camp_id": 2, "item_id": 5, "still_needed": 20, "has_emergency": False, "has_override": False},
+            ],
+            [{"hub_id": 1, "item_id": 5, "qty_usable": 30}],
+            [{"camp_id": 1, "hub_id": 1}, {"camp_id": 2, "hub_id": 1}],
+            [],
+            [{"camp_id": 1, "hub_id": 1, "metres": 100.0}, {"camp_id": 2, "hub_id": 1, "metres": 200.0}],
+            [{"batch_id": 11, "qty_remaining": 30}],
+            [{"request_id": 50, "request_item_id": 500, "qty_requested": 30, "qty_allocated": 0}],
+            [{"qty_requested": 30, "qty_allocated": 30, "approval_status": "approved"}],
+        ]
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=1)
+        conn.commit.assert_called_once()
+        for expected_key in (
+            "run_id",
+            "disaster_id",
+            "priority_run_id",
+            "allocations_count",
+            "allocations",
+            "shortages",
+        ):
+            self.assertIn(expected_key, summary)
+        self.assertEqual(summary["run_id"], 77)
+        self.assertEqual(summary["disaster_id"], 1)
+        self.assertEqual(summary["priority_run_id"], 10)
+        self.assertEqual(summary["allocations_count"], 1)
+        self.assertEqual(summary["allocations"], [{"camp_id": 1, "hub_id": 1, "item_id": 5, "qty": 30}])
+        self.assertEqual(
+            summary["shortages"],
+            [{"camp_id": 2, "item_id": 5, "unmet_qty": 20, "reason": "exhausted_by_priority"}],
+        )
 
 
 class TestMemberDRouterPermissions(unittest.TestCase):
