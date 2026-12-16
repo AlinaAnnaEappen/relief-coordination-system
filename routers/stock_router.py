@@ -443,3 +443,143 @@ async def receive_donation(
         return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "received", "donation_id": donation_id, "hub_id": assigned_hub_id})
 
     return RedirectResponse(url=f"/stock?hub_id={assigned_hub_id}&received={donation_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/stock/batches/{batch_id}/writeoff")
+async def writeoff_expired_batch(
+    batch_id: int,
+    user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """
+    Admin-only write-off of an expired stock batch with non-zero remaining quantity.
+    Locks stock_batches FOR UPDATE then stock FOR UPDATE, blocks batches reserved by
+    approved/dispatched transfers, zeroes qty_remaining, decrements stock.qty_available,
+    and records a negative 'manual_adjustment' movement.
+    """
+    user_id = user.get("user_id")
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT batch_id, hub_id, item_id, qty_remaining, expiry_date,
+                       (expiry_date IS NOT NULL AND expiry_date < CURRENT_DATE) AS is_expired
+                FROM stock_batches
+                WHERE batch_id = %s
+                FOR UPDATE;
+                """,
+                (batch_id,),
+            )
+            batch = cur.fetchone()
+            if not batch:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Stock batch #{batch_id} not found.",
+                )
+            if not batch["is_expired"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Stock batch #{batch_id} is not expired and cannot be written off.",
+                )
+
+            old_qty = int(batch["qty_remaining"])
+            if old_qty <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Stock batch #{batch_id} has no remaining quantity to write off.",
+                )
+
+            hub_id = int(batch["hub_id"])
+            item_id = int(batch["item_id"])
+
+            cur.execute(
+                """
+                SELECT qty_available
+                FROM stock
+                WHERE hub_id = %s AND item_id = %s
+                FOR UPDATE;
+                """,
+                (hub_id, item_id),
+            )
+            stock_row = cur.fetchone()
+            current_avail = int(stock_row["qty_available"]) if stock_row else 0
+            if not stock_row or current_avail < old_qty:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Cannot write off {old_qty} units from batch #{batch_id}: "
+                        f"hub stock available ({current_avail}) would become negative."
+                    ),
+                )
+
+            cur.execute(
+                """
+                SELECT ht.transfer_id, ht.status
+                FROM hub_transfer_batches htb
+                JOIN hub_transfers ht ON htb.transfer_id = ht.transfer_id
+                WHERE htb.batch_id = %s
+                  AND ht.status IN ('approved', 'dispatched')
+                LIMIT 1;
+                """,
+                (batch_id,),
+            )
+            reserved_transfer = cur.fetchone()
+            if reserved_transfer:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Stock batch #{batch_id} is reserved by transfer "
+                        f"#{reserved_transfer['transfer_id']} ({reserved_transfer['status']}) and cannot be written off."
+                    ),
+                )
+
+            new_qty_available = current_avail - old_qty
+            cur.execute(
+                "UPDATE stock_batches SET qty_remaining = 0 WHERE batch_id = %s;",
+                (batch_id,),
+            )
+            cur.execute(
+                """
+                UPDATE stock
+                SET qty_available = qty_available - %s, updated_at = now()
+                WHERE hub_id = %s AND item_id = %s;
+                """,
+                (old_qty, hub_id, item_id),
+            )
+            # Write-offs share reason='manual_adjustment' with manual adjustments
+            # because chk_stock_movements_ref requires NULL FK references; a dedicated
+            # expiry write-off reason needs a database migration.
+            cur.execute(
+                """
+                INSERT INTO stock_movements (
+                    hub_id, item_id, change_qty, reason,
+                    donation_id, allocation_id, transfer_id, created_by, created_at
+                )
+                VALUES (%s, %s, %s, 'manual_adjustment', NULL, NULL, NULL, %s, now());
+                """,
+                (hub_id, item_id, -old_qty, user_id),
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to write off batch #{batch_id}: {exc}",
+        )
+    finally:
+        conn.close()
+
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "status": "written_off",
+            "batch_id": batch_id,
+            "hub_id": hub_id,
+            "item_id": item_id,
+            "written_off_qty": old_qty,
+            "new_qty_available": new_qty_available,
+        },
+    )
