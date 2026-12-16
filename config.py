@@ -18,6 +18,7 @@ DEV_FAKE_HUB_ID = int(os.getenv("DEV_FAKE_HUB_ID", "1")) if os.getenv("DEV_FAKE_
 
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-relief-coordination-2026")
 SESSION_MAX_AGE_SECONDS = int(os.getenv("SESSION_MAX_AGE_SECONDS", "28800"))
+QR_TOKEN_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 # Placeholder pending DDMA confirmation (also defined as defaults in priority_engine)
 SAW_WEIGHTS = {
