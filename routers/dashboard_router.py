@@ -114,6 +114,8 @@ def _safe_coord_pair(lon_val: Any, lat_val: Any) -> Optional[List[float]]:
         return None
     if not (math.isfinite(lon) and math.isfinite(lat)):
         return None
+    if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
+        return None
     return [lon, lat]
 
 
@@ -477,16 +479,38 @@ def get_dashboard(
                            COALESCE(dc.occupancy, 0) AS occupancy,
                            COALESCE(dc.damage_level, 1) AS damage_level,
                            COALESCE(dc.status, 'standby') AS status,
-                           (dc.status IS NULL OR dc.status <> 'open') AS is_standby
+                           (dc.status IS NULL OR dc.status <> 'open') AS is_standby,
+                           c.capacity,
+                           cha.hub_id AS assigned_hub_id,
+                           a_ho.name AS assigned_hub_name,
+                           ps.score AS saw_score
                     FROM camps c
                     JOIN districts d ON c.district_id = d.district_id
                     LEFT JOIN disaster_camps dc
                         ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    LEFT JOIN camp_hub_assignments cha
+                        ON cha.disaster_id = %s
+                       AND cha.camp_id = c.camp_id
+                       AND cha.assigned_to IS NULL
+                    LEFT JOIN disaster_hubs a_dh
+                        ON a_dh.hub_id = cha.hub_id
+                       AND a_dh.disaster_id = cha.disaster_id
+                    LEFT JOIN offices a_ho
+                        ON a_ho.office_id = a_dh.office_id
+                    LEFT JOIN priority_scores ps
+                        ON ps.camp_id = c.camp_id
+                       AND ps.run_id = (
+                           SELECT pr.run_id
+                           FROM priority_runs pr
+                           WHERE pr.disaster_id = %s
+                           ORDER BY pr.run_id DESC
+                           LIMIT 1
+                       )
                     WHERE c.latitude IS NOT NULL AND c.longitude IS NOT NULL
                     {dist_pred}
                     ORDER BY c.camp_id ASC;
                     """,
-                    (active_did, *dist_params),
+                    (active_did, active_did, active_did, *dist_params),
                 )
             else:
                 cur.execute(
@@ -494,10 +518,32 @@ def get_dashboard(
                     SELECT c.camp_id, c.name, d.name AS district,
                            c.latitude, c.longitude,
                            dc.occupancy, dc.damage_level, dc.status,
-                           FALSE AS is_standby
+                           FALSE AS is_standby,
+                           c.capacity,
+                           cha.hub_id AS assigned_hub_id,
+                           a_ho.name AS assigned_hub_name,
+                           ps.score AS saw_score
                     FROM disaster_camps dc
                     JOIN camps c ON dc.camp_id = c.camp_id
                     JOIN districts d ON c.district_id = d.district_id
+                    LEFT JOIN camp_hub_assignments cha
+                        ON cha.disaster_id = dc.disaster_id
+                       AND cha.camp_id = dc.camp_id
+                       AND cha.assigned_to IS NULL
+                    LEFT JOIN disaster_hubs a_dh
+                        ON a_dh.hub_id = cha.hub_id
+                       AND a_dh.disaster_id = cha.disaster_id
+                    LEFT JOIN offices a_ho
+                        ON a_ho.office_id = a_dh.office_id
+                    LEFT JOIN priority_scores ps
+                        ON ps.camp_id = c.camp_id
+                       AND ps.run_id = (
+                           SELECT pr.run_id
+                           FROM priority_runs pr
+                           WHERE pr.disaster_id = %s
+                           ORDER BY pr.run_id DESC
+                           LIMIT 1
+                       )
                     WHERE dc.disaster_id = %s
                       AND dc.status = 'open'
                       AND c.latitude IS NOT NULL
@@ -505,9 +551,32 @@ def get_dashboard(
                     {dist_pred}
                     ORDER BY c.camp_id ASC;
                     """,
-                    (active_did, *dist_params),
+                    (active_did, active_did, *dist_params),
                 )
             camp_geo_rows = cur.fetchall()
+
+            # 7b. Set-based emergency camp flags (open non-draft escalated or override-approved requests)
+            emergency_rows = _safe_preview_query(
+                cur,
+                "dash_camp_emergency",
+                f"""
+                SELECT DISTINCT r.camp_id
+                FROM districts d
+                JOIN camps c ON c.district_id = d.district_id
+                JOIN requests r ON r.camp_id = c.camp_id
+                WHERE r.disaster_id = %s
+                  AND r.is_draft = FALSE
+                  AND r.status IN ('pending', 'partially_allocated')
+                  AND (r.escalated = TRUE OR r.emergency_override_approved = TRUE)
+                  {dist_pred};
+                """,
+                (active_did, *dist_params),
+            )
+            emergency_camp_ids = {
+                int(_get_val(er, "camp_id", 0))
+                for er in emergency_rows
+                if _get_val(er, "camp_id", 0) is not None
+            }
 
             # 8. GeoJSON Hubs (ACTIVE by default; optional standby toggle)
             if include_standby:
@@ -628,15 +697,26 @@ def get_dashboard(
             )
             if coords is None:
                 continue
+            camp_id_val = int(_get_val(crow, "camp_id", 0))
+            cap_raw = _get_val(crow, "capacity", 9, None)
+            hub_id_raw = _get_val(crow, "assigned_hub_id", 10, None)
+            hub_name_raw = _get_val(crow, "assigned_hub_name", 11, None)
+            saw_raw = _get_val(crow, "saw_score", 12, None)
             is_sb = bool(_get_val(crow, "is_standby", 8, False))
             props: Dict[str, Any] = {
                 "kind": "camp",
-                "id": int(_get_val(crow, "camp_id", 0)),
+                "id": camp_id_val,
+                "camp_id": camp_id_val,
                 "name": str(_get_val(crow, "name", 1, "")),
                 "district": str(_get_val(crow, "district", 2, "")),
                 "occupancy": int(_get_val(crow, "occupancy", 5, 0) or 0),
+                "capacity": int(cap_raw) if cap_raw is not None else None,
                 "damage_level": int(_get_val(crow, "damage_level", 6, 1) or 1),
                 "status": str(_get_val(crow, "status", 7, "open")),
+                "saw_score": float(saw_raw) if saw_raw is not None else None,
+                "assigned_hub_id": int(hub_id_raw) if hub_id_raw is not None else None,
+                "assigned_hub_name": str(hub_name_raw) if hub_name_raw is not None else None,
+                "emergency": camp_id_val in emergency_camp_ids,
             }
             if include_standby or is_sb:
                 props["standby"] = is_sb
@@ -655,13 +735,17 @@ def get_dashboard(
             )
             if coords is None:
                 continue
+            hub_id_val = int(_get_val(hrow, "hub_id", 0))
+            hub_status = str(_get_val(hrow, "status", 5, "active"))
             is_sb = bool(_get_val(hrow, "is_standby", 6, False))
             props = {
                 "kind": "hub",
-                "id": int(_get_val(hrow, "hub_id", 0)),
+                "id": hub_id_val,
+                "hub_id": hub_id_val,
                 "name": str(_get_val(hrow, "name", 1, "")),
                 "district": str(_get_val(hrow, "district", 2, "")),
-                "status": str(_get_val(hrow, "status", 5, "active")),
+                "status": hub_status,
+                "active": hub_status == "active",
             }
             if include_standby or is_sb:
                 props["standby"] = is_sb

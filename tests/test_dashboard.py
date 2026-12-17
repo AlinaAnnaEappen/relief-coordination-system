@@ -990,5 +990,405 @@ class TestDay7DashboardTemplateContracts(unittest.TestCase):
         self.assertEqual(r_deg.json()["triage_alerts"]["inactive_camps"]["items"], [])
 
 
+class TestDay9MapGroundTruth(unittest.TestCase):
+    """Day 9 GeoJSON map ground truth, popup contract, coordinate bounds, and rolled-back DB tests."""
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.app = FastAPI()
+        self.app.include_router(dashboard_router.router)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+
+    def test_map_ground_truth_open_standby_popups_links_district_coords_and_zero_capacity(self):
+        import json
+        from datetime import timezone
+
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "SELECT dh.hub_id, o.name, o.district_id FROM disaster_hubs dh JOIN offices o ON dh.office_id = o.office_id WHERE dh.disaster_id = %s AND dh.status = 'active' ORDER BY dh.hub_id ASC LIMIT 1;",
+                    (disaster_id,),
+                )
+                hub_row = cur.fetchone()
+                self.assertIsNotNone(hub_row)
+                hub1_id, hub1_name, hub1_dist_id = int(hub_row[0]), str(hub_row[1]), int(hub_row[2])
+
+                cur.execute(
+                    "SELECT district_id, name FROM districts WHERE district_id = %s;",
+                    (hub1_dist_id,),
+                )
+                d1_row = cur.fetchone()
+                d1_id, d1_name = int(d1_row[0]), str(d1_row[1])
+
+                cur.execute(
+                    "SELECT district_id, name FROM districts WHERE district_id <> %s ORDER BY district_id ASC LIMIT 1;",
+                    (d1_id,),
+                )
+                d2_row = cur.fetchone()
+                d2_id, d2_name = int(d2_row[0]), str(d2_row[1])
+
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                user_row = cur.fetchone()
+                user_id = int(user_row[0]) if user_row else None
+
+                # Insert temporary camps inside rolled-back transaction:
+                # 1) Emergency camp with capacity=200, occupancy=120, hub assignment, valid coords in d1
+                cur.execute(
+                    """
+                    INSERT INTO camps (name, district_id, latitude, longitude, capacity)
+                    VALUES ('Day9 Emergency Camp', %s, 9.981600, 76.299900, 200)
+                    RETURNING camp_id;
+                    """,
+                    (d1_id,),
+                )
+                camp_em = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, access_difficulty)
+                    VALUES (%s, %s, 'open', 120, 4, 2);
+                    """,
+                    (disaster_id, camp_em),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, camp_em, hub1_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO requests (disaster_id, camp_id, submitted_by, status, escalated, is_draft)
+                    VALUES (%s, %s, %s, 'pending', TRUE, FALSE);
+                    """,
+                    (disaster_id, camp_em, user_id),
+                )
+
+                # 2) Zero-capacity unassigned camp with valid coords in d2
+                cur.execute(
+                    """
+                    INSERT INTO camps (name, district_id, latitude, longitude, capacity)
+                    VALUES ('Day9 ZeroCap Camp', %s, 10.527600, 76.214400, 0)
+                    RETURNING camp_id;
+                    """,
+                    (d2_id,),
+                )
+                camp_zcap = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, access_difficulty)
+                    VALUES (%s, %s, 'open', 45, 2, 1);
+                    """,
+                    (disaster_id, camp_zcap),
+                )
+
+                # 3) Out-of-range latitude camp (> 90) and out-of-range longitude camp (> 180)
+                cur.execute(
+                    """
+                    INSERT INTO camps (name, district_id, latitude, longitude, capacity)
+                    VALUES ('Day9 BadLat Camp', %s, 95.500000, 76.300000, 100)
+                    RETURNING camp_id;
+                    """,
+                    (d1_id,),
+                )
+                camp_bad_lat = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 10);",
+                    (disaster_id, camp_bad_lat),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, camp_bad_lat, hub1_id),
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO camps (name, district_id, latitude, longitude, capacity)
+                    VALUES ('Day9 BadLng Camp', %s, 9.500000, 185.500000, 100)
+                    RETURNING camp_id;
+                    """,
+                    (d1_id,),
+                )
+                camp_bad_lng = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 10);",
+                    (disaster_id, camp_bad_lng),
+                )
+
+            proxy = _RolledBackConnProxy(conn)
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                client = TestClient(self.app)
+
+                # b) Before any priority run: saw_score must be None; capacity=0 works without error
+                r_no_run = client.get("/dashboard?format=json")
+                self.assertEqual(r_no_run.status_code, 200)
+                b_no_run = r_no_run.json()
+                pts_no_run = {
+                    (f["properties"]["kind"], f["properties"]["id"]): f
+                    for f in b_no_run["map_geojson"]["features"]
+                }
+                self.assertIn(("camp", camp_em), pts_no_run)
+                self.assertIn(("camp", camp_zcap), pts_no_run)
+                self.assertNotIn(("camp", camp_bad_lat), pts_no_run)
+                self.assertNotIn(("camp", camp_bad_lng), pts_no_run)
+                self.assertIsNone(pts_no_run[("camp", camp_em)]["properties"]["saw_score"])
+                self.assertIsNone(pts_no_run[("camp", camp_zcap)]["properties"]["saw_score"])
+                self.assertEqual(pts_no_run[("camp", camp_zcap)]["properties"]["capacity"], 0)
+
+                # Insert ONE priority run with tz-aware now and known SAW scores
+                with conn.cursor() as cur:
+                    now_utc = datetime.now(timezone.utc)
+                    cur.execute(
+                        """
+                        INSERT INTO priority_runs (disaster_id, run_at, run_by, weights_json)
+                        VALUES (%s, %s, %s, %s)
+                        RETURNING run_id;
+                        """,
+                        (disaster_id, now_utc, user_id, json.dumps({"people": 1.0})),
+                    )
+                    pr_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        """
+                        INSERT INTO priority_scores (run_id, camp_id, score, rank, breakdown)
+                        VALUES
+                            (%s, %s, 88.50, 1, '{}'::jsonb),
+                            (%s, %s, 42.25, 2, '{}'::jsonb);
+                        """,
+                        (pr_id, camp_em, pr_id, camp_zcap),
+                    )
+
+                    # SQL ground truth counts
+                    cur.execute(
+                        """
+                        SELECT c.camp_id
+                        FROM disaster_camps dc
+                        JOIN camps c ON dc.camp_id = c.camp_id
+                        WHERE dc.disaster_id = %s AND dc.status = 'open'
+                          AND c.latitude BETWEEN -90 AND 90
+                          AND c.longitude BETWEEN -180 AND 180;
+                        """,
+                        (disaster_id,),
+                    )
+                    expected_open_camp_ids = {int(r[0]) for r in cur.fetchall()}
+
+                    cur.execute(
+                        """
+                        SELECT dh.hub_id
+                        FROM disaster_hubs dh
+                        JOIN offices o ON dh.office_id = o.office_id
+                        WHERE dh.disaster_id = %s AND dh.status = 'active'
+                          AND o.latitude BETWEEN -90 AND 90
+                          AND o.longitude BETWEEN -180 AND 180;
+                        """,
+                        (disaster_id,),
+                    )
+                    expected_active_hub_ids = {int(r[0]) for r in cur.fetchall()}
+
+                    cur.execute(
+                        """
+                        SELECT cha.camp_id, cha.hub_id
+                        FROM camp_hub_assignments cha
+                        JOIN camps c ON cha.camp_id = c.camp_id
+                        JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = cha.disaster_id
+                        JOIN disaster_hubs dh ON cha.hub_id = dh.hub_id AND dh.disaster_id = cha.disaster_id
+                        JOIN offices o ON dh.office_id = o.office_id
+                        WHERE cha.disaster_id = %s
+                          AND cha.assigned_to IS NULL
+                          AND dc.status = 'open'
+                          AND dh.status = 'active'
+                          AND c.latitude BETWEEN -90 AND 90
+                          AND c.longitude BETWEEN -180 AND 180
+                          AND o.latitude BETWEEN -90 AND 90
+                          AND o.longitude BETWEEN -180 AND 180;
+                        """,
+                        (disaster_id,),
+                    )
+                    expected_links = {(int(r[0]), int(r[1])) for r in cur.fetchall()}
+
+                    cur.execute(
+                        """
+                        SELECT COUNT(*) FROM camps
+                        WHERE latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180;
+                        """
+                    )
+                    expected_all_camps = int(cur.fetchone()[0])
+
+                    cur.execute(
+                        """
+                        SELECT COUNT(*) FROM offices
+                        WHERE active = TRUE AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180;
+                        """
+                    )
+                    expected_all_hubs = int(cur.fetchone()[0])
+
+                # a) Open-only default vs SQL ground truth
+                r_open = client.get("/dashboard?format=json")
+                self.assertEqual(r_open.status_code, 200)
+                b_open = r_open.json()
+                open_features = b_open["map_geojson"]["features"]
+                camp_feats = {f["properties"]["camp_id"]: f for f in open_features if f["properties"]["kind"] == "camp"}
+                hub_feats = {f["properties"]["hub_id"]: f for f in open_features if f["properties"]["kind"] == "hub"}
+                self.assertEqual(set(camp_feats.keys()), expected_open_camp_ids)
+                self.assertEqual(set(hub_feats.keys()), expected_active_hub_ids)
+
+                # b) Popup values exact match against DB ground truth
+                em_props = camp_feats[camp_em]["properties"]
+                self.assertEqual(em_props["name"], "Day9 Emergency Camp")
+                self.assertEqual(em_props["district"], d1_name)
+                self.assertEqual(em_props["occupancy"], 120)
+                self.assertEqual(em_props["capacity"], 200)
+                self.assertEqual(em_props["saw_score"], 88.5)
+                self.assertEqual(em_props["assigned_hub_id"], hub1_id)
+                self.assertEqual(em_props["assigned_hub_name"], hub1_name)
+                self.assertIs(em_props["emergency"], True)
+
+                zc_props = camp_feats[camp_zcap]["properties"]
+                self.assertEqual(zc_props["name"], "Day9 ZeroCap Camp")
+                self.assertEqual(zc_props["district"], d2_name)
+                self.assertEqual(zc_props["occupancy"], 45)
+                self.assertEqual(zc_props["capacity"], 0)
+                self.assertEqual(zc_props["saw_score"], 42.25)
+                self.assertIsNone(zc_props["assigned_hub_id"])
+                self.assertIsNone(zc_props["assigned_hub_name"])
+                self.assertIs(zc_props["emergency"], False)
+
+                for hfeat in hub_feats.values():
+                    self.assertIn("hub_id", hfeat["properties"])
+                    self.assertIs(hfeat["properties"]["active"], True)
+
+                # c) map_links_geojson LineString features match SQL and camp/hub point coords
+                link_feats = b_open["map_links_geojson"]["features"]
+                actual_links = {(lf["properties"]["camp_id"], lf["properties"]["hub_id"]) for lf in link_feats}
+                self.assertEqual(actual_links, expected_links)
+                for lf in link_feats:
+                    self.assertEqual(lf["geometry"]["type"], "LineString")
+                    coords = lf["geometry"]["coordinates"]
+                    self.assertEqual(len(coords), 2)
+                    cid_l = lf["properties"]["camp_id"]
+                    hid_l = lf["properties"]["hub_id"]
+                    self.assertEqual(coords[0], camp_feats[cid_l]["geometry"]["coordinates"])
+                    self.assertEqual(coords[1], hub_feats[hid_l]["geometry"]["coordinates"])
+                self.assertNotIn(camp_zcap, {c for c, _ in actual_links})
+                self.assertNotIn(camp_bad_lat, {c for c, _ in actual_links})
+
+                # f) All Point coordinates are finite [lng, lat] floats within valid WGS84 range
+                for feat in open_features:
+                    self.assertEqual(feat["geometry"]["type"], "Point")
+                    pts = feat["geometry"]["coordinates"]
+                    self.assertEqual(len(pts), 2)
+                    lng, lat = pts
+                    self.assertIsInstance(lng, (int, float))
+                    self.assertIsInstance(lat, (int, float))
+                    self.assertTrue(math.isfinite(lng) and -180.0 <= lng <= 180.0)
+                    self.assertTrue(math.isfinite(lat) and -90.0 <= lat <= 90.0)
+
+                # a) include_standby=true adds standby camps/hubs matching SQL
+                r_sb = client.get("/dashboard?format=json&include_standby=true")
+                self.assertEqual(r_sb.status_code, 200)
+                sb_features = r_sb.json()["map_geojson"]["features"]
+                self.assertEqual(len(sb_features), expected_all_camps + expected_all_hubs)
+
+                # d) District filter shrinks features, links, KPIs, and triage; unknown district -> empty
+                r_d2 = client.get(f"/dashboard?format=json&district={d2_name}")
+                self.assertEqual(r_d2.status_code, 200)
+                b_d2 = r_d2.json()
+                self.assertEqual(b_d2["district"], d2_name)
+                d2_pts = b_d2["map_geojson"]["features"]
+                self.assertTrue(all(f["properties"]["district"] == d2_name for f in d2_pts))
+                d2_camp_ids = {f["properties"]["camp_id"] for f in d2_pts if f["properties"]["kind"] == "camp"}
+                self.assertIn(camp_zcap, d2_camp_ids)
+                self.assertNotIn(camp_em, d2_camp_ids)
+                self.assertEqual(b_d2["kpis"]["open_camps"], len(d2_camp_ids))
+                self.assertTrue(all(lf["properties"]["district"] == d2_name for lf in b_d2["map_links_geojson"]["features"]))
+
+                r_unk = client.get("/dashboard?format=json&district=UnknownDistrictXYZ")
+                self.assertEqual(r_unk.status_code, 200)
+                b_unk = r_unk.json()
+                self.assertEqual(b_unk["map_geojson"]["features"], [])
+                self.assertEqual(b_unk["map_links_geojson"]["features"], [])
+                self.assertEqual(b_unk["kpis"]["open_camps"], 0)
+                self.assertEqual(b_unk["kpis"]["active_hubs"], 0)
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_malformed_and_null_coords_skipped_never_raise(self):
+        config.DEV_BYPASS_LOGIN = True
+        bad_cases = [
+            (None, 76.3),
+            (9.5, None),
+            (float("nan"), 76.3),
+            ("NaN", 76.3),
+            (9.5, float("inf")),
+            ("bad-lat", 76.3),
+            (90.0001, 76.3),
+            (-90.5, 76.3),
+            (9.5, 180.0001),
+            (9.5, -181.0),
+        ]
+        for lat, lon in bad_cases:
+            self.assertIsNone(dashboard_router._safe_coord_pair(lon, lat))
+        self.assertEqual(dashboard_router._safe_coord_pair("76.33", "9.50"), [76.33, 9.5])
+
+        camp_rows = [
+            {
+                "camp_id": idx,
+                "name": f"BadCoord {idx}",
+                "district": "Alappuzha",
+                "latitude": lat,
+                "longitude": lon,
+                "occupancy": 10,
+                "damage_level": 1,
+                "status": "open",
+                "is_standby": False,
+                "capacity": 50,
+            }
+            for idx, (lat, lon) in enumerate(bad_cases, start=100)
+        ] + [
+            {
+                "camp_id": 200,
+                "name": "ValidCoord",
+                "district": "Alappuzha",
+                "latitude": 9.4981,
+                "longitude": 76.3388,
+                "occupancy": 10,
+                "damage_level": 1,
+                "status": "open",
+                "is_standby": False,
+                "capacity": 50,
+            }
+        ]
+        base_handlers = list(TestDashboardRouterAndGeoJSON()._make_populated_conn()._handlers)
+        custom_handlers = [
+            ("FROM disaster_camps dc", lambda _s, _p: camp_rows),
+        ] + [h for h in base_handlers if h[0] != "FROM disaster_camps dc"]
+        with patch.object(dashboard_router, "get_conn", return_value=_FakeDashConn(custom_handlers)):
+            r = TestClient(self.app).get("/dashboard?format=json")
+        self.assertEqual(r.status_code, 200)
+        camp_ids = [
+            f["properties"]["camp_id"]
+            for f in r.json()["map_geojson"]["features"]
+            if f["properties"]["kind"] == "camp"
+        ]
+        self.assertEqual(camp_ids, [200])
+
+    def test_no_active_disaster_returns_200_empty_collections(self):
+        config.DEV_BYPASS_LOGIN = True
+        empty_conn = TestDashboardRouterAndGeoJSON()._make_empty_disaster_conn(with_disaster=False)
+        with patch.object(dashboard_router, "get_conn", return_value=empty_conn):
+            r = TestClient(self.app).get("/dashboard?format=json")
+        self.assertEqual(r.status_code, 200)
+        b = r.json()
+        self.assertIsNone(b["disaster"])
+        self.assertEqual(b["map_geojson"], {"type": "FeatureCollection", "features": []})
+        self.assertEqual(b["map_links_geojson"], {"type": "FeatureCollection", "features": []})
+
+
 if __name__ == "__main__":
     unittest.main()
