@@ -1441,6 +1441,108 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
             self.assertTrue(rows[0]["is_anomaly"])
             self.assertEqual(rows[0]["anomaly_reason"], reason)
 
+    @patch("routers.requests_router.get_conn")
+    def test_post_requests_non_dict_json_returns_422_without_code(self, mock_get_conn):
+        """Non-object JSON bodies ([], null, 'text', 123) on POST /requests return clean 422 without 'code'."""
+        import json as _json
+
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=officer_user):
+            for bad in ([], None, "text", 123):
+                with self.subTest(payload=bad):
+                    resp = client.post(
+                        "/requests",
+                        content=_json.dumps(bad),
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    )
+                    self.assertEqual(resp.status_code, 422)
+                    body = resp.json()
+                    self.assertEqual(body.get("errors"), ["Request body must be a JSON object."])
+                    self.assertEqual(body.get("detail"), ["Request body must be a JSON object."])
+                    self.assertNotIn("code", body)
+        mock_get_conn.assert_not_called()
+
+    @patch("database.get_conn")
+    def test_put_items_non_dict_json_returns_400(self, mock_get_conn):
+        """Non-object JSON bodies ([], null, 'text', 123) on PUT /items/{id} return clean 400."""
+        import json as _json
+
+        admin_user = {"user_id": 1, "username": "admin1", "role": "admin", "camp_id": None, "disaster_id": 1}
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=admin_user):
+            for bad in ([], None, "text", 123):
+                with self.subTest(payload=bad):
+                    resp = client.put(
+                        "/items/1",
+                        content=_json.dumps(bad),
+                        headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    )
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertEqual(resp.json().get("detail"), "Request body must be a JSON object.")
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.requests_router.get_conn")
+    def test_post_requests_unlisted_closed_camp_returns_clean_4xx(self, mock_get_conn):
+        """Closed camp on POST /requests/unlisted returns 400 for admin and 403 for unassigned officer."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        admin_user = {"user_id": 1, "username": "admin1", "role": "admin", "camp_id": None, "disaster_id": 1}
+        closed_officer = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": None, "disaster_id": 1}
+
+        mock_cur.fetchone.return_value = {"camp_id": 1, "status": "closed"}
+        client = TestClient(app)
+        with patch.object(
+            deps,
+            "_resolve_user_from_db",
+            side_effect=lambda uid: admin_user if uid == 1 else closed_officer,
+        ):
+            client.cookies.set("session_user", self.admin_cookie)
+            r_admin = client.post(
+                "/requests/unlisted",
+                json={"camp_id": 1, "item_name": "Tarpaulin", "unit": "roll", "qty": 5},
+            )
+            self.assertEqual(r_admin.status_code, 400)
+            mock_conn.commit.assert_not_called()
+
+            client.cookies.set("session_user", self.officer_cookie)
+            r_off = client.post(
+                "/requests/unlisted",
+                json={"item_name": "Tarpaulin", "unit": "roll", "qty": 5},
+            )
+            self.assertEqual(r_off.status_code, 403)
+
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_post_requests_normal_valid_json_works(self, mock_get_conn, mock_forecast):
+        """Normal valid JSON POST /requests succeeds with 201 after non-dict JSON guard is added."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_forecast.return_value = {"low": 100.0, "median": 200.0, "high": 300.0, "source": "qrf", "interval_available": True}
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=False, anomaly_reason=None),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=officer_user):
+            resp = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 1, "qty": 200}]},
+            )
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.json()["status"], "pending")
+        self.assertTrue(mock_conn.commit.called)
+
 
 if __name__ == "__main__":
     unittest.main()
