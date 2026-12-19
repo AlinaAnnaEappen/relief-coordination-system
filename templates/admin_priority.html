@@ -1,482 +1,462 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Camp Priority Ranking — Disaster Relief Platform</title>
-  <style>
-    :root {
-      --bg-color: #0f172a;
-      --card-bg: #1e293b;
-      --card-border: #334155;
-      --text-main: #f8fafc;
-      --text-muted: #94a3b8;
-      --accent-blue: #38bdf8;
-      --accent-purple: #c084fc;
-      --accent-red: #f43f5e;
-      --accent-orange: #fb923c;
-      --accent-teal: #2dd4bf;
-      --accent-amber: #f59e0b;
-      --accent-green: #10b981;
-    }
+{% extends "base.html" %}
 
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
+{% block title %}Camp Priority Ranking — Kerala Relief Coordination System{% endblock %}
 
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background-color: var(--bg-color);
-      color: var(--text-main);
-      padding: 24px;
-      line-height: 1.5;
-    }
+{% block content %}
+{% set safe_page = page if page is not none else 1 %}
+{% set safe_per_page = per_page if per_page is not none else 50 %}
+{% set safe_total_count = total_count if total_count is not none else 0 %}
+{% set safe_total_pages = total_pages if total_pages is not none else 1 %}
+{% set raw_time_cap = time_cap if time_cap is not none else (weights.time_cap_hours if weights and weights.time_cap_hours is not none else 72) %}
+{% set safe_time_cap = raw_time_cap|int if (raw_time_cap|float) == (raw_time_cap|int) else raw_time_cap %}
+{% set w_map = (run.weights if run and run.weights is mapping else (weights.weights if weights and weights.weights is mapping else (weights if weights is mapping else {}))) %}
+{% set weight_items = [
+  ("people", "People"),
+  ("vulnerable", "Vulnerable"),
+  ("damage", "Damage"),
+  ("access", "Access"),
+  ("time", "Time"),
+  ("escalation", "Escalation")
+] %}
+{% set breakdown_items = [
+  ("people", "People", "bg-sky-500"),
+  ("vulnerable", "Vuln", "bg-violet-500"),
+  ("damage", "Damage", "bg-rose-500"),
+  ("access", "Access", "bg-amber-500"),
+  ("time", "Time", "bg-teal-500"),
+  ("escalation", "Urgent", "bg-red-500")
+] %}
 
-    .container {
-      max-width: 1200px;
-      margin: 0 auto;
-    }
-
-    /* Header & Navigation Bar */
-    .header-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 16px;
-      margin-bottom: 24px;
-      padding-bottom: 16px;
-      border-bottom: 1px solid var(--card-border);
-    }
-
-    .header-titles h1 {
-      font-size: 1.8rem;
-      font-weight: 700;
-      color: #ffffff;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .header-titles p {
-      color: var(--text-muted);
-      font-size: 0.95rem;
-      margin-top: 4px;
-    }
-
-    .btn-recalc {
-      background: linear-gradient(135deg, #0284c7, #2563eb);
-      color: white;
-      border: none;
-      padding: 12px 24px;
-      font-size: 0.95rem;
-      font-weight: 600;
-      border-radius: 8px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
-      transition: all 0.2s ease;
-    }
-
-    .btn-recalc:hover {
-      background: linear-gradient(135deg, #0369a1, #1d4ed8);
-      transform: translateY(-1px);
-      box-shadow: 0 6px 16px rgba(37, 99, 235, 0.4);
-    }
-
-    /* Metadata & Weights Cards */
-    .meta-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 16px;
-      margin-bottom: 24px;
-    }
-
-    .meta-card {
-      background-color: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 10px;
-      padding: 16px;
-    }
-
-    .meta-card-title {
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-muted);
-      margin-bottom: 8px;
-    }
-
-    .meta-card-value {
-      font-size: 1.15rem;
-      font-weight: 600;
-      color: #ffffff;
-    }
-
-    .weights-pills {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 8px;
-    }
-
-    .weight-tag {
-      background: #0f172a;
-      border: 1px solid var(--card-border);
-      font-size: 0.75rem;
-      padding: 4px 8px;
-      border-radius: 6px;
-      color: var(--text-muted);
-    }
-    .weight-tag strong {
-      color: var(--accent-blue);
-    }
-
-    /* Ranking Table */
-    .table-card {
-      background-color: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 12px;
-      overflow: hidden;
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-      margin-bottom: 24px;
-    }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      text-align: left;
-    }
-
-    th {
-      background-color: #172033;
-      color: var(--text-muted);
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      padding: 14px 16px;
-      border-bottom: 1px solid var(--card-border);
-    }
-
-    td {
-      padding: 16px;
-      border-bottom: 1px solid #233149;
-      font-size: 0.95rem;
-      vertical-align: middle;
-    }
-
-    tr:last-child td {
-      border-bottom: none;
-    }
-
-    tr:hover td {
-      background-color: #24344d;
-    }
-
-    /* Badges & Indicators */
-    .rank-badge {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 34px;
-      height: 34px;
-      border-radius: 50%;
-      font-weight: 700;
-      font-size: 0.95rem;
-    }
-    .rank-1 { background: #d97706; color: #fff; box-shadow: 0 0 10px rgba(217, 119, 6, 0.5); }
-    .rank-2 { background: #475569; color: #fff; }
-    .rank-3 { background: #78350f; color: #fff; }
-    .rank-other { background: #1e293b; border: 1px solid var(--card-border); color: var(--text-muted); }
-
-    .score-badge {
-      font-size: 1.25rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-    }
-    .score-high { color: #fb7185; }
-    .score-med { color: #facc15; }
-    .score-low { color: #34d399; }
-
-    .urgent-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      background: rgba(244, 63, 94, 0.15);
-      color: var(--accent-red);
-      border: 1px solid rgba(244, 63, 94, 0.3);
-      padding: 4px 10px;
-      border-radius: 20px;
-      font-size: 0.75rem;
-      font-weight: 700;
-      text-transform: uppercase;
-    }
-    .normal-pill {
-      color: var(--text-muted);
-      font-size: 0.8rem;
-    }
-
-    /* Breakdown Progress Bars */
-    .breakdown-container {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px 12px;
-      min-width: 320px;
-    }
-
-    .bar-item {
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-
-    .bar-label {
-      font-size: 0.7rem;
-      color: var(--text-muted);
-      display: flex;
-      justify-content: space-between;
-    }
-
-    .bar-track {
-      height: 6px;
-      background-color: #0f172a;
-      border-radius: 3px;
-      overflow: hidden;
-    }
-
-    .bar-fill {
-      height: 100%;
-      border-radius: 3px;
-    }
-
-    /* Empty state */
-    .empty-state {
-      text-align: center;
-      padding: 64px 20px;
-    }
-    .empty-state h3 {
-      font-size: 1.3rem;
-      margin-bottom: 8px;
-    }
-    .empty-state p {
-      color: var(--text-muted);
-      margin-bottom: 20px;
-      max-width: 480px;
-      margin-left: auto;
-      margin-right: auto;
-    }
-
-    /* Educational Explainer Panel */
-    .info-panel {
-      background-color: #172033;
-      border-left: 4px solid var(--accent-blue);
-      padding: 18px;
-      border-radius: 0 8px 8px 0;
-      font-size: 0.88rem;
-      color: var(--text-muted);
-    }
-    .info-panel strong {
-      color: #ffffff;
-    }
-  </style>
-</head>
-<body>
-  <div class="container">
-
-    <!-- Top Header -->
-    <header class="header-bar">
-      <div class="header-titles">
-        <h1>📊 Camp Priority Ranking (SAW Engine)</h1>
-        <p>Deterministic Multi-Criteria Decision Support for Disaster Relief Allocation in Kerala</p>
+<div class="space-y-5">
+  {# ── Header & Run Action ───────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-center gap-2">
+        <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Camp Priority Ranking (SAW Engine)</h1>
+        {% if weights and weights.status %}
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border
+            {% if weights.status == 'TEAM_ASSUMPTION' %}bg-amber-100 text-amber-900 border-amber-300{% else %}bg-slate-100 text-slate-700 border-slate-300{% endif %}">
+            {{ weights.status }}
+          </span>
+        {% endif %}
       </div>
-      <div>
-        <form method="POST" action="/priority/run">
-          <button type="submit" class="btn-recalc">
-            🔄 Recalculate Priority
-          </button>
-        </form>
-      </div>
-    </header>
-
-    {% if run %}
-    <!-- Metadata Summary Cards -->
-    <section class="meta-grid">
-      <div class="meta-card">
-        <div class="meta-card-title">Run Information</div>
-        <div class="meta-card-value">Run #{{ run.run_id }}</div>
-        <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
-          Calculated at: {{ run.run_at }}
-        </div>
-      </div>
-      <div class="meta-card">
-        <div class="meta-card-title">Active SAW Weights Configuration</div>
-        <div class="weights-pills">
-          <span class="weight-tag">People: <strong>{{ "%.0f"|format(run.weights.people * 100) }}%</strong></span>
-          <span class="weight-tag">Vulnerable: <strong>{{ "%.0f"|format(run.weights.vulnerable * 100) }}%</strong></span>
-          <span class="weight-tag">Damage: <strong>{{ "%.0f"|format(run.weights.damage * 100) }}%</strong></span>
-          <span class="weight-tag">Access: <strong>{{ "%.0f"|format(run.weights.access * 100) }}%</strong></span>
-          <span class="weight-tag">Time: <strong>{{ "%.0f"|format(run.weights.time * 100) }}%</strong></span>
-          <span class="weight-tag">Escalation: <strong>{{ "%.0f"|format(run.weights.escalation * 100) }}%</strong></span>
-        </div>
-      </div>
-      <div class="meta-card">
-        <div class="meta-card-title">Triage Summary</div>
-        <div class="meta-card-value">{{ scores|length }} Active Camps Ranked</div>
-        <div style="font-size: 0.85rem; color: var(--accent-teal); margin-top: 4px;">
-          Highest Score: {{ "%.2f"|format(scores[0].score if scores else 0) }} / 100
-        </div>
-      </div>
-    </section>
-
-    <!-- Priority Ranking Table -->
-    <main class="table-card">
-      <table>
-        <thead>
-          <tr>
-            <th style="width: 70px;">Rank</th>
-            <th>Camp Details</th>
-            <th style="width: 120px;">Score</th>
-            <th style="width: 140px;">Status</th>
-            <th>Criteria Breakdown (0.0 to 1.0)</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for camp in scores %}
-          <tr>
-            <!-- Rank Badge -->
-            <td>
-              <span class="rank-badge {% if camp.rank == 1 %}rank-1{% elif camp.rank == 2 %}rank-2{% elif camp.rank == 3 %}rank-3{% else %}rank-other{% endif %}">
-                #{{ camp.rank }}
-              </span>
-            </td>
-
-            <!-- Camp Details -->
-            <td>
-              <div style="font-weight: 600; color: #ffffff;">{{ camp.name }}</div>
-              <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
-                District: <strong>{{ camp.district }}</strong> · Occupancy: <strong>{{ camp.occupancy }}</strong>
-              </div>
-            </td>
-
-            <!-- Score -->
-            <td>
-              <span class="score-badge {% if camp.score >= 70 %}score-high{% elif camp.score >= 40 %}score-med{% else %}score-low{% endif %}">
-                {{ "%.2f"|format(camp.score) }}
-              </span>
-              <div style="font-size: 0.72rem; color: var(--text-muted);">out of 100</div>
-            </td>
-
-            <!-- Escalation Status -->
-            <td>
-              {% if camp.has_escalation %}
-                <span class="urgent-pill">🚨 Escalated</span>
-              {% else %}
-                <span class="normal-pill">Standard</span>
-              {% endif %}
-            </td>
-
-            <!-- Visual Breakdown Bars -->
-            <td>
-              <div class="breakdown-container">
-                <!-- People -->
-                <div class="bar-item">
-                  <div class="bar-label">
-                    <span>People</span>
-                    <span>{{ "%.2f"|format(camp.breakdown.people) }}</span>
-                  </div>
-                  <div class="bar-track">
-                    <div class="bar-fill" style="width: {{ camp.breakdown.people * 100 }}%; background-color: var(--accent-blue);"></div>
-                  </div>
-                </div>
-
-                <!-- Vulnerable -->
-                <div class="bar-item">
-                  <div class="bar-label">
-                    <span>Vuln</span>
-                    <span>{{ "%.2f"|format(camp.breakdown.vulnerable) }}</span>
-                  </div>
-                  <div class="bar-track">
-                    <div class="bar-fill" style="width: {{ camp.breakdown.vulnerable * 100 }}%; background-color: var(--accent-purple);"></div>
-                  </div>
-                </div>
-
-                <!-- Damage -->
-                <div class="bar-item">
-                  <div class="bar-label">
-                    <span>Damage</span>
-                    <span>{{ "%.2f"|format(camp.breakdown.damage) }}</span>
-                  </div>
-                  <div class="bar-track">
-                    <div class="bar-fill" style="width: {{ camp.breakdown.damage * 100 }}%; background-color: var(--accent-red);"></div>
-                  </div>
-                </div>
-
-                <!-- Access -->
-                <div class="bar-item">
-                  <div class="bar-label">
-                    <span>Access</span>
-                    <span>{{ "%.2f"|format(camp.breakdown.access) }}</span>
-                  </div>
-                  <div class="bar-track">
-                    <div class="bar-fill" style="width: {{ camp.breakdown.access * 100 }}%; background-color: var(--accent-orange);"></div>
-                  </div>
-                </div>
-
-                <!-- Time -->
-                <div class="bar-item">
-                  <div class="bar-label">
-                    <span>Time</span>
-                    <span>{{ "%.2f"|format(camp.breakdown.time) }}</span>
-                  </div>
-                  <div class="bar-track">
-                    <div class="bar-fill" style="width: {{ camp.breakdown.time * 100 }}%; background-color: var(--accent-teal);"></div>
-                  </div>
-                </div>
-
-                <!-- Escalation -->
-                <div class="bar-item">
-                  <div class="bar-label">
-                    <span>Urgent</span>
-                    <span>{{ "%.1f"|format(camp.breakdown.escalation) }}</span>
-                  </div>
-                  <div class="bar-track">
-                    <div class="bar-fill" style="width: {{ camp.breakdown.escalation * 100 }}%; background-color: var(--accent-amber);"></div>
-                  </div>
-                </div>
-              </div>
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </main>
-
-    {% else %}
-    <!-- Initial Empty State -->
-    <div class="table-card empty-state">
-      <div style="font-size: 3rem; margin-bottom: 12px;">📋</div>
-      <h3>No Priority Ranking Has Been Calculated Yet</h3>
-      <p>Click the button below to execute the Simple Additive Weighting (SAW) algorithm and calculate the first triage ranking.</p>
-      <form method="POST" action="/priority/run">
-        <button type="submit" class="btn-recalc">
-          ⚡ Calculate First Priority Ranking
-        </button>
-      </form>
+      <p class="text-sm text-slate-600 mt-0.5">
+        Deterministic multi-criteria decision support for relief allocation (waiting time cap: {{ safe_time_cap }}h).
+      </p>
     </div>
+
+    {% if user and user.role == 'admin' %}
+      <button type="button"
+              class="run-priority-btn inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition shrink-0">
+        Run priority
+      </button>
     {% endif %}
-
-    <!-- Evaluator & Methodology Note -->
-    <footer class="info-panel">
-      <strong>Transparent Decision-Support Architecture (Guide Section 8):</strong><br>
-      The priority score is calculated using deterministic <strong>Simple Additive Weighting (SAW)</strong> across six criteria:
-      Occupancy (20%), Demographic Vulnerability (25%), Structural Damage (20%), Access Difficulty (15%), Waiting Time (10%, capped at 72h), and Escalation Flag (10%).
-      Every calculation run archives the exact weights into <code>priority_runs.weights_json</code> for auditability.
-    </footer>
-
   </div>
-</body>
-</html>
+
+  {# ── Feedback Banner ───────────────────────────────────────────────────── #}
+  <div id="priority-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── Weights Disclosure Notice ─────────────────────────────────────────── #}
+  {% if weights and weights.disclosure %}
+    <div class="rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs sm:text-sm text-amber-950">
+      <div class="flex flex-wrap items-center gap-2 font-semibold mb-1">
+        <span>Methodology &amp; Weights Disclosure</span>
+        {% if weights.status %}
+          <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-200/80 text-amber-950">
+            {{ weights.status }}
+          </span>
+        {% endif %}
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white border border-amber-300 text-amber-900">
+          Time cap: {{ safe_time_cap }}h
+        </span>
+      </div>
+      <p class="text-amber-900 leading-relaxed">{{ weights.disclosure }}</p>
+    </div>
+  {% endif %}
+
+  {# ── Summary Cards (when a run exists) ─────────────────────────────────── #}
+  {% if has_run and run %}
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Run Information</div>
+        <div class="text-lg font-bold text-slate-900 mt-1">Run #{{ run.run_id if run.run_id is not none else '—' }}</div>
+        <div class="text-xs text-slate-600 mt-1 break-words">
+          Calculated at: {{ run.run_at if run.run_at is not none else '—' }}
+        </div>
+        {% if run.run_by %}
+          <div class="text-xs text-slate-500 mt-0.5">By: {{ run.run_by }}</div>
+        {% endif %}
+      </div>
+
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+        <div class="flex items-center justify-between gap-2">
+          <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Active SAW Weights</div>
+          <span class="text-xs font-semibold text-slate-600">Cap: {{ safe_time_cap }}h</span>
+        </div>
+        <div class="flex flex-wrap gap-1.5 mt-2">
+          {% for w_key, w_label in weight_items %}
+            {% set w_val = w_map.get(w_key) %}
+            <span class="inline-flex items-center px-2 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs">
+              {{ w_label }}: <strong class="ml-1 text-slate-900">{{ ((w_val|float if w_val is not none else 0) * 100)|round|int }}%</strong>
+            </span>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+        <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Triage Summary</div>
+        <div class="text-lg font-bold text-slate-900 mt-1">{{ safe_total_count }} Ranked Camps</div>
+        <div class="text-xs text-slate-600 mt-1">
+          Showing {{ scores|length if scores else 0 }} on page {{ safe_page }} of {{ safe_total_pages }}
+        </div>
+        <div class="text-xs text-sky-700 font-semibold mt-0.5">
+          Top score on page:
+          {% if scores and scores[0] is defined and scores[0].score is not none %}
+            {{ "%.2f"|format(scores[0].score|float) }} / 100
+          {% else %}
+            —
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  {% endif %}
+
+  {# ── District Filter Form ──────────────────────────────────────────────── #}
+  <form method="get" action="/priority/latest" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
+    <input type="hidden" name="per_page" value="{{ safe_per_page }}">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+      <div class="sm:col-span-2">
+        <label for="f-district" class="block text-xs font-semibold text-slate-700 mb-1">Filter by District</label>
+        <select id="f-district" name="district"
+                class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          <option value="" {% if not district %}selected{% endif %}>All Districts</option>
+          {% for d in (districts or []) %}
+            <option value="{{ d }}" {% if district == d %}selected{% endif %}>{{ d }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="flex items-center gap-2">
+        <button type="submit"
+                class="flex-1 min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+          Filter
+        </button>
+        <a href="/priority/latest?per_page={{ safe_per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+          Reset
+        </a>
+      </div>
+    </div>
+  </form>
+
+  {# ── Ranking List / Empty State ────────────────────────────────────────── #}
+  {% if scores %}
+    {# Mobile Cards (< md, 375px safe) #}
+    <div class="space-y-3 md:hidden">
+      {% for camp in scores %}
+        {% set c_rank = camp.rank if camp.rank is not none else '—' %}
+        {% set c_score = camp.score|float if camp.score is not none else none %}
+        {% set c_bd = camp.breakdown if camp.breakdown is mapping else {} %}
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-start gap-2.5 min-w-0">
+              <span class="inline-flex items-center justify-center w-9 h-9 rounded-full text-sm font-bold shrink-0
+                {% if camp.rank == 1 %}bg-amber-500 text-white
+                {% elif camp.rank == 2 %}bg-slate-600 text-white
+                {% elif camp.rank == 3 %}bg-amber-800 text-white
+                {% else %}bg-slate-100 text-slate-700 border border-slate-300{% endif %}">
+                #{{ c_rank }}
+              </span>
+              <div class="min-w-0">
+                <div class="font-bold text-slate-900 break-words">{{ camp.name or 'Unnamed Camp' }}</div>
+                <div class="text-xs text-slate-600 mt-0.5">
+                  {{ camp.district or '—' }} &middot; Occupancy: {{ camp.occupancy if camp.occupancy is not none else 0 }}
+                </div>
+              </div>
+            </div>
+
+            <div class="text-right shrink-0">
+              <div class="text-lg font-extrabold
+                {% if c_score is not none and c_score >= 70 %}text-rose-600
+                {% elif c_score is not none and c_score >= 40 %}text-amber-600
+                {% elif c_score is not none %}text-emerald-600
+                {% else %}text-slate-500{% endif %}">
+                {{ "%.2f"|format(c_score) if c_score is not none else '—' }}
+              </div>
+              <div class="text-[11px] text-slate-500">/ 100</div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            {% if camp.has_escalation %}
+              <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 border border-rose-200">
+                Escalated
+              </span>
+            {% else %}
+              <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">
+                Standard
+              </span>
+            {% endif %}
+
+            {% if camp.assessment_tier %}
+              <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold border
+                {% if camp.assessment_tier in ('Severe', 'Critical') %}bg-rose-50 text-rose-800 border-rose-200
+                {% elif camp.assessment_tier == 'Moderate' %}bg-amber-50 text-amber-900 border-amber-200
+                {% else %}bg-sky-50 text-sky-800 border-sky-200{% endif %}">
+                Tier: {{ camp.assessment_tier }}
+              </span>
+            {% else %}
+              <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-50 text-slate-500 border border-slate-200">
+                Tier: Unassessed
+              </span>
+            {% endif %}
+
+            {% if camp.damage_override %}
+              <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                Damage Override
+              </span>
+            {% endif %}
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
+            {% for b_key, b_label, b_color in breakdown_items %}
+              {% set b_raw = c_bd.get(b_key) %}
+              {% set b_num = b_raw|float if b_raw is not none else 0.0 %}
+              <div>
+                <div class="flex justify-between text-[11px] text-slate-600 mb-0.5">
+                  <span>{{ b_label }}</span>
+                  <span class="font-mono font-semibold text-slate-800">{{ "%.2f"|format(b_num) if b_raw is not none else '—' }}</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                  <div class="h-full rounded-full {{ b_color }}" style="width: {{ [0, [(b_num * 100)|round|int, 100]|min]|max }}%;"></div>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+
+    {# Desktop Table (md+) #}
+    <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+              <th class="px-4 py-3 w-20">Rank</th>
+              <th class="px-4 py-3">Camp Details</th>
+              <th class="px-4 py-3 w-28">Score</th>
+              <th class="px-4 py-3">Status &amp; Assessment</th>
+              <th class="px-4 py-3">Criteria Breakdown (0.0 to 1.0)</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200">
+            {% for camp in scores %}
+              {% set c_rank = camp.rank if camp.rank is not none else '—' %}
+              {% set c_score = camp.score|float if camp.score is not none else none %}
+              {% set c_bd = camp.breakdown if camp.breakdown is mapping else {} %}
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-3 align-middle">
+                  <span class="inline-flex items-center justify-center w-9 h-9 rounded-full text-sm font-bold
+                    {% if camp.rank == 1 %}bg-amber-500 text-white
+                    {% elif camp.rank == 2 %}bg-slate-600 text-white
+                    {% elif camp.rank == 3 %}bg-amber-800 text-white
+                    {% else %}bg-slate-100 text-slate-700 border border-slate-300{% endif %}">
+                    #{{ c_rank }}
+                  </span>
+                </td>
+
+                <td class="px-4 py-3 align-middle">
+                  <div class="font-semibold text-slate-900">{{ camp.name or 'Unnamed Camp' }}</div>
+                  <div class="text-xs text-slate-600 mt-0.5">
+                    District: <strong>{{ camp.district or '—' }}</strong> &middot;
+                    Occupancy: <strong>{{ camp.occupancy if camp.occupancy is not none else 0 }}</strong>
+                  </div>
+                </td>
+
+                <td class="px-4 py-3 align-middle whitespace-nowrap">
+                  <div class="text-lg font-extrabold
+                    {% if c_score is not none and c_score >= 70 %}text-rose-600
+                    {% elif c_score is not none and c_score >= 40 %}text-amber-600
+                    {% elif c_score is not none %}text-emerald-600
+                    {% else %}text-slate-500{% endif %}">
+                    {{ "%.2f"|format(c_score) if c_score is not none else '—' }}
+                  </div>
+                  <div class="text-[11px] text-slate-500">out of 100</div>
+                </td>
+
+                <td class="px-4 py-3 align-middle">
+                  <div class="flex flex-wrap gap-1.5">
+                    {% if camp.has_escalation %}
+                      <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 border border-rose-200">
+                        Escalated
+                      </span>
+                    {% else %}
+                      <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">
+                        Standard
+                      </span>
+                    {% endif %}
+
+                    {% if camp.assessment_tier %}
+                      <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold border
+                        {% if camp.assessment_tier in ('Severe', 'Critical') %}bg-rose-50 text-rose-800 border-rose-200
+                        {% elif camp.assessment_tier == 'Moderate' %}bg-amber-50 text-amber-900 border-amber-200
+                        {% else %}bg-sky-50 text-sky-800 border-sky-200{% endif %}">
+                        Tier: {{ camp.assessment_tier }}
+                      </span>
+                    {% else %}
+                      <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-medium bg-slate-50 text-slate-500 border border-slate-200">
+                        Tier: Unassessed
+                      </span>
+                    {% endif %}
+
+                    {% if camp.damage_override %}
+                      <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                        Damage Override
+                      </span>
+                    {% endif %}
+                  </div>
+                </td>
+
+                <td class="px-4 py-3 align-middle">
+                  <div class="grid grid-cols-3 gap-x-3 gap-y-1.5 min-w-[260px]">
+                    {% for b_key, b_label, b_color in breakdown_items %}
+                      {% set b_raw = c_bd.get(b_key) %}
+                      {% set b_num = b_raw|float if b_raw is not none else 0.0 %}
+                      <div>
+                        <div class="flex justify-between text-[11px] text-slate-600 mb-0.5">
+                          <span>{{ b_label }}</span>
+                          <span class="font-mono font-semibold text-slate-800">{{ "%.2f"|format(b_num) if b_raw is not none else '—' }}</span>
+                        </div>
+                        <div class="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                          <div class="h-full rounded-full {{ b_color }}" style="width: {{ [0, [(b_num * 100)|round|int, 100]|min]|max }}%;"></div>
+                        </div>
+                      </div>
+                    {% endfor %}
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {% else %}
+    {# Empty state shown whenever scores is empty — even when has_run is true #}
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center shadow-sm space-y-4">
+      <div class="text-base font-bold text-slate-900">
+        {{ empty_message or "No priority ranking data available." }}
+      </div>
+      {% if not has_run %}
+        <p class="text-sm text-slate-600 max-w-md mx-auto">
+          Run the deterministic Simple Additive Weighting (SAW) calculation to score open camps in the active disaster.
+        </p>
+        {% if user and user.role == 'admin' %}
+          <button type="button"
+                  class="run-priority-btn inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition">
+            Run priority
+          </button>
+        {% endif %}
+      {% else %}
+        <div>
+          <a href="/priority/latest?per_page={{ safe_per_page }}"
+             class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700">
+            View all ranked camps
+          </a>
+        </div>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {# ── Pagination Summary Bar ────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm shadow-sm">
+    <div class="text-slate-600">
+      Page <span class="font-semibold text-slate-900">{{ safe_page }}</span> of
+      <span class="font-semibold text-slate-900">{{ safe_total_pages }}</span>
+      ({{ safe_total_count }} total ranked camps, {{ safe_per_page }}/page)
+    </div>
+    <div class="flex items-center gap-2">
+      {% if safe_page > 1 %}
+        <a href="/priority/latest?page={{ safe_page - 1 }}&amp;per_page={{ safe_per_page }}{% if district %}&amp;district={{ district|urlencode }}{% endif %}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+          &larr; Prev
+        </a>
+      {% endif %}
+      {% if safe_page < safe_total_pages %}
+        <a href="/priority/latest?page={{ safe_page + 1 }}&amp;per_page={{ safe_per_page }}{% if district %}&amp;district={{ district|urlencode }}{% endif %}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+          Next &rarr;
+        </a>
+      {% endif %}
+    </div>
+  </div>
+
+  {# ── Methodology Note ──────────────────────────────────────────────────── #}
+  <div class="bg-slate-100 border border-slate-200 rounded-2xl p-4 text-xs sm:text-sm text-slate-700 leading-relaxed">
+    <strong class="text-slate-900">Transparent Decision-Support Architecture:</strong>
+    Priority scores use deterministic Simple Additive Weighting (SAW) across Occupancy, Demographic Vulnerability, Structural Damage, Access Difficulty, Waiting Time (capped at {{ safe_time_cap }}h), and Escalation Flag, with exact weights archived per run.
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const feedback = document.getElementById("priority-feedback");
+    const buttons = document.querySelectorAll(".run-priority-btn");
+
+    function showFeedback(message, isOk) {
+      if (!feedback) return;
+      feedback.textContent = message;
+      feedback.className = "rounded-2xl border px-4 py-3 text-sm font-medium " + (
+        isOk
+          ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+          : "border-rose-200 bg-rose-50 text-rose-900"
+      );
+      feedback.classList.remove("hidden");
+    }
+
+    buttons.forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        buttons.forEach(function (b) {
+          b.disabled = true;
+          b.textContent = "Running...";
+        });
+        showFeedback("Calculating camp priority rankings...", true);
+
+        try {
+          const resp = await fetch("/priority/run", {
+            method: "POST",
+            headers: { "Accept": "application/json" }
+          });
+          let data = {};
+          try {
+            data = await resp.json();
+          } catch (_) {
+            data = {};
+          }
+
+          if (!resp.ok) {
+            const errMsg = (data && data.detail) ? data.detail : ("Failed to calculate priority (" + resp.status + ").");
+            showFeedback(errMsg, false);
+            buttons.forEach(function (b) {
+              b.disabled = false;
+              b.textContent = "Run priority";
+            });
+            return;
+          }
+
+          const count = typeof data.camps_ranked === "number" ? data.camps_ranked : 0;
+          showFeedback("Priority ranking completed (" + count + " camps ranked). Reloading...", true);
+          window.location.reload();
+        } catch (err) {
+          showFeedback("Network error while calculating priority. Please try again.", false);
+          buttons.forEach(function (b) {
+            b.disabled = false;
+            b.textContent = "Run priority";
+          });
+        }
+      });
+    });
+  })();
+</script>
+{% endblock %}
