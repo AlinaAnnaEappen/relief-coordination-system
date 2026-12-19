@@ -1180,6 +1180,138 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
         self.assertEqual(r_ack.status_code, 303)
         self.assertEqual(r_ack.headers["location"], f"/requests/{created_row['request_id']}")
 
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_anomaly_422_json_has_code_and_other_422s_have_no_code(self, mock_get_conn, mock_forecast):
+        """JSON 422 includes code='ANOMALY_PROMPT' only for anomaly prompts, not standard validation 422s."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=officer_user):
+            # 1. Anomaly 422 JSON -> has code ANOMALY_PROMPT plus existing errors, detail, and message text
+            mock_cur.fetchone.side_effect = [self._camp_with_updates(5)]
+            mock_cur.fetchall.side_effect = [
+                [],
+                [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+            ]
+            r_anom = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 1, "qty": 900}]},
+            )
+            self.assertEqual(r_anom.status_code, 422)
+            anom_body = r_anom.json()
+            self.assertEqual(anom_body.get("code"), "ANOMALY_PROMPT")
+            self.assertEqual(anom_body["errors"], anom_body["detail"])
+            self.assertIn("outside the expected daily range", anom_body["errors"][0].lower())
+            self.assertIn("helps the district office plan", anom_body["errors"][0].lower())
+
+            # 2. Other 422s (empty items, qty <= 0, duplicate item) -> no "code" key
+            bad_payloads = [
+                {"camp_id": 1, "items": []},
+                {"camp_id": 1, "items": [{"item_id": 1, "qty": 0}]},
+                {"camp_id": 1, "items": [{"item_id": 1, "qty": 5}, {"item_id": 1, "qty": 10}]},
+            ]
+            for payload in bad_payloads:
+                mock_cur.fetchone.side_effect = [self._camp_with_updates(5)]
+                r_bad = client.post("/requests", json=payload)
+                self.assertEqual(r_bad.status_code, 422)
+                bad_body = r_bad.json()
+                self.assertIn("errors", bad_body)
+                self.assertIn("detail", bad_body)
+                self.assertNotIn("code", bad_body)
+
+    @patch("routers.requests_router.get_conn")
+    def test_get_request_detail_json_includes_extras_and_html_still_works(self, mock_get_conn):
+        """GET /requests/{id} JSON returns is_draft, auto_generated, is_anomaly, anomaly_reason; HTML detail works."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        officer_user = {
+            "user_id": 2,
+            "username": "officer1",
+            "full_name": "Officer Camp 1",
+            "role": "camp_officer",
+            "camp_id": 1,
+            "disaster_id": 1,
+        }
+
+        base_req = {
+            "request_id": 77,
+            "disaster_id": 1,
+            "camp_id": 1,
+            "camp_name": "St. Mary HSS Relief Camp",
+            "district": "Alappuzha",
+            "camp_status": "open",
+            "submitted_by": 2,
+            "submitted_by_name": "Officer Camp 1",
+            "status": "pending",
+            "escalated": False,
+            "emergency_override_approved": False,
+            "comment": "Standard resupply",
+            "created_at": "2026-12-16T06:00:00",
+        }
+        items_rows = [
+            {
+                "request_item_id": 10,
+                "request_id": 77,
+                "item_id": 1,
+                "item_code": "FW01",
+                "item_name": "Drinking water",
+                "unit": "litre",
+                "group_code": "FW",
+                "emergency_eligible": True,
+                "approval_status": "approved",
+                "qty_requested": 100,
+                "qty_allocated": 0,
+                "qty_pending": 100,
+            }
+        ]
+
+        scenarios = [
+            ("normal", {"is_draft": False, "auto_generated": False, "is_anomaly": False, "anomaly_reason": None}),
+            ("draft", {"is_draft": True, "auto_generated": True, "is_anomaly": False, "anomaly_reason": None}),
+            ("anomaly", {"is_draft": False, "auto_generated": False, "is_anomaly": True, "anomaly_reason": "Boat evacuees arrived"}),
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=officer_user):
+            for label, extras in scenarios:
+                with self.subTest(scenario=label):
+                    mock_cur.fetchone.side_effect = [dict(base_req), dict(extras)]
+                    mock_cur.fetchall.side_effect = [list(items_rows)]
+                    r_json = client.get("/requests/77", headers={"Accept": "application/json"})
+                    self.assertEqual(r_json.status_code, 200)
+                    body = r_json.json()
+                    self.assertEqual(body["request_id"], 77)
+                    self.assertEqual(body["is_draft"], extras["is_draft"])
+                    self.assertEqual(body["auto_generated"], extras["auto_generated"])
+                    self.assertEqual(body["is_anomaly"], extras["is_anomaly"])
+                    self.assertEqual(body["anomaly_reason"], extras["anomaly_reason"])
+                    self.assertEqual(len(body["items"]), 1)
+
+            # Verify existing HTML detail rendering still works
+            mock_cur.fetchone.side_effect = [
+                dict(base_req),
+                {"is_draft": True, "auto_generated": True, "is_anomaly": True, "anomaly_reason": "Boat evacuees arrived"},
+            ]
+            mock_cur.fetchall.side_effect = [list(items_rows)]
+            r_html = client.get("/requests/77", headers={"Accept": "text/html"})
+            self.assertEqual(r_html.status_code, 200)
+            self.assertIn("Request #77", r_html.text)
+            self.assertIn("Confirm Draft", r_html.text)
+            self.assertIn("Forecast Anomaly Flagged", r_html.text)
+            self.assertIn("Boat evacuees arrived", r_html.text)
+
 
 if __name__ == "__main__":
     unittest.main()
