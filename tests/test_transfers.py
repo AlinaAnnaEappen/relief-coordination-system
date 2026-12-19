@@ -36,6 +36,7 @@ from engines.transfer_engine import (
     suggest_transfers,
 )
 from main import app
+from routers.hubs_router import _compute_transfer_allowed_actions
 
 
 def _db_available() -> bool:
@@ -1633,6 +1634,147 @@ class TestTransferRoutesMocked(unittest.TestCase):
             "disaster_id": 1,
         }
         self.assertEqual(self.client.post("/transfers/10/cancel").status_code, 403)
+
+    def _sample_transfer_view_row(self, **overrides):
+        base = {
+            "transfer_id": 10,
+            "disaster_id": 1,
+            "from_hub_id": 1,
+            "to_hub_id": 2,
+            "item_id": 5,
+            "qty": 25,
+            "status": "suggested",
+            "reason": "Rebalance",
+            "suggested_at": datetime(2026, 12, 10, tzinfo=timezone.utc),
+            "approved_by": None,
+            "approved_at": None,
+            "dispatched_by": None,
+            "dispatched_at": None,
+            "completed_by": None,
+            "completed_at": None,
+            "from_hub_name": "Hub A",
+            "to_hub_name": "Hub B",
+            "item_code": "FW02",
+            "item_name": "Rice",
+            "unit": "kg",
+        }
+        base.update(overrides)
+        return base
+
+    def test_route_get_transfers_admin_allowed_actions_and_viewer_keys(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 1,
+            "username": "admin1",
+            "role": "admin",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        rows = [
+            self._sample_transfer_view_row(transfer_id=101, status="suggested"),
+            self._sample_transfer_view_row(transfer_id=102, status="approved"),
+            self._sample_transfer_view_row(transfer_id=103, status="dispatched"),
+            self._sample_transfer_view_row(transfer_id=104, status="completed"),
+            self._sample_transfer_view_row(transfer_id=105, status="cancelled"),
+        ]
+        for path in ("/transfers", "/transfers?format=json"):
+            conn, _ = self._mock_conn(
+                fetchone_seq=[{"disaster_id": 1}, {"total_count": len(rows)}],
+                fetchall_seq=[rows],
+            )
+            with patch("routers.hubs_router.get_conn", return_value=conn):
+                resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["user_role"], "admin")
+            self.assertIn("user_hub_id", body)
+            self.assertIsNone(body["user_hub_id"])
+
+            by_id = {r["transfer_id"]: r["allowed_actions"] for r in body["transfers"]}
+            self.assertIn("approve", by_id[101])
+            self.assertIn("cancel", by_id[101])
+            self.assertEqual(by_id[102], ["cancel"])
+            self.assertEqual(by_id[103], [])
+            self.assertEqual(by_id[104], [])
+            self.assertEqual(by_id[105], [])
+            for actions in by_id.values():
+                self.assertNotIn("dispatch", actions)
+                self.assertNotIn("confirm", actions)
+            conn.close.assert_called_once()
+
+    def test_route_get_transfers_source_coordinator_sees_dispatch_on_approved_only(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 3,
+            "username": "coord_hub1",
+            "role": "hub_coordinator",
+            "hub_id": 1,
+            "disaster_id": 1,
+        }
+        rows = [
+            self._sample_transfer_view_row(transfer_id=201, from_hub_id=1, to_hub_id=2, status="suggested"),
+            self._sample_transfer_view_row(transfer_id=202, from_hub_id=1, to_hub_id=2, status="approved"),
+            self._sample_transfer_view_row(transfer_id=203, from_hub_id=1, to_hub_id=2, status="dispatched"),
+            self._sample_transfer_view_row(transfer_id=204, from_hub_id=1, to_hub_id=2, status="completed"),
+            self._sample_transfer_view_row(transfer_id=205, from_hub_id=2, to_hub_id=1, status="approved"),
+        ]
+        conn, _ = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": len(rows)}],
+            fetchall_seq=[rows],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn):
+            resp = self.client.get("/transfers")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["user_role"], "hub_coordinator")
+        self.assertEqual(body["user_hub_id"], 1)
+
+        by_id = {r["transfer_id"]: r["allowed_actions"] for r in body["transfers"]}
+        self.assertEqual(by_id[201], [])
+        self.assertEqual(by_id[202], ["dispatch"])
+        self.assertEqual(by_id[203], [])
+        self.assertEqual(by_id[204], [])
+        self.assertEqual(by_id[205], [])
+        conn.close.assert_called_once()
+
+    def test_route_get_transfers_dest_coordinator_sees_confirm_on_dispatched_only(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 4,
+            "username": "coord_hub2",
+            "role": "hub_coordinator",
+            "hub_id": 2,
+            "disaster_id": 1,
+        }
+        rows = [
+            self._sample_transfer_view_row(transfer_id=301, from_hub_id=1, to_hub_id=2, status="suggested"),
+            self._sample_transfer_view_row(transfer_id=302, from_hub_id=1, to_hub_id=2, status="approved"),
+            self._sample_transfer_view_row(transfer_id=303, from_hub_id=1, to_hub_id=2, status="dispatched"),
+            self._sample_transfer_view_row(transfer_id=304, from_hub_id=1, to_hub_id=2, status="completed"),
+            self._sample_transfer_view_row(transfer_id=305, from_hub_id=2, to_hub_id=3, status="dispatched"),
+        ]
+        conn, _ = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": len(rows)}],
+            fetchall_seq=[rows],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn):
+            resp = self.client.get("/transfers?format=json")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["user_role"], "hub_coordinator")
+        self.assertEqual(body["user_hub_id"], 2)
+
+        by_id = {r["transfer_id"]: r["allowed_actions"] for r in body["transfers"]}
+        self.assertEqual(by_id[301], [])
+        self.assertEqual(by_id[302], [])
+        self.assertEqual(by_id[303], ["confirm"])
+        self.assertEqual(by_id[304], [])
+        self.assertEqual(by_id[305], [])
+        conn.close.assert_called_once()
+
+    def test_compute_allowed_actions_coordinator_with_no_hub_returns_empty_list(self):
+        for st in ("suggested", "approved", "dispatched", "completed", "cancelled"):
+            row = self._sample_transfer_view_row(from_hub_id=1, to_hub_id=2, status=st)
+            self.assertEqual(_compute_transfer_allowed_actions(row, "hub_coordinator", None), [])
+            edge_row = self._sample_transfer_view_row(from_hub_id=None, to_hub_id=None, status=st)
+            self.assertEqual(_compute_transfer_allowed_actions(edge_row, "hub_coordinator", None), [])
 
 
 @unittest.skipUnless(_db_available(), "Phase 2 database schema not applied or PostgreSQL not reachable")
