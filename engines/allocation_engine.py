@@ -121,6 +121,7 @@ def plan_allocation(
     camp_assigned_hub: Optional[Dict[int, int]] = None,
     override_camp_ids: Optional[Set[int]] = None,
     blocked_pairs: Optional[Set[Tuple[int, int]]] = None,
+    shortages_out: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, int]]:
     """
     PURE deterministic planner (no DB side effects, never mutates inputs).
@@ -269,6 +270,50 @@ def plan_allocation(
 
                 if not progressed:
                     break
+
+    def classify_shortage_reason(cid: int, iid: int) -> str:
+        """
+        Determine why (cid, iid) remained unmet using reachability and initial hub_stock:
+        - 'exhausted_by_priority': a reachable hub had initial stock that was consumed.
+        - 'blocked': no reachable hub had stock, but a blocked hub held stock.
+        - 'no_stock': reachable hubs (or all hubs) had zero stock of this item.
+        """
+        reachable_had_stock = any(
+            is_reachable(cid, hid) and int(items.get(iid, 0)) > 0
+            for hid, items in hub_stock.items()
+        )
+        if reachable_had_stock:
+            return "exhausted_by_priority"
+
+        blocked_had_stock = any(
+            not is_reachable(cid, hid) and int(items.get(iid, 0)) > 0
+            for hid, items in hub_stock.items()
+        )
+        if blocked_had_stock:
+            return "blocked"
+
+        return "no_stock"
+
+    if shortages_out is not None:
+        fallback_rank = len(ranked_camp_ids)
+        shortage_pairs = sorted(
+            (
+                (cid, iid, int(unmet))
+                for cid, item_map in needs_left.items()
+                for iid, unmet in item_map.items()
+                if int(unmet) > 0
+            ),
+            key=lambda pair: (tie_order.get(pair[0], fallback_rank), pair[0], pair[1]),
+        )
+        for cid, iid, unmet in shortage_pairs:
+            shortages_out.append(
+                {
+                    "camp_id": int(cid),
+                    "item_id": int(iid),
+                    "unmet_qty": unmet,
+                    "reason": classify_shortage_reason(cid, iid),
+                }
+            )
 
     # Preserve deterministic output order by priority rank then hub_id, item_id
     result: List[Dict[str, int]] = []
@@ -514,6 +559,7 @@ def run_allocation(
                 for hid, (hlat, hlon) in hubs_geo.items():
                     distances[(cid, hid)] = calculate_haversine_metres(clat, clon, hlat, hlon)
 
+    shortages: List[Dict[str, Any]] = []
     planned_allocations = plan_allocation(
         ranked_camp_ids=ranked_camp_ids,
         open_needs=open_needs,
@@ -524,6 +570,7 @@ def run_allocation(
         camp_assigned_hub=camp_assigned_hub,
         override_camp_ids=override_camp_ids,
         blocked_pairs=blocked_pairs,
+        shortages_out=shortages,
     )
 
     try:
@@ -708,4 +755,5 @@ def run_allocation(
         "priority_run_id": p_run_id,
         "allocations_count": len(planned_allocations),
         "allocations": planned_allocations,
+        "shortages": shortages,
     }
