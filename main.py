@@ -3,6 +3,7 @@
 
 from contextlib import asynccontextmanager
 import logging
+import os
 from pathlib import Path
 from urllib.parse import quote
 
@@ -39,6 +40,11 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Start the 6 AM daily draft scheduler on startup and shut it down cleanly on exit."""
+    if os.getenv("DISABLE_SCHEDULER", "").strip().lower() in ("1", "true", "yes"):
+        logger.info("Scheduler disabled by DISABLE_SCHEDULER")
+        yield
+        return
+
     try:
         start_scheduler()
     except Exception:
