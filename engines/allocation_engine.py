@@ -340,240 +340,254 @@ def run_allocation(
     Executes a complete disaster-scoped allocation cycle inside ONE ACID transaction
     using deterministic FOR UPDATE stock & request locks and FEFO perishable batches.
     """
-    with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        # Step 1: Identify active disaster and priority run
-        if priority_run_id is None:
-            if disaster_id is None:
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # Step 1: Identify active disaster, acquire per-disaster lock, and resolve priority run
+            if priority_run_id is None:
+                if disaster_id is None:
+                    cur.execute(
+                        """
+                        SELECT disaster_id
+                        FROM disasters
+                        ORDER BY (status = 'active') DESC, disaster_id DESC
+                        LIMIT 1;
+                        """
+                    )
+                    d_row = cur.fetchone()
+                    active_disaster_id = int(d_row["disaster_id"]) if d_row else 1
+                else:
+                    active_disaster_id = int(disaster_id)
+
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('run_allocation'), %s);",
+                    (active_disaster_id,),
+                )
+
                 cur.execute(
                     """
-                    SELECT disaster_id
-                    FROM disasters
-                    ORDER BY (status = 'active') DESC, disaster_id DESC
+                    SELECT run_id, disaster_id
+                    FROM priority_runs
+                    WHERE disaster_id = %s
+                    ORDER BY run_at DESC, run_id DESC
                     LIMIT 1;
-                    """
+                    """,
+                    (active_disaster_id,),
                 )
-                d_row = cur.fetchone()
-                active_disaster_id = d_row["disaster_id"] if d_row else 1
+                latest_run = cur.fetchone()
+                if not latest_run:
+                    raise ValueError("No priority ranking found. Admin must run Priority Ranking before Allocation.")
+                p_run_id = latest_run["run_id"]
             else:
-                active_disaster_id = int(disaster_id)
+                p_run_id = priority_run_id
+                cur.execute("SELECT disaster_id FROM priority_runs WHERE run_id = %s;", (p_run_id,))
+                p_row = cur.fetchone()
+                active_disaster_id = int(p_row["disaster_id"]) if p_row else int(disaster_id or 1)
 
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('run_allocation'), %s);",
+                    (active_disaster_id,),
+                )
+
+            # Expire stale donor pledges before computing net needs
             cur.execute(
                 """
-                SELECT run_id, disaster_id
-                FROM priority_runs
+                UPDATE donations
+                SET status = 'expired'
                 WHERE disaster_id = %s
-                ORDER BY run_at DESC, run_id DESC
-                LIMIT 1;
+                  AND status = 'pledged'
+                  AND expires_at IS NOT NULL
+                  AND expires_at <= now();
                 """,
                 (active_disaster_id,),
             )
-            latest_run = cur.fetchone()
-            if not latest_run:
-                raise ValueError("No priority ranking found. Admin must run Priority Ranking before Allocation.")
-            p_run_id = latest_run["run_id"]
-        else:
-            p_run_id = priority_run_id
-            cur.execute("SELECT disaster_id FROM priority_runs WHERE run_id = %s;", (p_run_id,))
-            p_row = cur.fetchone()
-            active_disaster_id = p_row["disaster_id"] if p_row else (disaster_id or 1)
 
-        # Expire stale donor pledges before computing net needs
-        cur.execute(
-            """
-            UPDATE donations
-            SET status = 'expired'
-            WHERE disaster_id = %s
-              AND status = 'pledged'
-              AND expires_at IS NOT NULL
-              AND expires_at <= now();
-            """,
-            (active_disaster_id,),
-        )
-
-        # Ranked camp IDs & scores
-        cur.execute(
-            """
-            SELECT camp_id, rank, score
-            FROM priority_scores
-            WHERE run_id = %s
-            ORDER BY rank ASC, camp_id ASC;
-            """,
-            (p_run_id,),
-        )
-        ranked_camps = cur.fetchall()
-        if not ranked_camps:
-            raise ValueError(f"Priority run #{p_run_id} contains no ranked camps.")
-
-        ranked_camp_ids = [row["camp_id"] for row in ranked_camps]
-        camp_scores = {row["camp_id"]: float(row["score"]) for row in ranked_camps}
-
-        # Step 2: Open net needs (excluding unconfirmed drafts, unapproved items, and active pledges)
-        cur.execute(
-            """
-            WITH raw_needs AS (
-                SELECT r.camp_id,
-                       ri.item_id,
-                       SUM(ri.qty_requested - ri.qty_allocated) AS unmet,
-                       BOOL_OR(r.escalated) AS has_emergency,
-                       BOOL_OR(r.emergency_override_approved) AS has_override
-                FROM requests r
-                JOIN request_items ri ON r.request_id = ri.request_id
-                JOIN disaster_camps dc ON dc.disaster_id = r.disaster_id AND dc.camp_id = r.camp_id
-                WHERE r.disaster_id = %s
-                  AND dc.status = 'open'
-                  AND r.is_draft = FALSE
-                  AND r.status IN ('pending', 'partially_allocated')
-                  AND ri.approval_status = 'approved'
-                  AND (ri.qty_requested - ri.qty_allocated) > 0
-                GROUP BY r.camp_id, ri.item_id
-            ),
-            pledged_needs AS (
-                SELECT d.assigned_camp_id AS camp_id,
-                       di.item_id,
-                       SUM(di.qty) AS pledged_qty
-                FROM donations d
-                JOIN donation_items di ON d.donation_id = di.donation_id
-                WHERE d.disaster_id = %s
-                  AND d.destination_type = 'camp'
-                  AND d.status = 'pledged'
-                  AND (d.expires_at IS NULL OR d.expires_at > now())
-                GROUP BY d.assigned_camp_id, di.item_id
-            )
-            SELECT rn.camp_id,
-                   rn.item_id,
-                   GREATEST(0, rn.unmet - COALESCE(pn.pledged_qty, 0)) AS still_needed,
-                   rn.has_emergency,
-                   rn.has_override
-            FROM raw_needs rn
-            LEFT JOIN pledged_needs pn ON rn.camp_id = pn.camp_id AND rn.item_id = pn.item_id
-            WHERE GREATEST(0, rn.unmet - COALESCE(pn.pledged_qty, 0)) > 0;
-            """,
-            (active_disaster_id, active_disaster_id),
-        )
-        needs_rows = cur.fetchall()
-        open_needs: Dict[int, Dict[int, int]] = {}
-        emergency_camp_ids: Set[int] = set()
-        override_camp_ids: Set[int] = set()
-        for row in needs_rows:
-            cid = row["camp_id"]
-            iid = row["item_id"]
-            open_needs.setdefault(cid, {})[iid] = int(row["still_needed"])
-            if row["has_emergency"]:
-                emergency_camp_ids.add(cid)
-            if row["has_override"]:
-                override_camp_ids.add(cid)
-
-        # Step 3: Allocatable stock for active hubs in this disaster (excluding expired batches)
-        cur.execute(
-            """
-            WITH expired_per_hub_item AS (
-                SELECT hub_id, item_id, SUM(qty_remaining) AS expired_qty
-                FROM stock_batches
-                WHERE qty_remaining > 0
-                  AND expiry_date IS NOT NULL
-                  AND expiry_date < CURRENT_DATE
-                GROUP BY hub_id, item_id
-            )
-            SELECT s.hub_id, s.item_id,
-                   GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) AS qty_usable
-            FROM stock s
-            JOIN disaster_hubs dh ON s.hub_id = dh.hub_id
-            LEFT JOIN expired_per_hub_item ep ON s.hub_id = ep.hub_id AND s.item_id = ep.item_id
-            WHERE dh.disaster_id = %s
-              AND dh.status = 'active'
-              AND GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) > 0;
-            """,
-            (active_disaster_id,),
-        )
-        hub_stock: Dict[int, Dict[int, int]] = {}
-        for row in cur.fetchall():
-            hub_stock.setdefault(row["hub_id"], {})[row["item_id"]] = int(row["qty_usable"])
-
-        # Step 4: Camp-to-hub assignments and reachability blocks
-        cur.execute(
-            """
-            SELECT camp_id, hub_id
-            FROM camp_hub_assignments
-            WHERE disaster_id = %s AND assigned_to IS NULL;
-            """,
-            (active_disaster_id,),
-        )
-        camp_assigned_hub = {r["camp_id"]: r["hub_id"] for r in cur.fetchall()}
-
-        cur.execute(
-            """
-            SELECT camp_id, hub_id
-            FROM camp_hub_blocks
-            WHERE disaster_id = %s AND cleared_at IS NULL;
-            """,
-            (active_disaster_id,),
-        )
-        blocked_pairs = {(r["camp_id"], r["hub_id"]) for r in cur.fetchall()}
-
-        # Step 5: Distances between open camps and active hubs in this disaster
-        distances: Dict[Tuple[int, int], float] = {}
-        try:
+            # Ranked camp IDs & scores
             cur.execute(
                 """
-                SELECT dc.camp_id, dh.hub_id,
-                       ST_Distance(
-                         ST_SetSRID(ST_MakePoint(o.longitude, o.latitude), 4326)::geography,
-                         ST_SetSRID(ST_MakePoint(c.longitude, c.latitude), 4326)::geography
-                       ) AS metres
-                FROM disaster_camps dc
-                JOIN camps c ON dc.camp_id = c.camp_id
-                CROSS JOIN disaster_hubs dh
-                JOIN offices o ON dh.office_id = o.office_id
-                WHERE dc.disaster_id = %s
-                  AND dc.status = 'open'
-                  AND dh.disaster_id = %s
-                  AND dh.status = 'active';
+                SELECT camp_id, rank, score
+                FROM priority_scores
+                WHERE run_id = %s
+                ORDER BY rank ASC, camp_id ASC;
+                """,
+                (p_run_id,),
+            )
+            ranked_camps = cur.fetchall()
+            if not ranked_camps:
+                raise ValueError(f"Priority run #{p_run_id} contains no ranked camps.")
+
+            ranked_camp_ids = [row["camp_id"] for row in ranked_camps]
+            camp_scores = {row["camp_id"]: float(row["score"]) for row in ranked_camps}
+
+            # Step 2: Open net needs (excluding unconfirmed drafts, unapproved items, and active pledges)
+            cur.execute(
+                """
+                WITH raw_needs AS (
+                    SELECT r.camp_id,
+                           ri.item_id,
+                           SUM(ri.qty_requested - ri.qty_allocated) AS unmet,
+                           BOOL_OR(r.escalated) AS has_emergency,
+                           BOOL_OR(r.emergency_override_approved) AS has_override
+                    FROM requests r
+                    JOIN request_items ri ON r.request_id = ri.request_id
+                    JOIN disaster_camps dc ON dc.disaster_id = r.disaster_id AND dc.camp_id = r.camp_id
+                    WHERE r.disaster_id = %s
+                      AND dc.status = 'open'
+                      AND r.is_draft = FALSE
+                      AND r.status IN ('pending', 'partially_allocated')
+                      AND ri.approval_status = 'approved'
+                      AND (ri.qty_requested - ri.qty_allocated) > 0
+                    GROUP BY r.camp_id, ri.item_id
+                ),
+                pledged_needs AS (
+                    SELECT d.assigned_camp_id AS camp_id,
+                           di.item_id,
+                           SUM(di.qty) AS pledged_qty
+                    FROM donations d
+                    JOIN donation_items di ON d.donation_id = di.donation_id
+                    WHERE d.disaster_id = %s
+                      AND d.destination_type = 'camp'
+                      AND d.status = 'pledged'
+                      AND (d.expires_at IS NULL OR d.expires_at > now())
+                    GROUP BY d.assigned_camp_id, di.item_id
+                )
+                SELECT rn.camp_id,
+                       rn.item_id,
+                       GREATEST(0, rn.unmet - COALESCE(pn.pledged_qty, 0)) AS still_needed,
+                       rn.has_emergency,
+                       rn.has_override
+                FROM raw_needs rn
+                LEFT JOIN pledged_needs pn ON rn.camp_id = pn.camp_id AND rn.item_id = pn.item_id
+                WHERE GREATEST(0, rn.unmet - COALESCE(pn.pledged_qty, 0)) > 0;
                 """,
                 (active_disaster_id, active_disaster_id),
             )
+            needs_rows = cur.fetchall()
+            open_needs: Dict[int, Dict[int, int]] = {}
+            emergency_camp_ids: Set[int] = set()
+            override_camp_ids: Set[int] = set()
+            for row in needs_rows:
+                cid = row["camp_id"]
+                iid = row["item_id"]
+                open_needs.setdefault(cid, {})[iid] = int(row["still_needed"])
+                if row["has_emergency"]:
+                    emergency_camp_ids.add(cid)
+                if row["has_override"]:
+                    override_camp_ids.add(cid)
+
+            # Step 3: Allocatable stock for active hubs in this disaster (excluding expired batches)
+            cur.execute(
+                """
+                WITH expired_per_hub_item AS (
+                    SELECT hub_id, item_id, SUM(qty_remaining) AS expired_qty
+                    FROM stock_batches
+                    WHERE qty_remaining > 0
+                      AND expiry_date IS NOT NULL
+                      AND expiry_date < CURRENT_DATE
+                    GROUP BY hub_id, item_id
+                )
+                SELECT s.hub_id, s.item_id,
+                       GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) AS qty_usable
+                FROM stock s
+                JOIN disaster_hubs dh ON s.hub_id = dh.hub_id
+                LEFT JOIN expired_per_hub_item ep ON s.hub_id = ep.hub_id AND s.item_id = ep.item_id
+                WHERE dh.disaster_id = %s
+                  AND dh.status = 'active'
+                  AND GREATEST(0, s.qty_available - COALESCE(ep.expired_qty, 0)) > 0;
+                """,
+                (active_disaster_id,),
+            )
+            hub_stock: Dict[int, Dict[int, int]] = {}
             for row in cur.fetchall():
-                distances[(row["camp_id"], row["hub_id"])] = float(row["metres"])
-        except Exception:
-            conn.rollback()
+                hub_stock.setdefault(row["hub_id"], {})[row["item_id"]] = int(row["qty_usable"])
+
+            # Step 4: Camp-to-hub assignments and reachability blocks
             cur.execute(
                 """
-                SELECT c.camp_id, c.latitude, c.longitude
-                FROM disaster_camps dc
-                JOIN camps c ON dc.camp_id = c.camp_id
-                WHERE dc.disaster_id = %s AND dc.status = 'open';
+                SELECT camp_id, hub_id
+                FROM camp_hub_assignments
+                WHERE disaster_id = %s AND assigned_to IS NULL;
                 """,
                 (active_disaster_id,),
             )
-            camps_geo = {r["camp_id"]: (float(r["latitude"]), float(r["longitude"])) for r in cur.fetchall()}
+            camp_assigned_hub = {r["camp_id"]: r["hub_id"] for r in cur.fetchall()}
+
             cur.execute(
                 """
-                SELECT dh.hub_id, o.latitude, o.longitude
-                FROM disaster_hubs dh
-                JOIN offices o ON dh.office_id = o.office_id
-                WHERE dh.disaster_id = %s AND dh.status = 'active';
+                SELECT camp_id, hub_id
+                FROM camp_hub_blocks
+                WHERE disaster_id = %s AND cleared_at IS NULL;
                 """,
                 (active_disaster_id,),
             )
-            hubs_geo = {r["hub_id"]: (float(r["latitude"]), float(r["longitude"])) for r in cur.fetchall()}
-            for cid, (clat, clon) in camps_geo.items():
-                for hid, (hlat, hlon) in hubs_geo.items():
-                    distances[(cid, hid)] = calculate_haversine_metres(clat, clon, hlat, hlon)
+            blocked_pairs = {(r["camp_id"], r["hub_id"]) for r in cur.fetchall()}
 
-    shortages: List[Dict[str, Any]] = []
-    planned_allocations = plan_allocation(
-        ranked_camp_ids=ranked_camp_ids,
-        open_needs=open_needs,
-        hub_stock=hub_stock,
-        distances=distances,
-        camp_scores=camp_scores,
-        emergency_camp_ids=emergency_camp_ids,
-        camp_assigned_hub=camp_assigned_hub,
-        override_camp_ids=override_camp_ids,
-        blocked_pairs=blocked_pairs,
-        shortages_out=shortages,
-    )
+            # Step 5: Distances between open camps and active hubs in this disaster
+            distances: Dict[Tuple[int, int], float] = {}
+            cur.execute("SAVEPOINT allocation_distance_calc;")
+            try:
+                cur.execute(
+                    """
+                    SELECT dc.camp_id, dh.hub_id,
+                           ST_Distance(
+                             ST_SetSRID(ST_MakePoint(o.longitude, o.latitude), 4326)::geography,
+                             ST_SetSRID(ST_MakePoint(c.longitude, c.latitude), 4326)::geography
+                           ) AS metres
+                    FROM disaster_camps dc
+                    JOIN camps c ON dc.camp_id = c.camp_id
+                    CROSS JOIN disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    WHERE dc.disaster_id = %s
+                      AND dc.status = 'open'
+                      AND dh.disaster_id = %s
+                      AND dh.status = 'active';
+                    """,
+                    (active_disaster_id, active_disaster_id),
+                )
+                for row in cur.fetchall():
+                    distances[(row["camp_id"], row["hub_id"])] = float(row["metres"])
+                cur.execute("RELEASE SAVEPOINT allocation_distance_calc;")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT allocation_distance_calc;")
+                cur.execute("RELEASE SAVEPOINT allocation_distance_calc;")
+                cur.execute(
+                    """
+                    SELECT c.camp_id, c.latitude, c.longitude
+                    FROM disaster_camps dc
+                    JOIN camps c ON dc.camp_id = c.camp_id
+                    WHERE dc.disaster_id = %s AND dc.status = 'open';
+                    """,
+                    (active_disaster_id,),
+                )
+                camps_geo = {r["camp_id"]: (float(r["latitude"]), float(r["longitude"])) for r in cur.fetchall()}
+                cur.execute(
+                    """
+                    SELECT dh.hub_id, o.latitude, o.longitude
+                    FROM disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    WHERE dh.disaster_id = %s AND dh.status = 'active';
+                    """,
+                    (active_disaster_id,),
+                )
+                hubs_geo = {r["hub_id"]: (float(r["latitude"]), float(r["longitude"])) for r in cur.fetchall()}
+                for cid, (clat, clon) in camps_geo.items():
+                    for hid, (hlat, hlon) in hubs_geo.items():
+                        distances[(cid, hid)] = calculate_haversine_metres(clat, clon, hlat, hlon)
 
-    try:
+        shortages: List[Dict[str, Any]] = []
+        planned_allocations = plan_allocation(
+            ranked_camp_ids=ranked_camp_ids,
+            open_needs=open_needs,
+            hub_stock=hub_stock,
+            distances=distances,
+            camp_scores=camp_scores,
+            emergency_camp_ids=emergency_camp_ids,
+            camp_assigned_hub=camp_assigned_hub,
+            override_camp_ids=override_camp_ids,
+            blocked_pairs=blocked_pairs,
+            shortages_out=shortages,
+        )
+
+        persisted_allocations: List[Dict[str, int]] = []
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             # Deterministic stock row locks before deducting (prevents race conditions & negative stock)
             hub_item_pairs = sorted({(a["hub_id"], a["item_id"]) for a in planned_allocations})
@@ -625,17 +639,7 @@ def run_allocation(
                 iid = item_alloc["item_id"]
                 alloc_qty = item_alloc["qty"]
 
-                # Deduct hub stock
-                cur.execute(
-                    """
-                    UPDATE stock
-                    SET qty_available = qty_available - %s, updated_at = now()
-                    WHERE hub_id = %s AND item_id = %s;
-                    """,
-                    (alloc_qty, hid, iid),
-                )
-
-                # FEFO batch deduction if batches exist
+                # Lock FEFO batches and open requests before any stock or batch deduction
                 cur.execute(
                     """
                     SELECT batch_id, qty_remaining
@@ -649,16 +653,7 @@ def run_allocation(
                     """,
                     (hid, iid),
                 )
-                batch_rem = alloc_qty
-                for b in cur.fetchall():
-                    if batch_rem <= 0:
-                        break
-                    take_b = min(batch_rem, int(b["qty_remaining"]))
-                    cur.execute(
-                        "UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s;",
-                        (take_b, b["batch_id"]),
-                    )
-                    batch_rem -= take_b
+                candidate_batches = cur.fetchall()
 
                 # Apportion across camp's open requests, oldest request first
                 cur.execute(
@@ -680,11 +675,42 @@ def run_allocation(
                 )
                 open_req_items = cur.fetchall()
 
-                qty_left_to_assign = alloc_qty
+                total_open_here = sum(
+                    max(0, int(req_item["qty_requested"]) - int(req_item["qty_allocated"]))
+                    for req_item in open_req_items
+                )
+                effective_qty = min(int(alloc_qty), total_open_here)
+                if effective_qty <= 0:
+                    continue
+
+                # Deduct hub stock
+                cur.execute(
+                    """
+                    UPDATE stock
+                    SET qty_available = qty_available - %s, updated_at = now()
+                    WHERE hub_id = %s AND item_id = %s;
+                    """,
+                    (effective_qty, hid, iid),
+                )
+
+                # FEFO batch deduction if batches exist
+                batch_rem = effective_qty
+                for b in candidate_batches:
+                    if batch_rem <= 0:
+                        break
+                    take_b = min(batch_rem, int(b["qty_remaining"]))
+                    cur.execute(
+                        "UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s;",
+                        (take_b, b["batch_id"]),
+                    )
+                    batch_rem -= take_b
+
+                qty_left_to_assign = effective_qty
+                persisted_entry_qty = 0
                 for req_item in open_req_items:
                     req_id = req_item["request_id"]
                     ri_id = req_item["request_item_id"]
-                    needed_here = req_item["qty_requested"] - req_item["qty_allocated"]
+                    needed_here = int(req_item["qty_requested"]) - int(req_item["qty_allocated"])
 
                     assign_here = min(qty_left_to_assign, needed_here)
                     if assign_here > 0:
@@ -717,9 +743,20 @@ def run_allocation(
 
                         affected_request_ids.add(req_id)
                         qty_left_to_assign -= assign_here
+                        persisted_entry_qty += assign_here
 
                     if qty_left_to_assign <= 0:
                         break
+
+                if persisted_entry_qty > 0:
+                    persisted_allocations.append(
+                        {
+                            "camp_id": cid,
+                            "hub_id": hid,
+                            "item_id": iid,
+                            "qty": persisted_entry_qty,
+                        }
+                    )
 
             for req_id in affected_request_ids:
                 cur.execute(
@@ -753,7 +790,7 @@ def run_allocation(
         "run_id": alloc_run_id,
         "disaster_id": active_disaster_id,
         "priority_run_id": p_run_id,
-        "allocations_count": len(planned_allocations),
-        "allocations": planned_allocations,
+        "allocations_count": len(persisted_allocations),
+        "allocations": persisted_allocations,
         "shortages": shortages,
     }
