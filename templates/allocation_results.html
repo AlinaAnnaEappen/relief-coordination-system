@@ -3,6 +3,21 @@
 {% block title %}Allocation Results — Kerala Relief Coordination{% endblock %}
 
 {% block content %}
+{% set viewer = user if (user is defined and user) else (current_user if (current_user is defined and current_user) else none) %}
+{% set alloc_rows = allocations if (allocations is defined and allocations) else [] %}
+{% set camp_rows = camps_summary if (camps_summary is defined and camps_summary) else [] %}
+{% set shortage_rows = shortages if (shortages is defined and shortages) else [] %}
+{% set has_pagination = (total_count is defined and total_count is not none) %}
+{% if has_pagination %}
+    {% set p_total_count = total_count | int %}
+    {% set p_raw_per_page = (per_page | int) if (per_page is defined and per_page is not none and (per_page | int) > 0) else 50 %}
+    {% set p_per_page = 50 if p_raw_per_page > 50 else p_raw_per_page %}
+    {% set p_total_pages = (total_pages | int) if (total_pages is defined and total_pages is not none and (total_pages | int) > 0) else 1 %}
+    {% set p_page = (page | int) if (page is defined and page is not none and (page | int) > 0) else 1 %}
+    {% set f_camp = filter_camp_id if (filter_camp_id is defined and filter_camp_id is not none and filter_camp_id != '') else none %}
+    {% set f_hub = filter_hub_id if (filter_hub_id is defined and filter_hub_id is not none and filter_hub_id != '') else none %}
+    {% set filter_qs = ('&camp_id=' ~ f_camp if f_camp is not none else '') ~ ('&hub_id=' ~ f_hub if f_hub is not none else '') %}
+{% endif %}
 <div class="allocation-dashboard">
     {# ── Header & Action Controls ─────────────────────────────────────── #}
     <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem; border-bottom: 2px solid #e2e8f0; padding-bottom: 1rem;">
@@ -16,7 +31,7 @@
         </div>
 
         {# Trigger Run Button #}
-        {% if user.role == 'admin' %}
+        {% if viewer and viewer.role == 'admin' %}
         <form action="/allocation/run" method="post" style="margin: 0;">
             <button type="submit" class="btn btn-primary" style="box-shadow: 0 2px 4px rgba(37,99,235,0.25);">
                 <span>⚡</span> Run Allocation Engine
@@ -29,13 +44,13 @@
     {# ── Run Metadata Banner ─────────────────────────────────────────── #}
     <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; display: flex; flex-wrap: wrap; gap: 2rem; font-size: 0.9rem; align-items: center;">
         <div>
-            <strong style="color: #334155;">Allocation Run ID:</strong> #{{ run.run_id }}
+            <strong style="color: #334155;">Allocation Run ID:</strong> #{{ run.run_id if run.run_id is defined and run.run_id is not none else '—' }}
         </div>
         <div>
-            <strong style="color: #334155;">Associated Priority Run:</strong> #{{ run.priority_run_id }}
+            <strong style="color: #334155;">Associated Priority Run:</strong> #{{ run.priority_run_id if run.priority_run_id is defined and run.priority_run_id is not none else '—' }}
         </div>
         <div>
-            <strong style="color: #334155;">Executed At:</strong> {{ run.run_at.strftime('%Y-%m-%d %H:%M:%S UTC') if run.run_at else '—' }}
+            <strong style="color: #334155;">Executed At:</strong> {{ run.run_at.strftime('%Y-%m-%d %H:%M:%S UTC') if (run.run_at is defined and run.run_at and run.run_at.strftime is defined) else (run.run_at or '—') }}
         </div>
         <div>
             <strong style="color: #334155;">Operator:</strong> {{ run.run_by_name or 'Admin' }}
@@ -47,7 +62,7 @@
         <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid #2563eb;">
             <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Allocations Planned</div>
             <div style="font-size: 1.85rem; font-weight: 700; color: #0f172a; margin-top: 0.35rem;">
-                {{ allocations | length }}
+                {{ alloc_rows | length }}
             </div>
             <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">Discrete supply shipments</div>
         </div>
@@ -55,15 +70,15 @@
         <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid #059669;">
             <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Camps Receiving Aid</div>
             <div style="font-size: 1.85rem; font-weight: 700; color: #059669; margin-top: 0.35rem;">
-                {{ camps_summary | length }}
+                {{ camp_rows | length }}
             </div>
             <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">Relief centers served</div>
         </div>
 
-        <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid {% if shortages %}#dc2626{% else %}#059669{% endif %};">
+        <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid {% if shortage_rows %}#dc2626{% else %}#059669{% endif %};">
             <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Remaining Shortages</div>
-            <div style="font-size: 1.85rem; font-weight: 700; color: {% if shortages %}#dc2626{% else %}#059669{% endif %}; margin-top: 0.35rem;">
-                {{ shortages | length }}
+            <div style="font-size: 1.85rem; font-weight: 700; color: {% if shortage_rows %}#dc2626{% else %}#059669{% endif %}; margin-top: 0.35rem;">
+                {{ shortage_rows | length }}
             </div>
             <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">Unmet item requests</div>
         </div>
@@ -79,24 +94,24 @@
         </p>
 
         <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(350px, 1fr)); gap: 1.25rem;">
-            {% for c in camps_summary %}
+            {% for c in camp_rows %}
             <div style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 1.25rem; background: #ffffff;">
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 0.75rem;">
                     <div>
-                        <h3 style="margin: 0; font-size: 1.1rem; color: #0f172a;">{{ c.camp_name }}</h3>
-                        <span class="badge badge-secondary" style="font-size: 0.75rem; margin-top: 0.25rem;">Camp #{{ c.camp_id }} &nbsp;·&nbsp; {{ c.camp_district }}</span>
+                        <h3 style="margin: 0; font-size: 1.1rem; color: #0f172a;">{{ c.camp_name or ('Camp #' ~ c.camp_id if c.camp_id is not none else '—') }}</h3>
+                        <span class="badge badge-secondary" style="font-size: 0.75rem; margin-top: 0.25rem;">Camp #{{ c.camp_id if c.camp_id is not none else '—' }} &nbsp;·&nbsp; {{ c.camp_district or '—' }}</span>
                     </div>
-                    <span class="badge badge-success">{{ c.total_units }} units</span>
+                    <span class="badge badge-success">{{ c.total_units if c.total_units is not none else 0 }} units</span>
                 </div>
 
                 <div style="border-top: 1px solid #f1f5f9; padding-top: 0.75rem;">
                     <div style="font-size: 0.82rem; font-weight: 600; color: #64748b; margin-bottom: 0.5rem; text-transform: uppercase;">Allocated Supplies:</div>
                     <ul style="margin: 0; padding-left: 1.2rem; font-size: 0.88rem; line-height: 1.5; color: #334155;">
-                        {% for it in c.items_list %}
+                        {% for it in c.items_list or [] %}
                         <li>
-                            <strong style="color: #0284c7;">{{ it.qty }} {{ it.unit }}</strong>
-                            {{ it.item_name }} ({{ it.item_code }})
-                            <span style="font-size: 0.75rem; color: #64748b;">via {{ it.hub_name }}</span>
+                            <strong style="color: #0284c7;">{{ it.qty if it.qty is not none else 0 }} {{ it.unit or '' }}</strong>
+                            {{ it.item_name or '—' }} ({{ it.item_code or '—' }})
+                            <span style="font-size: 0.75rem; color: #64748b;">via {{ it.hub_name or '—' }}</span>
                         </li>
                         {% endfor %}
                     </ul>
@@ -111,7 +126,7 @@
     </div>
 
     {# ── Section 2: Remaining Shortages (Unmet Demand) ────────────────── #}
-    {% if shortages %}
+    {% if shortage_rows %}
     <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #dc2626;">
         <h2 style="margin: 0 0 0.5rem 0; font-size: 1.3rem; color: #991b1b; display: flex; align-items: center; gap: 0.5rem;">
             <span>⚠️</span> Unmet Supply Shortages
@@ -132,22 +147,22 @@
                     </tr>
                 </thead>
                 <tbody>
-                    {% for s in shortages %}
+                    {% for s in shortage_rows %}
                     <tr style="border-bottom: 1px solid #fee2e2;">
                         <td style="padding: 0.75rem 1rem;">
-                            <strong>{{ s.camp_name }}</strong> ({{ s.camp_district }})
+                            <strong>{{ s.camp_name or '—' }}</strong>{% if s.camp_district %} ({{ s.camp_district }}){% endif %}
                         </td>
                         <td style="padding: 0.75rem 1rem;">
-                            {{ s.item_name }} (<code>{{ s.item_code }}</code>)
+                            {{ s.item_name or '—' }} (<code>{{ s.item_code or '—' }}</code>)
                         </td>
                         <td style="padding: 0.75rem 1rem; color: #475569;">
-                            {{ s.total_requested }} {{ s.unit }}
+                            {{ s.total_requested if s.total_requested is not none else 0 }} {{ s.unit or '' }}
                         </td>
                         <td style="padding: 0.75rem 1rem; color: #059669; font-weight: 600;">
-                            {{ s.total_allocated }} {{ s.unit }}
+                            {{ s.total_allocated if s.total_allocated is not none else 0 }} {{ s.unit or '' }}
                         </td>
                         <td style="padding: 0.75rem 1rem; color: #dc2626; font-weight: 700;">
-                            -{{ s.shortage_qty }} {{ s.unit }}
+                            -{{ s.shortage_qty if s.shortage_qty is not none else 0 }} {{ s.unit or '' }}
                         </td>
                     </tr>
                     {% endfor %}
@@ -156,7 +171,9 @@
         </div>
     </div>
     {% endif %}
+    {% endif %}
 
+    {% if alloc_rows or run %}
     {# ── Section 3: All Detailed Allocation Records ───────────────────── #}
     <div class="card" style="border-top: 4px solid #2563eb;">
         <h2 style="margin: 0 0 0.5rem 0; font-size: 1.3rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
@@ -176,25 +193,32 @@
                         <th style="padding: 0.75rem 1rem;">Item</th>
                         <th style="padding: 0.75rem 1rem;">Quantity</th>
                         <th style="padding: 0.75rem 1rem;">Status</th>
+                        <th style="padding: 0.75rem 1rem;">Created</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for a in allocations %}
+                    {% for a in alloc_rows %}
                     <tr style="border-bottom: 1px solid #f1f5f9;">
                         <td style="padding: 0.75rem 1rem; font-weight: 700; color: #1e293b;">
-                            #{{ a.allocation_id }}
+                            #{{ a.allocation_id if a.allocation_id is not none else '—' }}
                         </td>
                         <td style="padding: 0.75rem 1rem;">
-                            <strong>{{ a.camp_name }}</strong>
+                            <strong>{{ a.camp_name or ('Camp #' ~ a.camp_id if a.camp_id is not none else '—') }}</strong>
+                            {% if a.camp_district is defined and a.camp_district %}
+                            <div style="font-size: 0.8rem; color: #64748b;">{{ a.camp_district }}</div>
+                            {% endif %}
                         </td>
                         <td style="padding: 0.75rem 1rem;">
-                            {{ a.hub_name }}
+                            {{ a.hub_name or ('Hub #' ~ a.hub_id if a.hub_id is not none else '—') }}
+                            {% if a.hub_district is defined and a.hub_district %}
+                            <div style="font-size: 0.8rem; color: #64748b;">{{ a.hub_district }}</div>
+                            {% endif %}
                         </td>
                         <td style="padding: 0.75rem 1rem;">
-                            {{ a.item_name }} (<code>{{ a.item_code }}</code>)
+                            {{ a.item_name or '—' }} (<code>{{ a.item_code or '—' }}</code>)
                         </td>
                         <td style="padding: 0.75rem 1rem; font-weight: 700; color: #0284c7;">
-                            {{ a.qty }} {{ a.unit }}
+                            {{ a.qty if a.qty is not none else '—' }} {{ a.unit or '' }}
                         </td>
                         <td style="padding: 0.75rem 1rem;">
                             {% if a.status == 'planned' %}
@@ -204,13 +228,20 @@
                             {% elif a.status == 'delivered' %}
                             <span class="badge badge-success">delivered</span>
                             {% else %}
-                            <span class="badge badge-secondary">{{ a.status }}</span>
+                            <span class="badge badge-secondary">{{ a.status or 'unknown' }}</span>
+                            {% endif %}
+                        </td>
+                        <td style="padding: 0.75rem 1rem; color: #64748b; font-size: 0.82rem; white-space: nowrap;">
+                            {% if a.created_at is defined and a.created_at %}
+                                {{ a.created_at.strftime('%Y-%m-%d %H:%M') if a.created_at.strftime is defined else a.created_at }}
+                            {% else %}
+                                —
                             {% endif %}
                         </td>
                     </tr>
                     {% else %}
                     <tr>
-                        <td colspan="6" style="text-align: center; padding: 2rem; color: #64748b;">
+                        <td colspan="7" style="text-align: center; padding: 2rem; color: #64748b;">
                             No allocation rows found.
                         </td>
                     </tr>
@@ -219,22 +250,45 @@
             </table>
         </div>
     </div>
-
     {% else %}
-    {# ── Empty State: No Allocation Run Yet ───────────────────────────── #}
+    {# ── Empty State: No Allocations Found ────────────────────────────── #}
     <div class="card" style="text-align: center; padding: 4rem 2rem; border-top: 4px solid #cbd5e1;">
         <span style="font-size: 3rem; display: block; margin-bottom: 1rem;">📦</span>
         <h2 style="margin: 0 0 0.5rem 0; font-size: 1.5rem; color: #0f172a;">No Allocation Run Executed Yet</h2>
         <p style="color: #64748b; max-width: 500px; margin: 0 auto 1.5rem auto; font-size: 0.95rem;">
             Run the Allocation Engine to match active relief camp requests against stock stored in regional distribution hubs.
         </p>
-        {% if user.role == 'admin' %}
+        {% if viewer and viewer.role == 'admin' %}
         <form action="/allocation/run" method="post" style="margin: 0; display: inline-block;">
             <button type="submit" class="btn btn-primary" style="padding: 0.75rem 1.5rem; font-size: 1rem;">
                 <span>⚡</span> Run Allocation Engine Now
             </button>
         </form>
         {% endif %}
+    </div>
+    {% endif %}
+
+    {% if has_pagination %}
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 0.85rem 1rem; margin-top: 1.5rem; font-size: 0.9rem;">
+        <div style="color: #475569;">
+            Page <strong style="color: #0f172a;">{{ p_page }}</strong> of
+            <strong style="color: #0f172a;">{{ p_total_pages }}</strong>
+            ({{ p_total_count }} total allocation{{ '' if p_total_count == 1 else 's' }}, {{ p_per_page }}/page)
+        </div>
+        <div style="display: flex; align-items: center; gap: 0.5rem;">
+            {% if p_page > 1 %}
+            <a href="/allocation?page={{ p_page - 1 }}&amp;per_page={{ p_per_page }}{{ filter_qs }}"
+               style="display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 1rem; border-radius: 10px; border: 1px solid #cbd5e1; background: #ffffff; color: #334155; font-weight: 500; text-decoration: none;">
+                &larr; Previous
+            </a>
+            {% endif %}
+            {% if p_page < p_total_pages %}
+            <a href="/allocation?page={{ p_page + 1 }}&amp;per_page={{ p_per_page }}{{ filter_qs }}"
+               style="display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 1rem; border-radius: 10px; border: 1px solid #cbd5e1; background: #ffffff; color: #334155; font-weight: 500; text-decoration: none;">
+                Next &rarr;
+            </a>
+            {% endif %}
+        </div>
     </div>
     {% endif %}
 </div>

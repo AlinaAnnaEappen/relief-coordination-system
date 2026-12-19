@@ -1,23 +1,38 @@
 {% extends "base.html" %}
 
-{% block title %}Hub Dashboard — {{ hub.name }}{% endblock %}
+{% block title %}Hub Dashboard{% if hub %} — {{ hub.name or ('Hub #' ~ hub.hub_id) }}{% endif %}{% endblock %}
 
 {% block content %}
 <div class="hub-dashboard">
     {# ── Header Bar & Hub Selector ─────────────────────────────────────── #}
     <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem; border-bottom: 2px solid #e2e8f0; padding-bottom: 1rem;">
         <div>
-            <div style="display: flex; align-items: center; gap: 0.75rem;">
+            {% if hub %}
+            <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
                 <h1 style="margin: 0; font-size: 1.75rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-                    <span>🏢</span> {{ hub.name }}
+                    <span>🏢</span> {{ hub.name or ('Hub #' ~ hub.hub_id) }}
                 </h1>
+                {% if hub.hub_id is not none %}
                 <span class="badge badge-info">Hub #{{ hub.hub_id }}</span>
+                {% endif %}
+                {% if hub.district %}
                 <span class="badge badge-secondary">📍 {{ hub.district }}</span>
+                {% endif %}
             </div>
             <p style="margin: 0.35rem 0 0 0; color: #64748b; font-size: 0.95rem;">
-                {{ hub.address or 'Standard Central Depot' }} &nbsp;·&nbsp;
-                GPS: {{ hub.latitude | round(4) }}° N, {{ hub.longitude | round(4) }}° E
+                {{ hub.address or 'Standard Central Depot' }}
+                {% if hub.latitude is not none and hub.longitude is not none %}
+                &nbsp;·&nbsp; GPS: {{ hub.latitude | round(4) }}° N, {{ hub.longitude | round(4) }}° E
+                {% endif %}
             </p>
+            {% else %}
+            <h1 style="margin: 0; font-size: 1.75rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
+                <span>🏢</span> Hub Dashboard
+            </h1>
+            <p style="margin: 0.35rem 0 0 0; color: #64748b; font-size: 0.95rem;">
+                No active distribution hub is currently selected.
+            </p>
+            {% endif %}
         </div>
 
         {% if is_admin and all_hubs %}
@@ -33,6 +48,12 @@
         </div>
         {% endif %}
     </div>
+
+    {% if hub %}
+    {# ── Optional Location Map Summary (skipped if coords missing) ────── #}
+    {% if hub.latitude is not none and hub.longitude is not none %}
+    <div id="hub-location-meta" data-hub-id="{{ hub.hub_id }}" data-lat="{{ hub.latitude }}" data-lng="{{ hub.longitude }}" style="display: none;"></div>
+    {% endif %}
 
     {# ── Quick Stats Grid ────────────────────────────────────────────────── #}
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.25rem; margin-bottom: 2rem;">
@@ -68,6 +89,68 @@
             <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">ACID movement logs</div>
         </div>
     </div>
+
+    {# ── Expiring in 2 Days (optional context key) ─────────────────────── #}
+    {% if expiring_batches is defined and expiring_batches %}
+    <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #dc2626;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
+            <div>
+                <h2 style="margin: 0; font-size: 1.3rem; color: #991b1b; display: flex; align-items: center; gap: 0.5rem;">
+                    <span>⏳</span> Expiring in 2 days
+                </h2>
+                <p style="margin: 0.25rem 0 0 0; color: #64748b; font-size: 0.88rem;">
+                    Stock batches expiring between today and the next 2 days, ordered by expiry date then batch ID.
+                </p>
+            </div>
+            <span class="badge badge-danger">{{ expiring_batches | length }} Batch{{ '' if (expiring_batches | length) == 1 else 'es' }}</span>
+        </div>
+
+        <div style="overflow-x: auto;">
+            <table style="width: 100%; border-collapse: collapse; font-size: 0.9rem; text-align: left;">
+                <thead>
+                    <tr style="background: #fef2f2; border-bottom: 2px solid #fecaca; color: #991b1b;">
+                        <th style="padding: 0.75rem 1rem;">Batch #</th>
+                        <th style="padding: 0.75rem 1rem;">Item</th>
+                        <th style="padding: 0.75rem 1rem;">Remaining Qty</th>
+                        <th style="padding: 0.75rem 1rem;">Expiry Date</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for b in expiring_batches %}
+                    <tr style="border-bottom: 1px solid #fee2e2;">
+                        <td style="padding: 0.75rem 1rem; font-weight: 700; color: #1e293b;">
+                            #{{ b.batch_id if b.batch_id is defined and b.batch_id is not none else '—' }}
+                        </td>
+                        <td style="padding: 0.75rem 1rem;">
+                            <strong>{{ b.item_name if b.item_name is defined and b.item_name else (b.item_code if b.item_code is defined and b.item_code else '—') }}</strong>
+                            {% if b.item_code is defined and b.item_code %}
+                            <span style="font-size: 0.8rem; color: #64748b;">(<code>{{ b.item_code }}</code>)</span>
+                            {% endif %}
+                        </td>
+                        <td style="padding: 0.75rem 1rem; font-weight: 700; color: #dc2626;">
+                            {% if b.qty_remaining is defined and b.qty_remaining is not none %}
+                                {{ b.qty_remaining }}
+                            {% elif b.qty is defined and b.qty is not none %}
+                                {{ b.qty }}
+                            {% else %}
+                                —
+                            {% endif %}
+                            {{ b.unit if b.unit is defined and b.unit else '' }}
+                        </td>
+                        <td style="padding: 0.75rem 1rem; color: #991b1b; font-weight: 600;">
+                            {% if b.expiry_date is defined and b.expiry_date %}
+                                {{ b.expiry_date.strftime('%Y-%m-%d') if b.expiry_date.strftime is defined else b.expiry_date }}
+                            {% else %}
+                                —
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
 
     {# ── Task D3: Incoming Donations Pending Receipt ───────────────────── #}
     <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #059669;">
@@ -235,7 +318,9 @@
                     Changes to stock will immediately write a <code>stock_movements</code> ledger row. Negative results are prohibited.
                 </p>
                 <form action="/stock/adjust" method="post" style="display: flex; flex-direction: column; gap: 1rem;">
+                    {% if hub %}
                     <input type="hidden" name="hub_id" value="{{ hub.hub_id }}">
+                    {% endif %}
 
                     <div>
                         <label style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 0.35rem;" for="item_id">Item *</label>
@@ -380,5 +465,18 @@
             </table>
         </div>
     </div>
+    {% else %}
+    {# ── Empty State: No Active Hub ────────────────────────────────────── #}
+    <div class="card" style="text-align: center; padding: 3.5rem 1.5rem; border-top: 4px solid #cbd5e1;">
+        <span style="font-size: 3rem; display: block; margin-bottom: 1rem;">🏢</span>
+        <h2 style="margin: 0 0 0.5rem 0; font-size: 1.4rem; color: #0f172a;">No Active Hub Available</h2>
+        <p style="color: #64748b; max-width: 480px; margin: 0 auto 1.5rem auto; font-size: 0.95rem;">
+            There is no active distribution hub selected for this disaster yet. Activate or select a relief hub to view inventory, incoming donations, and planned dispatches.
+        </p>
+        <a href="/hubs" class="btn btn-primary" style="display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.7rem 1.4rem;">
+            Go to Hubs
+        </a>
+    </div>
+    {% endif %}
 </div>
 {% endblock %}
