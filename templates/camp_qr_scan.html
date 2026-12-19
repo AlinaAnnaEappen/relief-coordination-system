@@ -1,0 +1,438 @@
+{% extends "base.html" %}
+
+{% block title %}Scan Delivery QR — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+{% set viewer = user if (user is defined and user) else (current_user if (current_user is defined and current_user) else none) %}
+{% set assigned_camp_id = viewer.camp_id if (viewer and viewer.camp_id is defined and viewer.camp_id is not none) else none %}
+
+<div class="max-w-xl mx-auto space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div>
+    <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Scan Delivery QR Code</h1>
+    <p class="text-sm text-slate-600 mt-0.5">
+      Scan the dispatch slip QR code to confirm delivery
+      {% if assigned_camp_id is not none %}
+        for <span class="font-semibold text-slate-800">Camp #{{ assigned_camp_id }}</span>.
+      {% else %}
+        at the receiving relief camp.
+      {% endif %}
+    </p>
+  </div>
+
+  {# ── Verification Result Banner ────────────────────────────────────────── #}
+  <div id="qr-result-banner" class="hidden rounded-2xl border px-4 py-4 text-sm space-y-1.5" role="alert" aria-live="polite">
+    <div id="qr-result-title" class="font-bold text-base"></div>
+    <p id="qr-result-message" class="leading-relaxed"></p>
+    <div id="qr-result-meta" class="hidden pt-2 mt-2 border-t border-emerald-200/80 grid grid-cols-2 gap-2 text-xs text-emerald-950"></div>
+    <div id="qr-scan-another-wrap" class="hidden pt-2">
+      <button type="button" id="qr-scan-another-btn"
+              class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold transition">
+        Scan another
+      </button>
+    </div>
+  </div>
+
+  {# ── Camera Scanner Card ───────────────────────────────────────────────── #}
+  <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Rear Camera Scanner</h2>
+        <p id="qr-camera-status" class="text-xs text-slate-600 mt-0.5">
+          Point the camera at the allocation QR slip.
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button type="button" id="qr-start-btn"
+                class="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold transition">
+          Start Camera
+        </button>
+        <button type="button" id="qr-stop-btn"
+                class="hidden min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold transition">
+          Stop
+        </button>
+      </div>
+    </div>
+
+    {# Camera unavailable / permission / insecure origin notice #}
+    <div id="qr-camera-notice" class="hidden rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs sm:text-sm text-amber-950" role="status"></div>
+
+    {# Live camera viewport #}
+    <div id="qr-video-wrap" class="hidden relative w-full overflow-hidden rounded-xl bg-slate-900 border border-slate-300 aspect-square sm:aspect-[4/3]">
+      <video id="qr-video" playsinline muted class="w-full h-full object-cover"></video>
+      <div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+        <div class="w-52 h-52 sm:w-60 sm:h-60 border-2 border-sky-400/90 rounded-2xl shadow-[0_0_0_9999px_rgba(15,23,42,0.35)]"></div>
+      </div>
+    </div>
+    <canvas id="qr-canvas" class="hidden" aria-hidden="true"></canvas>
+  </div>
+
+  {# ── Manual Token Fallback (Always Present) ────────────────────────────── #}
+  <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+    <div>
+      <h2 class="text-base font-bold text-slate-900">Manual Token Entry</h2>
+      <p class="text-xs text-slate-600 mt-0.5">
+        If the camera is unavailable, denied, or lighting is poor, enter the delivery QR token manually below.
+      </p>
+    </div>
+
+    <form id="qr-manual-form" class="space-y-3" novalidate>
+      <div>
+        <label for="qr-token-input" class="block text-sm font-semibold text-slate-800 mb-1">QR Token</label>
+        <input type="text"
+               id="qr-token-input"
+               name="token"
+               autocomplete="off"
+               autocapitalize="off"
+               spellcheck="false"
+               required
+               placeholder="Paste or type delivery QR token"
+               class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-sky-500">
+      </div>
+      <button type="submit" id="qr-manual-submit-btn"
+              class="w-full min-h-[44px] px-5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-sm font-semibold transition">
+        Submit &amp; Verify Delivery
+      </button>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/jsQR.js"></script>
+<script>
+  (function () {
+    const video = document.getElementById("qr-video");
+    const videoWrap = document.getElementById("qr-video-wrap");
+    const canvas = document.getElementById("qr-canvas");
+    const ctx = canvas ? canvas.getContext("2d", { willReadFrequently: true }) : null;
+
+    const startBtn = document.getElementById("qr-start-btn");
+    const stopBtn = document.getElementById("qr-stop-btn");
+    const statusEl = document.getElementById("qr-camera-status");
+    const noticeEl = document.getElementById("qr-camera-notice");
+
+    const banner = document.getElementById("qr-result-banner");
+    const bannerTitle = document.getElementById("qr-result-title");
+    const bannerMsg = document.getElementById("qr-result-message");
+    const bannerMeta = document.getElementById("qr-result-meta");
+    const scanAnotherWrap = document.getElementById("qr-scan-another-wrap");
+    const scanAnotherBtn = document.getElementById("qr-scan-another-btn");
+
+    const manualForm = document.getElementById("qr-manual-form");
+    const tokenInput = document.getElementById("qr-token-input");
+    const manualSubmitBtn = document.getElementById("qr-manual-submit-btn");
+
+    let stream = null;
+    let rafId = null;
+    let scanning = false;
+    let submitting = false;
+    let lastRejectedToken = "";
+    let lastRejectedAt = 0;
+
+    function isLocalhostHost(hostname) {
+      return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+    }
+
+    function showNotice(msg) {
+      if (!noticeEl) return;
+      noticeEl.textContent = msg;
+      noticeEl.classList.remove("hidden");
+    }
+
+    function hideNotice() {
+      if (!noticeEl) return;
+      noticeEl.textContent = "";
+      noticeEl.classList.add("hidden");
+    }
+
+    function setCameraStatus(msg) {
+      if (statusEl) statusEl.textContent = msg;
+    }
+
+    function hideBanner() {
+      if (!banner) return;
+      banner.classList.add("hidden");
+      if (bannerMeta) {
+        bannerMeta.innerHTML = "";
+        bannerMeta.classList.add("hidden");
+      }
+      if (scanAnotherWrap) scanAnotherWrap.classList.add("hidden");
+    }
+
+    function addMetaRow(label, value) {
+      if (!bannerMeta) return;
+      const cell = document.createElement("div");
+      const lbl = document.createElement("span");
+      lbl.className = "font-semibold";
+      lbl.textContent = `${label}: `;
+      const val = document.createElement("span");
+      val.textContent = value !== undefined && value !== null && value !== "" ? String(value) : "—";
+      cell.appendChild(lbl);
+      cell.appendChild(val);
+      bannerMeta.appendChild(cell);
+    }
+
+    function showBanner(tone, title, message, metaData, showScanAnother) {
+      if (!banner) return;
+      const toneClasses = {
+        success: "rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-4 text-sm text-emerald-950 space-y-1.5",
+        warning: "rounded-2xl border border-amber-300 bg-amber-50 px-4 py-4 text-sm text-amber-950 space-y-1.5",
+        error: "rounded-2xl border border-red-300 bg-red-50 px-4 py-4 text-sm text-red-950 space-y-1.5"
+      };
+      banner.className = toneClasses[tone] || toneClasses.error;
+      if (bannerTitle) bannerTitle.textContent = title;
+      if (bannerMsg) bannerMsg.textContent = message;
+
+      if (bannerMeta) {
+        bannerMeta.innerHTML = "";
+        if (metaData) {
+          addMetaRow("Allocation", metaData.allocation_id !== undefined ? `#${metaData.allocation_id}` : null);
+          addMetaRow("Status", metaData.status);
+          addMetaRow("Camp", metaData.camp_id !== undefined ? `#${metaData.camp_id}` : null);
+          addMetaRow("Hub", metaData.hub_id !== undefined ? `#${metaData.hub_id}` : null);
+          addMetaRow("Quantity", metaData.qty);
+          addMetaRow("Delivered At", metaData.delivered_at);
+          bannerMeta.classList.remove("hidden");
+        } else {
+          bannerMeta.classList.add("hidden");
+        }
+      }
+
+      if (scanAnotherWrap) {
+        scanAnotherWrap.classList.toggle("hidden", !showScanAnother);
+      }
+      banner.classList.remove("hidden");
+    }
+
+    function extractServerError(data, httpStatus) {
+      if (data && typeof data.detail === "string" && data.detail.trim()) {
+        return data.detail.trim();
+      }
+      if (data && Array.isArray(data.detail) && data.detail.length > 0) {
+        const parts = data.detail
+          .map((item) => (item && item.msg ? String(item.msg) : ""))
+          .filter(Boolean);
+        if (parts.length > 0) return parts.join("; ");
+      }
+      if (data && typeof data.message === "string" && data.message.trim()) {
+        return data.message.trim();
+      }
+      if (data && typeof data.error === "string" && data.error.trim()) {
+        return data.error.trim();
+      }
+      return `Verification failed (HTTP ${httpStatus}).`;
+    }
+
+    function stopCamera() {
+      scanning = false;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((track) => {
+          try {
+            track.stop();
+          } catch (_err) {
+            // Ignore track stop errors.
+          }
+        });
+        stream = null;
+      }
+      if (video) {
+        video.srcObject = null;
+      }
+      if (videoWrap) videoWrap.classList.add("hidden");
+      if (stopBtn) stopBtn.classList.add("hidden");
+      if (startBtn) startBtn.classList.remove("hidden");
+    }
+
+    async function verifyToken(rawToken, source) {
+      const cleaned = (rawToken || "").toString().trim();
+      if (!cleaned) {
+        showBanner("error", "Token required", "Please scan a QR code or enter a delivery token before submitting.", null, false);
+        return;
+      }
+      if (submitting) return;
+
+      submitting = true;
+      if (manualSubmitBtn) manualSubmitBtn.disabled = true;
+      setCameraStatus("Verifying delivery...");
+
+      try {
+        const resp = await fetch("/allocation/verify-qr", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+          },
+          body: JSON.stringify({ token: cleaned })
+        });
+        const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+        const data = contentType.includes("application/json")
+          ? await resp.json().catch(() => ({}))
+          : {};
+
+        if (resp.ok) {
+          stopCamera();
+          setCameraStatus("Delivery verified.");
+          if (tokenInput) tokenInput.value = "";
+          lastRejectedToken = "";
+          showBanner(
+            "success",
+            "Delivery Confirmed",
+            data && data.allocation_id !== undefined
+              ? `Allocation #${data.allocation_id} has been verified and marked as delivered.`
+              : "Delivery has been verified and marked as delivered.",
+            data,
+            true
+          );
+          return;
+        }
+
+        const serverMessage = extractServerError(data, resp.status);
+        if (source === "camera") {
+          lastRejectedToken = cleaned;
+          lastRejectedAt = Date.now();
+        }
+
+        if (resp.status === 409) {
+          showBanner("warning", "Already Delivered (409)", serverMessage, null, false);
+        } else if (resp.status === 403) {
+          showBanner("error", "Wrong Camp / Forbidden (403)", serverMessage, null, false);
+        } else if (resp.status === 400 && /token/i.test(serverMessage)) {
+          showBanner("error", "Invalid or Expired Token", serverMessage, null, false);
+        } else if (resp.status === 400) {
+          showBanner("error", "Cannot Verify Delivery (400)", serverMessage, null, false);
+        } else if (resp.status === 401) {
+          showBanner("error", "Session Expired (401)", serverMessage || "Please sign in again to verify deliveries.", null, false);
+        } else {
+          showBanner("error", `Verification Failed (${resp.status})`, serverMessage, null, false);
+        }
+        setCameraStatus(scanning ? "Scanning for QR code..." : "Ready to scan again or enter a token manually.");
+      } catch (_err) {
+        showBanner("error", "Network Error", "Could not reach the server to verify the QR token. Check your connection and try again.", null, false);
+        setCameraStatus(scanning ? "Scanning for QR code..." : "Camera stopped.");
+      } finally {
+        submitting = false;
+        if (manualSubmitBtn) manualSubmitBtn.disabled = false;
+      }
+    }
+
+    function scanFrame() {
+      if (!scanning || !video || !canvas || !ctx) return;
+
+      if (video.readyState === video.HAVE_ENOUGH_DATA && !submitting) {
+        const w = video.videoWidth;
+        const h = video.videoHeight;
+        if (w > 0 && h > 0) {
+          canvas.width = w;
+          canvas.height = h;
+          ctx.drawImage(video, 0, 0, w, h);
+          const imageData = ctx.getImageData(0, 0, w, h);
+          const code = typeof window.jsQR === "function"
+            ? window.jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: "dontInvert" })
+            : null;
+
+          if (code && code.data) {
+            const scannedToken = code.data.trim();
+            const recentlyRejected = scannedToken === lastRejectedToken && (Date.now() - lastRejectedAt) < 4000;
+            if (scannedToken && !recentlyRejected) {
+              verifyToken(scannedToken, "camera");
+            }
+          }
+        }
+      }
+
+      if (scanning) {
+        rafId = requestAnimationFrame(scanFrame);
+      }
+    }
+
+    async function startCamera() {
+      hideBanner();
+      hideNotice();
+
+      if (!window.isSecureContext && !isLocalhostHost(window.location.hostname)) {
+        showNotice("Camera access requires HTTPS or localhost. Use the manual token box below instead.");
+        setCameraStatus("Camera blocked on insecure origin.");
+        return;
+      }
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+        showNotice("Camera is not available in this browser or device. Use the manual token box below instead.");
+        setCameraStatus("Camera unavailable.");
+        return;
+      }
+
+      if (typeof window.jsQR !== "function") {
+        showNotice("QR decoder script (/static/jsQR.js) failed to load. Use the manual token box below instead.");
+        setCameraStatus("Decoder unavailable.");
+        return;
+      }
+
+      try {
+        stopCamera();
+        setCameraStatus("Requesting rear camera access...");
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        if (videoWrap) videoWrap.classList.remove("hidden");
+        if (startBtn) startBtn.classList.add("hidden");
+        if (stopBtn) stopBtn.classList.remove("hidden");
+        scanning = true;
+        setCameraStatus("Scanning for QR code...");
+        rafId = requestAnimationFrame(scanFrame);
+      } catch (err) {
+        stopCamera();
+        const errName = err && err.name ? err.name : "";
+        if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+          showNotice("Camera permission was denied. Allow camera access in your browser settings or use the manual token box below.");
+          setCameraStatus("Camera permission denied.");
+        } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+          showNotice("No camera was found on this device. Use the manual token box below instead.");
+          setCameraStatus("No camera found.");
+        } else {
+          showNotice("Could not start the camera. Use the manual token box below instead.");
+          setCameraStatus("Camera unavailable.");
+        }
+      }
+    }
+
+    if (startBtn) startBtn.addEventListener("click", startCamera);
+    if (stopBtn) {
+      stopBtn.addEventListener("click", function () {
+        stopCamera();
+        setCameraStatus("Camera stopped.");
+      });
+    }
+    if (scanAnotherBtn) {
+      scanAnotherBtn.addEventListener("click", startCamera);
+    }
+
+    if (manualForm) {
+      manualForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        verifyToken(tokenInput ? tokenInput.value : "", "manual");
+      });
+    }
+
+    window.addEventListener("pagehide", stopCamera);
+    window.addEventListener("beforeunload", stopCamera);
+
+    // Proactively inform the user on insecure origins or devices without camera support.
+    if (!window.isSecureContext && !isLocalhostHost(window.location.hostname)) {
+      showNotice("Camera access requires HTTPS or localhost. Use the manual token box below instead.");
+      setCameraStatus("HTTPS or localhost required for camera.");
+    } else if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      showNotice("Camera is not available in this browser or device. Use the manual token box below instead.");
+      setCameraStatus("Camera unavailable.");
+    }
+  })();
+</script>
+{% endblock %}
