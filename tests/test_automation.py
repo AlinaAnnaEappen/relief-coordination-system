@@ -518,6 +518,84 @@ class TestDailyAutomationJobAndRouter(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.json()["drafts_created"], 1)
 
+    def test_carry_forward_with_2day_inactivity_flags_camp_and_draft_and_rerun_has_no_duplicates(self):
+        state = _FakeJobState(
+            camps=[{
+                "disaster_id": 1, "camp_id": 21, "status": "open", "occupancy": 120,
+                "inactive_flagged": False, "created_date": datetime.date(2026, 12, 10),
+                "last_update_date": datetime.date(2026, 12, 11),  # 3 days before 2026-12-14
+            }],
+            catalog=_sample_catalog(),
+        )
+        state.requests.append({
+            "request_id": 88, "disaster_id": 1, "camp_id": 21, "submitted_by": 1,
+            "status": "pending", "is_draft": True, "auto_generated": False,
+            "draft_date": datetime.date(2026, 12, 13), "inactive_flagged": False,
+        })
+        with patch("routers.automation_router.get_conn", side_effect=lambda: _StatefulConn(state)):
+            res1 = run_daily_draft_job(now=self.now_ist)
+            res2 = run_daily_draft_job(now=self.now_ist)
+
+        self.assertEqual(res1["flagged_inactive"], 1)
+        self.assertEqual(res1["carried_forward"], 1)
+        self.assertEqual(res1["drafts_created"], 0)
+        self.assertEqual(res2["flagged_inactive"], 0)
+        self.assertEqual(res2["drafts_created"], 0)
+        self.assertTrue(state.camps[0]["inactive_flagged"])
+        self.assertEqual(len(state.requests), 1)
+        self.assertTrue(state.requests[0]["inactive_flagged"])
+        self.assertTrue(state.requests[0]["auto_generated"])
+
+    def test_camp_closed_between_two_runs_is_skipped_on_second_run(self):
+        state = _FakeJobState(
+            camps=[{
+                "disaster_id": 1, "camp_id": 22, "status": "open", "occupancy": 100,
+                "inactive_flagged": False, "created_date": datetime.date(2026, 12, 14),
+                "last_update_date": datetime.date(2026, 12, 14),
+            }],
+            catalog=_sample_catalog(),
+        )
+        day2_ist = self.now_ist + datetime.timedelta(days=1)
+        with patch("routers.automation_router.get_conn", side_effect=lambda: _StatefulConn(state)):
+            res1 = run_daily_draft_job(now=self.now_ist)
+            self.assertEqual(res1["drafts_created"], 1)
+            self.assertEqual(len(state.requests), 1)
+
+            # Camp is closed before Day 2 run (and open draft cancelled as part of close)
+            state.camps[0]["status"] = "closed"
+            state.requests[0]["status"] = "cancelled"
+
+            res2 = run_daily_draft_job(now=day2_ist)
+
+        self.assertEqual(res2["drafts_created"], 0)
+        self.assertEqual(res2["carried_forward"], 0)
+        self.assertEqual(res2["flagged_inactive"], 0)
+        self.assertEqual(len(state.requests), 1)
+
+    def test_zero_occupancy_stale_camp_with_prior_draft_carries_forward_and_flags_inactive(self):
+        state = _FakeJobState(
+            camps=[{
+                "disaster_id": 1, "camp_id": 23, "status": "open", "occupancy": 0,
+                "inactive_flagged": False, "created_date": datetime.date(2026, 12, 10),
+                "last_update_date": datetime.date(2026, 12, 11),  # >= 2 days inactive
+            }],
+            catalog=_sample_catalog(),
+        )
+        state.requests.append({
+            "request_id": 99, "disaster_id": 1, "camp_id": 23, "submitted_by": 1,
+            "status": "pending", "is_draft": True, "auto_generated": False,
+            "draft_date": datetime.date(2026, 12, 13), "inactive_flagged": False,
+        })
+        with patch("routers.automation_router.get_conn", side_effect=lambda: _StatefulConn(state)):
+            res = run_daily_draft_job(now=self.now_ist)
+
+        self.assertEqual(res["flagged_inactive"], 1)
+        self.assertEqual(res["carried_forward"], 1)
+        self.assertEqual(res["drafts_created"], 0)
+        self.assertTrue(state.camps[0]["inactive_flagged"])
+        self.assertEqual(len(state.requests), 1)
+        self.assertTrue(state.requests[0]["inactive_flagged"])
+
 
 if __name__ == "__main__":
     unittest.main()

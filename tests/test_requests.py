@@ -1312,6 +1312,135 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
             self.assertIn("Forecast Anomaly Flagged", r_html.text)
             self.assertIn("Boat evacuees arrived", r_html.text)
 
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_restricted_item_and_anomaly_without_reason_prompts_422_and_saves_nothing(self, mock_get_conn, mock_forecast):
+        """Out-of-range restricted item (requires_approval='Yes') without reason/ack returns 422 ANOMALY_PROMPT and inserts nothing."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+
+        mock_cur.fetchone.side_effect = [self._camp_with_updates(5)]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "Yes"}],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=officer_user):
+            resp = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 1, "qty": 900}]},
+            )
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(body.get("code"), "ANOMALY_PROMPT")
+        self.assertIn("outside the expected daily range", body["errors"][0].lower())
+        insert_calls = [c for c in mock_cur.execute.call_args_list if "INSERT INTO requests" in c[0][0]]
+        self.assertEqual(insert_calls, [])
+        self.assertTrue(mock_conn.rollback.called)
+
+    @patch("routers.approvals_router.get_conn")
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_restricted_item_and_anomaly_with_reason_saves_pending_approval_and_is_anomaly(
+        self, mock_req_get_conn, mock_forecast, mock_appr_get_conn
+    ):
+        """Resubmitting out-of-range restricted item with reason saves is_anomaly=True, pending_approval, and shows in admin approvals."""
+        req_conn, req_cur = self._mock_conn()
+        mock_req_get_conn.return_value = req_conn
+        appr_conn, appr_cur = self._mock_conn()
+        mock_appr_get_conn.return_value = appr_conn
+
+        mock_forecast.return_value = {
+            "low": 250.0,
+            "median": 320.0,
+            "high": 420.0,
+            "source": "qrf",
+            "interval_available": True,
+        }
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+        admin_user = {"user_id": 1, "username": "admin1", "role": "admin", "camp_id": None, "disaster_id": 1}
+        reason = "Damaged tankers nearby; extra reserve needed"
+
+        req_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=True, anomaly_reason=reason),
+        ]
+        req_cur.fetchall.side_effect = [
+            [],
+            [
+                {"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "Yes"},
+                {"item_id": 16, "item_code": "CB01", "name": "Blankets", "unit": "piece", "requires_approval": "No"},
+            ],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: officer_user if uid == 2 else admin_user):
+            resp = client.post(
+                "/requests",
+                json={
+                    "camp_id": 1,
+                    "anomaly_reason": reason,
+                    "anomaly_ack": True,
+                    "items": [{"item_id": 1, "qty": 900}, {"item_id": 16, "qty": 50}],
+                },
+            )
+            self.assertEqual(resp.status_code, 201)
+            created = resp.json()
+            self.assertEqual(created["status"], "pending")
+            self.assertTrue(created["is_anomaly"])
+            self.assertEqual(created["anomaly_reason"], reason)
+            statuses_by_item = {it["item_id"]: it["approval_status"] for it in created["items"]}
+            self.assertEqual(statuses_by_item[1], "pending_approval")
+            self.assertEqual(statuses_by_item[16], "approved")
+
+            # Verify admin approvals queue surfaces the pending_approval item with anomaly info
+            appr_cur.fetchone.side_effect = [
+                {"disaster_id": 1, "name": "Kerala Floods", "disaster_type": "flood", "status": "active"},
+                {"total_count": 1},
+                {"total_count": 0},
+                {"total_count": 0},
+            ]
+            appr_cur.fetchall.side_effect = [[
+                {
+                    "request_item_id": 701,
+                    "request_id": created["request_id"],
+                    "item_id": 1,
+                    "qty_requested": 900,
+                    "approval_status": "pending_approval",
+                    "item_code": "FW01",
+                    "item_name": "Drinking water",
+                    "unit": "litre",
+                    "group_code": "FW",
+                    "camp_id": 1,
+                    "escalated": False,
+                    "is_anomaly": True,
+                    "anomaly_reason": reason,
+                    "comment": None,
+                    "created_at": "2026-12-14T10:00:00",
+                    "camp_name": "St. Mary HSS Relief Camp",
+                    "district": "Alappuzha",
+                }
+            ]]
+            client.cookies.set("session_user", self.admin_cookie)
+            r_appr = client.get("/admin/approvals?tab=items&format=json")
+            self.assertEqual(r_appr.status_code, 200)
+            rows = r_appr.json()["rows"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["approval_status"], "pending_approval")
+            self.assertTrue(rows[0]["is_anomaly"])
+            self.assertEqual(rows[0]["anomaly_reason"], reason)
+
 
 if __name__ == "__main__":
     unittest.main()

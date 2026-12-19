@@ -1039,6 +1039,7 @@ async def close_camp_for_disaster(
                 (disaster_id, camp_id),
             )
             planned_allocs = cur.fetchall() or []
+            refunded_request_item_ids: list[int] = []
             for alloc in planned_allocs:
                 cur.execute(
                     "UPDATE allocations SET status = 'cancelled' WHERE allocation_id = %s;",
@@ -1062,6 +1063,7 @@ async def close_camp_for_disaster(
                     (alloc["hub_id"], alloc["item_id"], alloc["qty"], alloc["allocation_id"], user_id),
                 )
                 if alloc.get("request_item_id"):
+                    refunded_request_item_ids.append(int(alloc["request_item_id"]))
                     cur.execute(
                         """
                         UPDATE request_items
@@ -1071,17 +1073,43 @@ async def close_camp_for_disaster(
                         (alloc["qty"], alloc["request_item_id"]),
                     )
 
-            # Cancel all open requests
-            cur.execute(
-                """
-                UPDATE requests
-                SET status = 'cancelled'
-                WHERE disaster_id = %s
-                  AND camp_id = %s
-                  AND status IN ('pending', 'partially_allocated');
-                """,
-                (disaster_id, camp_id),
-            )
+            # Cancel open requests, plus any 'fulfilled' request whose planned allocation
+            # was refunded in this close leaving an approved line short.
+            if refunded_request_item_ids:
+                cur.execute(
+                    """
+                    UPDATE requests
+                    SET status = 'cancelled'
+                    WHERE disaster_id = %s
+                      AND camp_id = %s
+                      AND (
+                        status IN ('pending', 'partially_allocated')
+                        OR (
+                          status = 'fulfilled'
+                          AND EXISTS (
+                            SELECT 1
+                            FROM request_items ri
+                            WHERE ri.request_id = requests.request_id
+                              AND ri.request_item_id = ANY(%s)
+                              AND ri.approval_status <> 'rejected'
+                              AND ri.qty_allocated < ri.qty_requested
+                          )
+                        )
+                      );
+                    """,
+                    (disaster_id, camp_id, list(set(refunded_request_item_ids))),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE requests
+                    SET status = 'cancelled'
+                    WHERE disaster_id = %s
+                      AND camp_id = %s
+                      AND status IN ('pending', 'partially_allocated');
+                    """,
+                    (disaster_id, camp_id),
+                )
 
             # Cancel unreceived direct-to-camp pledges
             cur.execute(

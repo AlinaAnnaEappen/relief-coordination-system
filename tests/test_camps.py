@@ -1375,6 +1375,288 @@ class TestCampHubBlocksPostgres(unittest.TestCase):
             real_conn.close()
 
 
+@unittest.skipUnless(_live_db_available(), "PostgreSQL Phase 2 tables not available")
+class TestCampClosePostgres(unittest.TestCase):
+    """Rollback-isolated PostgreSQL test for close_camp_for_disaster combined cleanup & refunds."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def test_close_camp_refunds_planned_cancels_fulfilled_only_if_refunded_and_preserves_dispatched_and_donor_history(self):
+        """
+        Real PostgreSQL (savepoint-rolled-back, no commit) check for POST /camps/{id}/close:
+        - planned allocations -> cancelled, stock.qty_available restored, stock_movements has allocation_cancel_refund,
+          request_items.qty_allocated restored
+        - dispatched and delivered allocations stay untouched
+        - fulfilled request with planned allocation refunded and qty_allocated < qty_requested becomes cancelled
+        - fulfilled requests backed only by dispatched/delivered allocations remain fulfilled
+        - pledged direct camp donations become cancelled; received camp donations & hub donations stay unchanged
+        """
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for live camp close test")
+                district_id = int(dist_row[0])
+
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 2;")
+                item_rows = cur.fetchall()
+                if len(item_rows) < 2:
+                    self.skipTest("Need at least 2 active catalog items for live camp close test")
+                item1_id = int(item_rows[0][0])
+                item2_id = int(item_rows[1][0])
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Close Test Disaster {uuid.uuid4().hex[:8]}",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Close Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (f"cls_admin_{uuid.uuid4().hex[:8]}", district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Close Donor', 'donor', %s, TRUE) RETURNING user_id;",
+                    (f"cls_donor_{uuid.uuid4().hex[:8]}", district_id),
+                )
+                donor_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                    (f"Close Office {uuid.uuid4().hex[:8]}", district_id),
+                )
+                office_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, office_id),
+                )
+                hub_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Close Test Camp', %s, 9.5000, 76.3400, 200) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 100);",
+                    (disaster_id, camp_id),
+                )
+
+                # Hub initial post-allocation stock (50 for item1, 40 for item2)
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 50), (%s, %s, 40);",
+                    (hub_id, item1_id, hub_id, item2_id),
+                )
+
+                # Create requests covering planned-fulfilled, dispatched-fulfilled, delivered-fulfilled, partial, pending
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'fulfilled') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_planned_fulfilled = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 30, 30, 'approved') RETURNING request_item_id;",
+                    (req_planned_fulfilled, item1_id),
+                )
+                ri_planned_fulfilled = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'fulfilled') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_dispatched_fulfilled = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 20, 20, 'approved') RETURNING request_item_id;",
+                    (req_dispatched_fulfilled, item1_id),
+                )
+                ri_dispatched_fulfilled = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'fulfilled') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_delivered_fulfilled = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 10, 10, 'approved') RETURNING request_item_id;",
+                    (req_delivered_fulfilled, item2_id),
+                )
+                ri_delivered_fulfilled = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'partially_allocated') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_partial = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 25, 10, 'approved') RETURNING request_item_id;",
+                    (req_partial, item2_id),
+                )
+                ri_partial = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'pending') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_pending = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 15, 0, 'approved');",
+                    (req_pending, item2_id),
+                )
+
+                # Allocation run + planned, dispatched, and delivered allocations
+                cur.execute(
+                    "INSERT INTO allocation_runs (disaster_id, run_by, note) VALUES (%s, %s, 'close test run') RETURNING run_id;",
+                    (disaster_id, admin_uid),
+                )
+                alloc_run_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status) VALUES (%s, %s, %s, %s, %s, 30, 'planned') RETURNING allocation_id;",
+                    (alloc_run_id, camp_id, hub_id, item1_id, ri_planned_fulfilled),
+                )
+                alloc_planned_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status) VALUES (%s, %s, %s, %s, %s, 20, 'dispatched') RETURNING allocation_id;",
+                    (alloc_run_id, camp_id, hub_id, item1_id, ri_dispatched_fulfilled),
+                )
+                alloc_dispatched_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status) VALUES (%s, %s, %s, %s, %s, 10, 'delivered') RETURNING allocation_id;",
+                    (alloc_run_id, camp_id, hub_id, item2_id, ri_delivered_fulfilled),
+                )
+                alloc_delivered_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status) VALUES (%s, %s, %s, %s, %s, 10, 'planned') RETURNING allocation_id;",
+                    (alloc_run_id, camp_id, hub_id, item2_id, ri_partial),
+                )
+                alloc_partial_id = int(cur.fetchone()[0])
+
+                # Note: stock_batches is not restored on refund (known gap, owner: Member D).
+
+                # Donations: pledged camp, received camp, pledged hub
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id) VALUES (%s, %s, 'camp', 'pledged', %s, NULL) RETURNING donation_id;",
+                    (disaster_id, donor_uid, camp_id),
+                )
+                don_camp_pledged = int(cur.fetchone()[0])
+                cur.execute("INSERT INTO donation_items (donation_id, item_id, qty) VALUES (%s, %s, 12);", (don_camp_pledged, item1_id))
+
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id) VALUES (%s, %s, 'camp', 'received', %s, NULL) RETURNING donation_id;",
+                    (disaster_id, donor_uid, camp_id),
+                )
+                don_camp_received = int(cur.fetchone()[0])
+                cur.execute("INSERT INTO donation_items (donation_id, item_id, qty) VALUES (%s, %s, 8);", (don_camp_received, item2_id))
+
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id) VALUES (%s, %s, 'hub', 'pledged', NULL, %s) RETURNING donation_id;",
+                    (disaster_id, donor_uid, hub_id),
+                )
+                don_hub_pledged = int(cur.fetchone()[0])
+                cur.execute("INSERT INTO donation_items (donation_id, item_id, qty) VALUES (%s, %s, 25);", (don_hub_pledged, item1_id))
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": "cls_admin", "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                resp = client.post(
+                    f"/camps/{camp_id}/close",
+                    headers={"Accept": "application/json"},
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["status"], "closed")
+                self.assertEqual(resp.json()["refunded_allocations"], 2)
+
+            with real_conn.cursor() as cur:
+                # 1. Camp closed in disaster_camps
+                cur.execute("SELECT status FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;", (disaster_id, camp_id))
+                self.assertEqual(cur.fetchone()[0], "closed")
+
+                # 2. Planned allocations cancelled; dispatched and delivered untouched
+                cur.execute(
+                    "SELECT allocation_id, status FROM allocations WHERE allocation_id = ANY(%s);",
+                    ([alloc_planned_id, alloc_partial_id, alloc_dispatched_id, alloc_delivered_id],),
+                )
+                alloc_statuses = {int(r[0]): r[1] for r in cur.fetchall()}
+                self.assertEqual(alloc_statuses[alloc_planned_id], "cancelled")
+                self.assertEqual(alloc_statuses[alloc_partial_id], "cancelled")
+                self.assertEqual(alloc_statuses[alloc_dispatched_id], "dispatched")
+                self.assertEqual(alloc_statuses[alloc_delivered_id], "delivered")
+
+                # 3. stock.qty_available restored (50 + 30 = 80; 40 + 10 = 50)
+                cur.execute("SELECT item_id, qty_available FROM stock WHERE hub_id = %s;", (hub_id,))
+                stock_map = {int(r[0]): int(r[1]) for r in cur.fetchall()}
+                self.assertEqual(stock_map[item1_id], 80)
+                self.assertEqual(stock_map[item2_id], 50)
+
+                # 4. stock_movements has allocation_cancel_refund rows
+                cur.execute(
+                    "SELECT allocation_id, change_qty, reason FROM stock_movements WHERE allocation_id = ANY(%s);",
+                    ([alloc_planned_id, alloc_partial_id],),
+                )
+                movements = {int(r[0]): (int(r[1]), r[2]) for r in cur.fetchall()}
+                self.assertEqual(movements[alloc_planned_id], (30, "allocation_cancel_refund"))
+                self.assertEqual(movements[alloc_partial_id], (10, "allocation_cancel_refund"))
+
+                # 5. request_items.qty_allocated restored for refunded lines, untouched for dispatched/delivered
+                cur.execute(
+                    "SELECT request_item_id, qty_allocated FROM request_items WHERE request_item_id = ANY(%s);",
+                    ([ri_planned_fulfilled, ri_partial, ri_dispatched_fulfilled, ri_delivered_fulfilled],),
+                )
+                ri_allocs = {int(r[0]): int(r[1]) for r in cur.fetchall()}
+                self.assertEqual(ri_allocs[ri_planned_fulfilled], 0)
+                self.assertEqual(ri_allocs[ri_partial], 0)
+                self.assertEqual(ri_allocs[ri_dispatched_fulfilled], 20)
+                self.assertEqual(ri_allocs[ri_delivered_fulfilled], 10)
+
+                # 6. Fulfilled-request fix: planned-fulfilled, partial, pending cancelled; dispatched/delivered fulfilled remain fulfilled
+                cur.execute(
+                    "SELECT request_id, status FROM requests WHERE request_id = ANY(%s);",
+                    ([req_planned_fulfilled, req_partial, req_pending, req_dispatched_fulfilled, req_delivered_fulfilled],),
+                )
+                req_statuses = {int(r[0]): r[1] for r in cur.fetchall()}
+                self.assertEqual(req_statuses[req_planned_fulfilled], "cancelled")
+                self.assertEqual(req_statuses[req_partial], "cancelled")
+                self.assertEqual(req_statuses[req_pending], "cancelled")
+                self.assertEqual(req_statuses[req_dispatched_fulfilled], "fulfilled")
+                self.assertEqual(req_statuses[req_delivered_fulfilled], "fulfilled")
+
+                # 7. Pledged camp donations become cancelled; received camp donations & hub donations stay unchanged; history kept
+                cur.execute(
+                    "SELECT donation_id, status FROM donations WHERE donation_id = ANY(%s);",
+                    ([don_camp_pledged, don_camp_received, don_hub_pledged],),
+                )
+                don_statuses = {int(r[0]): r[1] for r in cur.fetchall()}
+                self.assertEqual(don_statuses[don_camp_pledged], "cancelled")
+                self.assertEqual(don_statuses[don_camp_received], "received")
+                self.assertEqual(don_statuses[don_hub_pledged], "pledged")
+                cur.execute(
+                    "SELECT COUNT(*) FROM donation_items WHERE donation_id = ANY(%s);",
+                    ([don_camp_pledged, don_camp_received, don_hub_pledged],),
+                )
+                self.assertEqual(int(cur.fetchone()[0]), 3)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
 
