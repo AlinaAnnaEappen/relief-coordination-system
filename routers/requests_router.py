@@ -607,6 +607,7 @@ def _validate_and_save_request(
             )
             if anomaly_prompt_errors:
                 conn.rollback()
+                form_state["anomaly_prompt"] = True
                 return None, form_state, anomaly_prompt_errors
 
             cur.execute(
@@ -743,7 +744,10 @@ async def create_request(
 
     if errors:
         if is_json:
-            return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"errors": errors, "detail": errors})
+            error_content: dict[str, Any] = {"errors": errors, "detail": errors}
+            if form_state.get("anomaly_prompt"):
+                error_content["code"] = "ANOMALY_PROMPT"
+            return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content=error_content)
 
         catalog_items = get_catalog_items()
         sorted_items = sorted(catalog_items, key=_group_order_key)
@@ -1168,15 +1172,15 @@ async def get_request_detail(
         conn.close()
 
     req_record["items"] = items
+    merged_req = {**req_record, **detail_extras}
     accept_header = request.headers.get("accept", "")
     if "application/json" in accept_header and "text/html" not in accept_header:
-        return JSONResponse(content=jsonable_encoder(req_record))
+        return JSONResponse(content=jsonable_encoder(merged_req))
 
-    html_req = {**req_record, **detail_extras}
     return templates.TemplateResponse(
         request=request,
         name="request_detail.html",
-        context={"request": request, "req": html_req, "items": items, "user": user, "group_names": GROUP_FULL_NAMES},
+        context={"request": request, "req": merged_req, "items": items, "user": user, "group_names": GROUP_FULL_NAMES},
     )
 
 
