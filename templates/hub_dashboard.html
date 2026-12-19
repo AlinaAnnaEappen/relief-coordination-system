@@ -2,481 +2,896 @@
 
 {% block title %}Hub Dashboard{% if hub %} — {{ hub.name or ('Hub #' ~ hub.hub_id) }}{% endif %}{% endblock %}
 
+{% block extra_head %}
+<style>
+  @media print {
+    body * { visibility: hidden; }
+    #qr-slip-print-area, #qr-slip-print-area * { visibility: visible; }
+    #qr-slip-print-area {
+      position: fixed;
+      inset: 0;
+      display: flex !important;
+      align-items: center;
+      justify-content: center;
+      background: #ffffff !important;
+      padding: 1.5rem;
+      z-index: 9999;
+    }
+    .no-print { display: none !important; }
+  }
+</style>
+{% endblock %}
+
 {% block content %}
-<div class="hub-dashboard">
-    {# ── Header Bar & Hub Selector ─────────────────────────────────────── #}
-    <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem; border-bottom: 2px solid #e2e8f0; padding-bottom: 1rem;">
-        <div>
-            {% if hub %}
-            <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
-                <h1 style="margin: 0; font-size: 1.75rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-                    <span>🏢</span> {{ hub.name or ('Hub #' ~ hub.hub_id) }}
-                </h1>
-                {% if hub.hub_id is not none %}
-                <span class="badge badge-info">Hub #{{ hub.hub_id }}</span>
-                {% endif %}
-                {% if hub.district %}
-                <span class="badge badge-secondary">📍 {{ hub.district }}</span>
-                {% endif %}
-            </div>
-            <p style="margin: 0.35rem 0 0 0; color: #64748b; font-size: 0.95rem;">
-                {{ hub.address or 'Standard Central Depot' }}
-                {% if hub.latitude is not none and hub.longitude is not none %}
-                &nbsp;·&nbsp; GPS: {{ hub.latitude | round(4) }}° N, {{ hub.longitude | round(4) }}° E
-                {% endif %}
-            </p>
-            {% else %}
-            <h1 style="margin: 0; font-size: 1.75rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-                <span>🏢</span> Hub Dashboard
-            </h1>
-            <p style="margin: 0.35rem 0 0 0; color: #64748b; font-size: 0.95rem;">
-                No active distribution hub is currently selected.
-            </p>
-            {% endif %}
-        </div>
+{% set viewer = current_user if (current_user is defined and current_user) else (user if (user is defined and user) else none) %}
+{% set viewer_is_admin = (is_admin if (is_admin is defined) else (viewer and viewer.role == 'admin')) %}
+{% set stock_rows = stock_items if (stock_items is defined and stock_items) else [] %}
+{% set item_catalog = all_items if (all_items is defined and all_items) else [] %}
+{% set req_rows = hub_requirements if (hub_requirements is defined and hub_requirements) else [] %}
+{% set donation_rows = incoming_donations if (incoming_donations is defined and incoming_donations) else [] %}
+{% set planned_rows = planned_allocations if (planned_allocations is defined and planned_allocations) else [] %}
+{% set dispatched_rows = dispatched_allocations if (dispatched_allocations is defined and dispatched_allocations) else [] %}
+{% set movement_rows = recent_movements if (recent_movements is defined and recent_movements) else [] %}
+{% set expiring_rows = expiring_batches if (expiring_batches is defined and expiring_batches) else [] %}
+{% set batch_rows = batches if (batches is defined and batches) else [] %}
+{% set hub_choices = all_hubs if (all_hubs is defined and all_hubs) else [] %}
 
-        {% if is_admin and all_hubs %}
-        <div style="display: flex; align-items: center; gap: 0.5rem;">
-            <label for="hub-select" style="font-size: 0.88rem; font-weight: 600; color: #475569;">Switch Hub:</label>
-            <select id="hub-select" onchange="window.location.href='/stock?hub_id=' + this.value;" style="padding: 0.45rem 0.8rem; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.88rem; background: #fff;">
-                {% for h in all_hubs %}
-                <option value="{{ h.hub_id }}" {% if h.hub_id == effective_hub_id %}selected{% endif %}>
-                    {{ h.name }} ({{ h.district }})
-                </option>
-                {% endfor %}
-            </select>
+<div class="hub-dashboard space-y-5">
+  {# ── Header Bar & Hub Selector ─────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 border-b border-slate-200 pb-4">
+    <div class="min-w-0">
+      {% if hub %}
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-xl sm:text-2xl font-bold text-slate-900 break-words">
+            {{ hub.name or ('Hub #' ~ hub.hub_id) }}
+          </h1>
+          {% if hub.hub_id is defined and hub.hub_id is not none %}
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">Hub #{{ hub.hub_id }}</span>
+          {% endif %}
+          {% if hub.district is defined and hub.district %}
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">{{ hub.district }}</span>
+          {% endif %}
         </div>
-        {% endif %}
+        <p class="text-sm text-slate-600 mt-1">
+          {{ hub.address if (hub.address is defined and hub.address) else 'Standard Central Depot' }}
+          {% if hub.latitude is defined and hub.longitude is defined and hub.latitude is not none and hub.longitude is not none %}
+            &middot; GPS: {{ hub.latitude | round(4) }}° N, {{ hub.longitude | round(4) }}° E
+          {% endif %}
+        </p>
+      {% else %}
+        <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Hub Dashboard</h1>
+        <p class="text-sm text-slate-600 mt-1">No active distribution hub is currently selected.</p>
+      {% endif %}
     </div>
 
-    {% if hub %}
+    <div class="flex flex-wrap items-center gap-2 shrink-0">
+      <a href="/transfers"
+         class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+        Hub Transfers
+      </a>
+      {% if viewer_is_admin and hub_choices %}
+        <div class="flex items-center gap-2">
+          <label for="hub-select" class="text-xs font-semibold text-slate-600">Switch Hub:</label>
+          <select id="hub-select" onchange="window.location.href='/stock?hub_id=' + this.value;"
+                  class="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            {% for h in hub_choices %}
+              <option value="{{ h.hub_id }}" {% if effective_hub_id is defined and h.hub_id == effective_hub_id %}selected{% endif %}>
+                {{ h.name }} ({{ h.district }})
+              </option>
+            {% endfor %}
+          </select>
+        </div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div id="hub-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert" aria-live="polite"></div>
+
+  {% if hub %}
     {# ── Optional Location Map Summary (skipped if coords missing) ────── #}
-    {% if hub.latitude is not none and hub.longitude is not none %}
-    <div id="hub-location-meta" data-hub-id="{{ hub.hub_id }}" data-lat="{{ hub.latitude }}" data-lng="{{ hub.longitude }}" style="display: none;"></div>
+    {% if hub.latitude is defined and hub.longitude is defined and hub.latitude is not none and hub.longitude is not none %}
+      <div id="hub-location-meta" data-hub-id="{{ hub.hub_id }}" data-lat="{{ hub.latitude }}" data-lng="{{ hub.longitude }}" style="display: none;"></div>
     {% endif %}
 
-    {# ── Quick Stats Grid ────────────────────────────────────────────────── #}
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.25rem; margin-bottom: 2rem;">
-        <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid #2563eb;">
-            <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Stocked Catalog Items</div>
-            <div style="font-size: 1.85rem; font-weight: 700; color: #0f172a; margin-top: 0.35rem;">
-                {{ stock_items | length }}
-            </div>
-            <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">Distinct item lines</div>
-        </div>
+    {# ── Quick Stats Grid ────────────────────────────────────────────── #}
+    <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div class="bg-white border border-slate-200 border-l-4 border-l-sky-600 rounded-2xl p-4 shadow-sm">
+        <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Stocked Items</div>
+        <div class="text-2xl font-bold text-slate-900 mt-1">{{ stock_rows | length }}</div>
+        <div class="text-xs text-slate-400 mt-0.5">Distinct catalog lines</div>
+      </div>
 
-        <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid #059669;">
-            <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Incoming Donations</div>
-            <div style="font-size: 1.85rem; font-weight: 700; color: #059669; margin-top: 0.35rem;">
-                {{ incoming_donations | length }}
-            </div>
-            <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">Awaiting receipt confirmation</div>
-        </div>
+      <div class="bg-white border border-slate-200 border-l-4 border-l-indigo-600 rounded-2xl p-4 shadow-sm">
+        <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">hub_req Shortages</div>
+        <div class="text-2xl font-bold text-indigo-700 mt-1">{{ req_rows | length }}</div>
+        <div class="text-xs text-slate-400 mt-0.5">Assigned camp needs</div>
+      </div>
 
-        <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid #d97706;">
-            <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Planned Dispatches</div>
-            <div style="font-size: 1.85rem; font-weight: 700; color: #d97706; margin-top: 0.35rem;">
-                {{ planned_allocations | length }}
-            </div>
-            <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">Earmarked for relief camps</div>
-        </div>
+      <div class="bg-white border border-slate-200 border-l-4 border-l-emerald-600 rounded-2xl p-4 shadow-sm">
+        <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Incoming Donations</div>
+        <div class="text-2xl font-bold text-emerald-700 mt-1">{{ donation_rows | length }}</div>
+        <div class="text-xs text-slate-400 mt-0.5">Awaiting receipt</div>
+      </div>
 
-        <div class="card" style="margin: 0; padding: 1.25rem; border-left: 4px solid #7c3aed;">
-            <div style="font-size: 0.85rem; font-weight: 600; color: #64748b; text-transform: uppercase;">Recent Ledger Audits</div>
-            <div style="font-size: 1.85rem; font-weight: 700; color: #7c3aed; margin-top: 0.35rem;">
-                {{ recent_movements | length }}
-            </div>
-            <div style="font-size: 0.8rem; color: #94a3b8; margin-top: 0.2rem;">ACID movement logs</div>
-        </div>
+      <div class="bg-white border border-slate-200 border-l-4 border-l-amber-500 rounded-2xl p-4 shadow-sm">
+        <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Planned Dispatches</div>
+        <div class="text-2xl font-bold text-amber-600 mt-1">{{ planned_rows | length }}</div>
+        <div class="text-xs text-slate-400 mt-0.5">Ready for QR dispatch</div>
+      </div>
+
+      <div class="bg-white border border-slate-200 border-l-4 border-l-red-600 rounded-2xl p-4 shadow-sm col-span-2 lg:col-span-1">
+        <div class="text-xs font-semibold text-slate-500 uppercase tracking-wide">Expiring &lt;48h</div>
+        <div class="text-2xl font-bold {% if expiring_rows %}text-red-600{% else %}text-slate-900{% endif %} mt-1">{{ expiring_rows | length }}</div>
+        <div class="text-xs text-slate-400 mt-0.5">Batches expiring soon</div>
+      </div>
     </div>
 
-    {# ── Expiring in 2 Days (optional context key) ─────────────────────── #}
+    {# ── Expiring in 2 Days Alert (optional context key) ─────────────── #}
     {% if expiring_batches is defined and expiring_batches %}
-    <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #dc2626;">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
-            <div>
-                <h2 style="margin: 0; font-size: 1.3rem; color: #991b1b; display: flex; align-items: center; gap: 0.5rem;">
-                    <span>⏳</span> Expiring in 2 days
-                </h2>
-                <p style="margin: 0.25rem 0 0 0; color: #64748b; font-size: 0.88rem;">
-                    Stock batches expiring between today and the next 2 days, ordered by expiry date then batch ID.
-                </p>
-            </div>
-            <span class="badge badge-danger">{{ expiring_batches | length }} Batch{{ '' if (expiring_batches | length) == 1 else 'es' }}</span>
+      <div class="bg-red-50 border border-red-200 rounded-2xl p-4 shadow-sm space-y-2" role="alert">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-bold text-red-900 text-sm sm:text-base">
+            Expiring in 2 days ({{ expiring_batches | length }} batch{{ '' if (expiring_batches | length) == 1 else 'es' }})
+          </div>
+          <button type="button" data-tab-jump="batches"
+                  class="min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition">
+            View Perishable Batches
+          </button>
         </div>
-
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 0.9rem; text-align: left;">
-                <thead>
-                    <tr style="background: #fef2f2; border-bottom: 2px solid #fecaca; color: #991b1b;">
-                        <th style="padding: 0.75rem 1rem;">Batch #</th>
-                        <th style="padding: 0.75rem 1rem;">Item</th>
-                        <th style="padding: 0.75rem 1rem;">Remaining Qty</th>
-                        <th style="padding: 0.75rem 1rem;">Expiry Date</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for b in expiring_batches %}
-                    <tr style="border-bottom: 1px solid #fee2e2;">
-                        <td style="padding: 0.75rem 1rem; font-weight: 700; color: #1e293b;">
-                            #{{ b.batch_id if b.batch_id is defined and b.batch_id is not none else '—' }}
-                        </td>
-                        <td style="padding: 0.75rem 1rem;">
-                            <strong>{{ b.item_name if b.item_name is defined and b.item_name else (b.item_code if b.item_code is defined and b.item_code else '—') }}</strong>
-                            {% if b.item_code is defined and b.item_code %}
-                            <span style="font-size: 0.8rem; color: #64748b;">(<code>{{ b.item_code }}</code>)</span>
-                            {% endif %}
-                        </td>
-                        <td style="padding: 0.75rem 1rem; font-weight: 700; color: #dc2626;">
-                            {% if b.qty_remaining is defined and b.qty_remaining is not none %}
-                                {{ b.qty_remaining }}
-                            {% elif b.qty is defined and b.qty is not none %}
-                                {{ b.qty }}
-                            {% else %}
-                                —
-                            {% endif %}
-                            {{ b.unit if b.unit is defined and b.unit else '' }}
-                        </td>
-                        <td style="padding: 0.75rem 1rem; color: #991b1b; font-weight: 600;">
-                            {% if b.expiry_date is defined and b.expiry_date %}
-                                {{ b.expiry_date.strftime('%Y-%m-%d') if b.expiry_date.strftime is defined else b.expiry_date }}
-                            {% else %}
-                                —
-                            {% endif %}
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
+        <p class="text-xs text-red-800">
+          Prioritize dispatching batches expiring between today and the next 2 days (FEFO order).
+        </p>
+      </div>
     {% endif %}
 
-    {# ── Task D3: Incoming Donations Pending Receipt ───────────────────── #}
-    <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #059669;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-            <div>
-                <h2 style="margin: 0; font-size: 1.3rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-                    <span>📥</span> Incoming Assigned Donations (Task D3)
-                </h2>
-                <p style="margin: 0.25rem 0 0 0; color: #64748b; font-size: 0.88rem;">
-                    Donations assigned to this hub by donors or admin. Click <strong>Receive</strong> to verify arrival and increment warehouse inventory.
-                </p>
-            </div>
-            <span class="badge badge-success">{{ incoming_donations | length }} Pending</span>
-        </div>
-
-        {% if incoming_donations %}
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 0.9rem; text-align: left;">
-                <thead>
-                    <tr style="background: #f8fafc; border-bottom: 2px solid #e2e8f0; color: #475569;">
-                        <th style="padding: 0.75rem 1rem;">Donation #</th>
-                        <th style="padding: 0.75rem 1rem;">Donor</th>
-                        <th style="padding: 0.75rem 1rem;">Offered Items</th>
-                        <th style="padding: 0.75rem 1rem;">Status</th>
-                        <th style="padding: 0.75rem 1rem; text-align: right;">Action</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for d in incoming_donations %}
-                    <tr style="border-bottom: 1px solid #f1f5f9;">
-                        <td style="padding: 0.85rem 1rem; font-weight: 700; color: #1e293b;">
-                            #{{ d.donation_id }}
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <div style="font-weight: 600; color: #0f172a;">{{ d.donor_name }}</div>
-                            <div style="font-size: 0.8rem; color: #64748b;">District: {{ d.donor_district }}</div>
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <div style="display: flex; flex-direction: column; gap: 0.25rem;">
-                                {% for item in d.items %}
-                                <div>
-                                    <span style="font-weight: 600; color: #0369a1;">{{ item.qty }} {{ item.unit }}</span>
-                                    <span style="color: #334155;">{{ item.item_name }} ({{ item.item_code }})</span>
-                                </div>
-                                {% endfor %}
-                            </div>
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <span class="badge badge-warning">hub_assigned</span>
-                        </td>
-                        <td style="padding: 0.85rem 1rem; text-align: right;">
-                            <form action="/hub/donations/{{ d.donation_id }}/receive" method="post" style="margin: 0; display: inline-block;">
-                                <button type="submit" class="btn btn-success" style="box-shadow: 0 1px 3px rgba(5,150,105,0.2);">
-                                    <span>✅</span> Confirm & Receive Stock
-                                </button>
-                            </form>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-        {% else %}
-        <div style="text-align: center; padding: 2rem 1rem; background: #f8fafc; border-radius: 6px; border: 1px dashed #cbd5e1;">
-            <p style="color: #64748b; margin: 0; font-size: 0.95rem;">
-                No pending incoming donations waiting for receipt confirmation at this hub.
-            </p>
-        </div>
-        {% endif %}
+    {# ── 5 Cockpit Tabs (375px scrollable safe) ──────────────────────── #}
+    <div class="overflow-x-auto pb-1">
+      <div class="inline-flex min-w-full gap-2 border-b border-slate-200 pb-2" role="tablist" aria-label="Hub cockpit tabs">
+        <button type="button" role="tab" id="tab-btn-stock" data-tab="stock" aria-controls="tab-panel-stock" aria-selected="true"
+                class="hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-sky-600 text-white shadow-sm">
+          1. Stock &amp; hub_req
+        </button>
+        <button type="button" role="tab" id="tab-btn-batches" data-tab="batches" aria-controls="tab-panel-batches" aria-selected="false"
+                class="hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50">
+          2. Perishable Batches (FEFO)
+          {% if expiring_rows %}
+            <span class="ml-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-100 text-red-800">{{ expiring_rows | length }}</span>
+          {% endif %}
+        </button>
+        <button type="button" role="tab" id="tab-btn-donations" data-tab="donations" aria-controls="tab-panel-donations" aria-selected="false"
+                class="hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50">
+          3. Incoming Donations
+          {% if donation_rows %}
+            <span class="ml-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">{{ donation_rows | length }}</span>
+          {% endif %}
+        </button>
+        <button type="button" role="tab" id="tab-btn-allocations" data-tab="allocations" aria-controls="tab-panel-allocations" aria-selected="false"
+                class="hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50">
+          4. Outgoing Allocations &amp; QR
+          {% if planned_rows %}
+            <span class="ml-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900">{{ planned_rows | length }}</span>
+          {% endif %}
+        </button>
+        <button type="button" role="tab" id="tab-btn-movements" data-tab="movements" aria-controls="tab-panel-movements" aria-selected="false"
+                class="hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50">
+          5. Movement Audit Log
+        </button>
+      </div>
     </div>
 
-    {# ── Task D4: Planned Outgoing Allocations Awaiting Dispatch ───────── #}
-    <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #d97706;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-            <div>
-                <h2 style="margin: 0; font-size: 1.3rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-                    <span>🚚</span> Planned Outgoing Allocations (Task D4)
-                </h2>
-                <p style="margin: 0.25rem 0 0 0; color: #64748b; font-size: 0.88rem;">
-                    Supplies allocated to camps by the Allocation Engine. Press <strong>Mark Dispatched</strong> when vehicle departs to update recipient camp's <code>last_supply_at</code>.
-                </p>
-            </div>
-            <span class="badge badge-warning">{{ planned_allocations | length }} Planned</span>
-        </div>
-
-        {% if planned_allocations %}
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 0.9rem; text-align: left;">
-                <thead>
-                    <tr style="background: #f8fafc; border-bottom: 2px solid #e2e8f0; color: #475569;">
-                        <th style="padding: 0.75rem 1rem;">Allocation #</th>
-                        <th style="padding: 0.75rem 1rem;">Destination Camp</th>
-                        <th style="padding: 0.75rem 1rem;">Item & Code</th>
-                        <th style="padding: 0.75rem 1rem;">Quantity</th>
-                        <th style="padding: 0.75rem 1rem;">Status</th>
-                        <th style="padding: 0.75rem 1rem; text-align: right;">Action</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for a in planned_allocations %}
-                    <tr style="border-bottom: 1px solid #f1f5f9;">
-                        <td style="padding: 0.85rem 1rem; font-weight: 700; color: #1e293b;">
-                            #{{ a.allocation_id }}
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <div style="font-weight: 600; color: #0f172a;">{{ a.camp_name }}</div>
-                            <div style="font-size: 0.8rem; color: #64748b;">Camp #{{ a.camp_id }} ({{ a.camp_district }})</div>
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <span style="font-weight: 600; color: #1e293b;">{{ a.item_name }}</span>
-                            <span style="font-size: 0.8rem; color: #64748b;">({{ a.item_code }})</span>
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <span style="font-weight: 700; font-size: 1.05rem; color: #0284c7;">{{ a.qty }}</span>
-                            <span style="color: #64748b; font-size: 0.85rem;">{{ a.unit }}</span>
-                        </td>
-                        <td style="padding: 0.85rem 1rem;">
-                            <span class="badge badge-info">planned</span>
-                        </td>
-                        <td style="padding: 0.85rem 1rem; text-align: right;">
-                            <form action="/allocation/{{ a.allocation_id }}/dispatch" method="post" style="margin: 0; display: inline-block;">
-                                <button type="submit" class="btn btn-primary" style="background: #d97706; box-shadow: 0 1px 3px rgba(217,119,6,0.2);">
-                                    <span>🚚</span> Mark Dispatched
-                                </button>
-                            </form>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-        {% else %}
-        <div style="text-align: center; padding: 2rem 1rem; background: #f8fafc; border-radius: 6px; border: 1px dashed #cbd5e1;">
-            <p style="color: #64748b; margin: 0; font-size: 0.95rem;">
-                No planned dispatches currently pending at this hub.
+    {# ── TAB 1: Stock & hub_req ──────────────────────────────────────── #}
+    <section id="tab-panel-stock" role="tabpanel" aria-labelledby="tab-btn-stock" class="hub-tab-panel space-y-5">
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-4 sm:p-5 border-b border-slate-200">
+          <div>
+            <h2 class="text-base sm:text-lg font-bold text-slate-900">Current Warehouse Stock</h2>
+            <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+              Live available stock on hand. Adjustments are atomic and require an explanatory reason.
             </p>
-        </div>
-        {% endif %}
-    </div>
-
-    {# ── Task D1: Current Stock Inventory Table & Adjustments Form ──────── #}
-    <div class="card" style="margin-bottom: 2rem; border-top: 4px solid #2563eb;">
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.5rem;">
-            <div>
-                <h2 style="margin: 0; font-size: 1.3rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-                    <span>📦</span> Current Warehouse Stock (Task D1)
-                </h2>
-                <p style="margin: 0.25rem 0 0 0; color: #64748b; font-size: 0.88rem;">
-                    Live available stock on hand. Adjustments are strictly atomic and require an explanatory reason.
-                </p>
-            </div>
-            <button onclick="document.getElementById('adjust-modal').style.display='block';" class="btn btn-primary">
-                <span>✏️</span> Manual Stock Adjustment
-            </button>
+          </div>
+          <button type="button"
+                  onclick="document.getElementById('adjust-modal').classList.remove('hidden'); document.getElementById('adjust-modal').classList.add('flex');"
+                  class="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold shadow-sm transition shrink-0">
+            Manual Stock Adjustment
+          </button>
         </div>
 
-        {# Stock Adjustment Modal #}
-        <div id="adjust-modal" style="display: none; background: rgba(15,23,42,0.6); position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 2000; align-items: center; justify-content: center; backdrop-filter: blur(2px);">
-            <div style="background: #ffffff; max-width: 500px; width: 90%; margin: 5vh auto; border-radius: 8px; padding: 1.5rem; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.2);">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                    <h3 style="margin: 0; font-size: 1.25rem; color: #0f172a;">Manual Stock Correction</h3>
-                    <button onclick="document.getElementById('adjust-modal').style.display='none';" style="background: transparent; border: none; font-size: 1.25rem; cursor: pointer; color: #64748b;">✕</button>
-                </div>
-                <p style="font-size: 0.85rem; color: #64748b; margin-top: 0;">
-                    Changes to stock will immediately write a <code>stock_movements</code> ledger row. Negative results are prohibited.
-                </p>
-                <form action="/stock/adjust" method="post" style="display: flex; flex-direction: column; gap: 1rem;">
-                    {% if hub %}
-                    <input type="hidden" name="hub_id" value="{{ hub.hub_id }}">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-3">Code</th>
+                <th class="px-4 py-3">Item Name</th>
+                <th class="px-4 py-3">Group</th>
+                <th class="px-4 py-3">Unit</th>
+                <th class="px-4 py-3">Available Qty</th>
+                <th class="px-4 py-3">Last Updated</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for it in stock_rows %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap">
+                    <code class="text-xs bg-slate-100 px-1.5 py-0.5 rounded">{{ it.item_code }}</code>
+                    {% if it.emergency_eligible %}
+                      <span class="ml-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-800">Emergency</span>
                     {% endif %}
+                  </td>
+                  <td class="px-4 py-3 font-medium text-slate-900">{{ it.item_name }}</td>
+                  <td class="px-4 py-3">
+                    <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">{{ it.category_code or '—' }}</span>
+                  </td>
+                  <td class="px-4 py-3 text-slate-600">{{ it.unit or '—' }}</td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    {% if (it.qty_available or 0) == 0 %}
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800">Out of stock (0)</span>
+                    {% elif it.qty_available < 30 %}
+                      <span class="font-bold text-amber-700">{{ it.qty_available }} (Low)</span>
+                    {% else %}
+                      <span class="font-bold text-emerald-700">{{ it.qty_available }}</span>
+                    {% endif %}
+                  </td>
+                  <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
+                    {{ it.updated_at.strftime('%Y-%m-%d %H:%M') if (it.updated_at is defined and it.updated_at and it.updated_at.strftime is defined) else (it.updated_at or '—') }}
+                  </td>
+                </tr>
+              {% else %}
+                <tr>
+                  <td colspan="6" class="text-center px-4 py-8 text-slate-500">
+                    No inventory items currently registered for this hub.
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
-                    <div>
-                        <label style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 0.35rem;" for="item_id">Item *</label>
-                        <select id="item_id" name="item_id" required style="width: 100%; padding: 0.6rem; border: 1px solid #cbd5e1; border-radius: 6px;">
-                            {% for item in all_items %}
-                            <option value="{{ item.item_id }}">
-                                {{ item.item_code }} — {{ item.name }} ({{ item.unit }})
-                            </option>
-                            {% endfor %}
-                        </select>
-                    </div>
+      {# Calculated hub_req table #}
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="p-4 sm:p-5 border-b border-slate-200">
+          <h2 class="text-base sm:text-lg font-bold text-slate-900">Calculated Hub Requirements (<code>hub_req</code>)</h2>
+          <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+            Unmet open needs from assigned camps minus this hub's current stock.
+          </p>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-3">Item</th>
+                <th class="px-4 py-3">Assigned Need</th>
+                <th class="px-4 py-3">In Stock</th>
+                <th class="px-4 py-3">Net Deficit (hub_req)</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for req in req_rows %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-3">
+                    <div class="font-semibold text-slate-900">{{ req.item_name or '—' }}</div>
+                    <div class="text-xs text-slate-500">{{ req.item_code or '' }} {% if req.unit %}&middot; {{ req.unit }}{% endif %}</div>
+                  </td>
+                  <td class="px-4 py-3 text-slate-700">{{ req.assigned_need if req.assigned_need is not none else 0 }}</td>
+                  <td class="px-4 py-3 text-slate-700">{{ req.qty_in_stock if req.qty_in_stock is not none else 0 }}</td>
+                  <td class="px-4 py-3 font-bold text-red-700">{{ req.hub_req if req.hub_req is not none else 0 }} {{ req.unit or '' }}</td>
+                </tr>
+              {% else %}
+                <tr>
+                  <td colspan="4" class="text-center px-4 py-6 text-slate-500">
+                    No open shortages — current stock covers all assigned camps' approved needs.
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
 
-                    <div>
-                        <label style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 0.35rem;" for="change_qty">Quantity Change (+ adds, - removes) *</label>
-                        <input type="number" id="change_qty" name="change_qty" required placeholder="e.g. 50 or -20" style="width: 100%; padding: 0.6rem; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box;">
-                    </div>
-
-                    <div>
-                        <label style="display: block; font-weight: 600; font-size: 0.85rem; margin-bottom: 0.35rem;" for="reason">Mandatory Audit Reason *</label>
-                        <textarea id="reason" name="reason" required rows="2" placeholder="e.g., Physical count reconciliation / damaged goods disposed" style="width: 100%; padding: 0.6rem; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box;"></textarea>
-                    </div>
-
-                    <div style="display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 0.5rem;">
-                        <button type="button" onclick="document.getElementById('adjust-modal').style.display='none';" class="btn btn-outline">Cancel</button>
-                        <button type="submit" class="btn btn-primary">Save Adjustment</button>
-                    </div>
-                </form>
+    {# ── TAB 2: Perishable Batches (FEFO) ────────────────────────────── #}
+    <section id="tab-panel-batches" role="tabpanel" aria-labelledby="tab-btn-batches" class="hub-tab-panel hidden space-y-5">
+      {% if expiring_batches is defined and expiring_batches %}
+        <div class="bg-white border border-red-200 rounded-2xl shadow-sm overflow-hidden">
+          <div class="p-4 sm:p-5 border-b border-red-200 bg-red-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base sm:text-lg font-bold text-red-900">Expiring in 2 days</h2>
+              <p class="text-xs sm:text-sm text-red-800 mt-0.5">
+                Stock batches expiring today through today+2 days, ordered by expiry then batch ID.
+              </p>
             </div>
-        </div>
-
-        {# Stock Inventory Table #}
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 0.9rem; text-align: left;">
-                <thead>
-                    <tr style="background: #f8fafc; border-bottom: 2px solid #e2e8f0; color: #475569;">
-                        <th style="padding: 0.75rem 1rem;">Code</th>
-                        <th style="padding: 0.75rem 1rem;">Item Name</th>
-                        <th style="padding: 0.75rem 1rem;">Category / Group</th>
-                        <th style="padding: 0.75rem 1rem;">Unit</th>
-                        <th style="padding: 0.75rem 1rem;">Available Quantity</th>
-                        <th style="padding: 0.75rem 1rem;">Last Updated</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for it in stock_items %}
-                    <tr style="border-bottom: 1px solid #f1f5f9;">
-                        <td style="padding: 0.75rem 1rem; font-weight: 600; color: #1e293b;">
-                            <code>{{ it.item_code }}</code>
-                            {% if it.emergency_eligible %}
-                            <span class="badge badge-danger" style="font-size: 0.7rem; margin-left: 0.25rem;">Emergency</span>
-                            {% endif %}
-                        </td>
-                        <td style="padding: 0.75rem 1rem; font-weight: 500; color: #0f172a;">
-                            {{ it.item_name }}
-                        </td>
-                        <td style="padding: 0.75rem 1rem;">
-                            <span class="badge badge-secondary">{{ it.category_code }}</span>
-                        </td>
-                        <td style="padding: 0.75rem 1rem; color: #64748b;">
-                            {{ it.unit }}
-                        </td>
-                        <td style="padding: 0.75rem 1rem;">
-                            {% if it.qty_available == 0 %}
-                            <span class="badge badge-danger">Out of stock (0)</span>
-                            {% elif it.qty_available < 30 %}
-                            <span style="font-weight: 700; color: #d97706;">{{ it.qty_available }} (Low)</span>
-                            {% else %}
-                            <span style="font-weight: 700; color: #059669; font-size: 1rem;">{{ it.qty_available }}</span>
-                            {% endif %}
-                        </td>
-                        <td style="padding: 0.75rem 1rem; color: #94a3b8; font-size: 0.8rem;">
-                            {{ it.updated_at.strftime('%Y-%m-%d %H:%M') if it.updated_at else '—' }}
-                        </td>
-                    </tr>
-                    {% else %}
-                    <tr>
-                        <td colspan="6" style="text-align: center; padding: 2rem 1rem; color: #64748b;">
-                            No inventory items currently registered for this hub.
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
+            <span class="px-2.5 py-1 rounded-full text-xs font-bold bg-red-100 text-red-800">
+              {{ expiring_batches | length }} Batch{{ '' if (expiring_batches | length) == 1 else 'es' }}
+            </span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-red-50 border-b border-red-200 text-xs font-semibold uppercase tracking-wide text-red-900">
+                  <th class="px-4 py-3">Batch #</th>
+                  <th class="px-4 py-3">Item</th>
+                  <th class="px-4 py-3">Remaining Qty</th>
+                  <th class="px-4 py-3">Expiry Date</th>
+                  <th class="px-4 py-3">Status</th>
+                  {% if viewer_is_admin %}<th class="px-4 py-3 text-right">Action</th>{% endif %}
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-red-100">
+                {% for b in expiring_batches %}
+                  {% set b_expired = (b.is_expired if (b.is_expired is defined and b.is_expired is not none) else false) %}
+                  <tr>
+                    <td class="px-4 py-3 font-semibold text-slate-900">#{{ b.batch_id if (b.batch_id is defined and b.batch_id is not none) else '—' }}</td>
+                    <td class="px-4 py-3">
+                      <span class="font-medium text-slate-900">{{ b.item_name if (b.item_name is defined and b.item_name) else (b.item_code if (b.item_code is defined and b.item_code) else '—') }}</span>
+                      {% if b.item_code is defined and b.item_code %}
+                        <span class="text-xs text-slate-500">({{ b.item_code }})</span>
+                      {% endif %}
+                    </td>
+                    <td class="px-4 py-3 font-bold text-red-700">
+                      {{ b.qty_remaining if (b.qty_remaining is defined and b.qty_remaining is not none) else (b.qty if (b.qty is defined and b.qty is not none) else '—') }}
+                      {{ b.unit if (b.unit is defined and b.unit) else '' }}
+                    </td>
+                    <td class="px-4 py-3 font-semibold text-red-900 whitespace-nowrap">
+                      {{ b.expiry_date.strftime('%Y-%m-%d') if (b.expiry_date is defined and b.expiry_date and b.expiry_date.strftime is defined) else (b.expiry_date or '—') }}
+                    </td>
+                    <td class="px-4 py-3 whitespace-nowrap">
+                      {% if b_expired %}
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-200 text-red-900">Expired</span>
+                      {% else %}
+                        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800">Expiring &lt;48h</span>
+                      {% endif %}
+                    </td>
+                    {% if viewer_is_admin %}
+                      <td class="px-4 py-3 text-right whitespace-nowrap">
+                        {% if b_expired and b.batch_id is defined and b.batch_id is not none %}
+                          <button type="button" data-batch-id="{{ b.batch_id }}"
+                                  class="writeoff-batch-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition">
+                            Write Off Expired Batch
+                          </button>
+                        {% else %}
+                          <span class="text-xs text-slate-400">Dispatch FEFO</span>
+                        {% endif %}
+                      </td>
+                    {% endif %}
+                  </tr>
+                {% endfor %}
+              </tbody>
             </table>
+          </div>
         </div>
-    </div>
+      {% endif %}
 
-    {# ── Task D1: Stock Movements Audit Ledger ───────────────────────────── #}
-    <div class="card" style="border-top: 4px solid #7c3aed;">
-        <h2 style="margin: 0 0 0.5rem 0; font-size: 1.25rem; color: #0f172a; display: flex; align-items: center; gap: 0.5rem;">
-            <span>📜</span> Stock Movement Audit Ledger (ACID Transaction History)
-        </h2>
-        <p style="margin: 0 0 1rem 0; color: #64748b; font-size: 0.85rem;">
-            Immutable ledger tracking all inventory changes: donation receipts, allocations, and manual corrections.
-        </p>
-
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem; text-align: left;">
-                <thead>
-                    <tr style="background: #f8fafc; border-bottom: 2px solid #e2e8f0; color: #475569;">
-                        <th style="padding: 0.6rem 0.75rem;">Time</th>
-                        <th style="padding: 0.6rem 0.75rem;">Item</th>
-                        <th style="padding: 0.6rem 0.75rem;">Delta</th>
-                        <th style="padding: 0.6rem 0.75rem;">Reason</th>
-                        <th style="padding: 0.6rem 0.75rem;">Reference</th>
-                        <th style="padding: 0.6rem 0.75rem;">Authorized By</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for m in recent_movements %}
-                    <tr style="border-bottom: 1px solid #f1f5f9;">
-                        <td style="padding: 0.65rem 0.75rem; color: #64748b;">
-                            {{ m.created_at.strftime('%m-%d %H:%M:%S') if m.created_at else '—' }}
-                        </td>
-                        <td style="padding: 0.65rem 0.75rem;">
-                            <strong>{{ m.item_name }}</strong> ({{ m.item_code }})
-                        </td>
-                        <td style="padding: 0.65rem 0.75rem;">
-                            {% if m.change_qty > 0 %}
-                            <span style="font-weight: 700; color: #059669;">+{{ m.change_qty }} {{ m.unit }}</span>
-                            {% else %}
-                            <span style="font-weight: 700; color: #dc2626;">{{ m.change_qty }} {{ m.unit }}</span>
-                            {% endif %}
-                        </td>
-                        <td style="padding: 0.65rem 0.75rem;">
-                            <code style="background: #f1f5f9; padding: 0.2rem 0.4rem; border-radius: 4px;">{{ m.reason }}</code>
-                        </td>
-                        <td style="padding: 0.65rem 0.75rem; color: #64748b;">
-                            {% if m.donation_id %}Donation #{{ m.donation_id }}{% elif m.allocation_id %}Alloc #{{ m.allocation_id }}{% else %}—{% endif %}
-                        </td>
-                        <td style="padding: 0.65rem 0.75rem; color: #334155;">
-                            {{ m.user_name }}
-                        </td>
-                    </tr>
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="p-4 sm:p-5 border-b border-slate-200">
+          <h2 class="text-base sm:text-lg font-bold text-slate-900">All Stock Batches (FEFO)</h2>
+          <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+            First-Expiring, First-Out batch tracking. Expired unreserved batches can be written off by an admin.
+          </p>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-3">Batch #</th>
+                <th class="px-4 py-3">Item</th>
+                <th class="px-4 py-3">Remaining Qty</th>
+                <th class="px-4 py-3">Expiry Date</th>
+                <th class="px-4 py-3">Status</th>
+                {% if viewer_is_admin %}<th class="px-4 py-3 text-right">Action</th>{% endif %}
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for b in batch_rows %}
+                {% set b_expired = (b.is_expired if (b.is_expired is defined and b.is_expired is not none) else false) %}
+                {% set b_expiring = (b.is_expiring_soon if (b.is_expiring_soon is defined and b.is_expiring_soon is not none) else false) %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-3 font-semibold text-slate-900">#{{ b.batch_id if (b.batch_id is defined and b.batch_id is not none) else '—' }}</td>
+                  <td class="px-4 py-3">{{ b.item_name if (b.item_name is defined and b.item_name) else (b.item_code if (b.item_code is defined and b.item_code) else '—') }}</td>
+                  <td class="px-4 py-3 font-semibold text-slate-900">
+                    {{ b.qty_remaining if (b.qty_remaining is defined and b.qty_remaining is not none) else 0 }} {{ b.unit if (b.unit is defined and b.unit) else '' }}
+                  </td>
+                  <td class="px-4 py-3 text-slate-700 whitespace-nowrap">
+                    {{ b.expiry_date.strftime('%Y-%m-%d') if (b.expiry_date is defined and b.expiry_date and b.expiry_date.strftime is defined) else (b.expiry_date or '—') }}
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    {% if b_expired %}
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800">Expired</span>
+                    {% elif b_expiring %}
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">Expiring &lt;48h</span>
                     {% else %}
-                    <tr>
-                        <td colspan="6" style="text-align: center; padding: 1.5rem; color: #94a3b8;">
-                            No movement logs recorded yet.
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Safe</span>
+                    {% endif %}
+                  </td>
+                  {% if viewer_is_admin %}
+                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                      {% if b_expired and (b.qty_remaining or 0) > 0 and b.batch_id is defined and b.batch_id is not none %}
+                        <button type="button" data-batch-id="{{ b.batch_id }}"
+                                class="writeoff-batch-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition">
+                          Write Off Expired Batch
+                        </button>
+                      {% else %}
+                        <span class="text-xs text-slate-400">—</span>
+                      {% endif %}
+                    </td>
+                  {% endif %}
+                </tr>
+              {% else %}
+                <tr>
+                  <td colspan="{{ 6 if viewer_is_admin else 5 }}" class="text-center px-4 py-8 text-slate-500">
+                    No perishable batch records available for this hub yet.
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
         </div>
-    </div>
-    {% else %}
-    {# ── Empty State: No Active Hub ────────────────────────────────────── #}
-    <div class="card" style="text-align: center; padding: 3.5rem 1.5rem; border-top: 4px solid #cbd5e1;">
-        <span style="font-size: 3rem; display: block; margin-bottom: 1rem;">🏢</span>
-        <h2 style="margin: 0 0 0.5rem 0; font-size: 1.4rem; color: #0f172a;">No Active Hub Available</h2>
-        <p style="color: #64748b; max-width: 480px; margin: 0 auto 1.5rem auto; font-size: 0.95rem;">
-            There is no active distribution hub selected for this disaster yet. Activate or select a relief hub to view inventory, incoming donations, and planned dispatches.
+      </div>
+    </section>
+
+    {# ── TAB 3: Incoming Donations ───────────────────────────────────── #}
+    <section id="tab-panel-donations" role="tabpanel" aria-labelledby="tab-btn-donations" class="hub-tab-panel hidden">
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 p-4 sm:p-5 border-b border-slate-200">
+          <div>
+            <h2 class="text-base sm:text-lg font-bold text-slate-900">Incoming Assigned Donations</h2>
+            <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+              Donations assigned to this hub by donors or admin. Confirm arrival to increment warehouse inventory.
+            </p>
+          </div>
+          <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">{{ donation_rows | length }} Pending</span>
+        </div>
+
+        {% if donation_rows %}
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <th class="px-4 py-3">Donation #</th>
+                  <th class="px-4 py-3">Donor</th>
+                  <th class="px-4 py-3">Offered Items</th>
+                  <th class="px-4 py-3">Status</th>
+                  <th class="px-4 py-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                {% for d in donation_rows %}
+                  <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-3 font-bold text-slate-900">#{{ d.donation_id }}</td>
+                    <td class="px-4 py-3">
+                      <div class="font-semibold text-slate-900">{{ d.donor_name or '—' }}</div>
+                      <div class="text-xs text-slate-500">District: {{ d.donor_district or '—' }}</div>
+                    </td>
+                    <td class="px-4 py-3">
+                      <div class="space-y-1">
+                        {% for item in d.items or [] %}
+                          <div>
+                            <span class="font-semibold text-sky-700">{{ item.qty }} {{ item.unit }}</span>
+                            <span class="text-slate-700">{{ item.item_name }} ({{ item.item_code }})</span>
+                            {% if item.expiry_date is defined and item.expiry_date %}
+                              <span class="text-xs text-slate-500">exp {{ item.expiry_date }}</span>
+                            {% endif %}
+                          </div>
+                        {% endfor %}
+                      </div>
+                    </td>
+                    <td class="px-4 py-3">
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">{{ d.status or 'hub_assigned' }}</span>
+                    </td>
+                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                      <form action="/hub/donations/{{ d.donation_id }}/receive" method="post" class="inline-block">
+                        <button type="submit"
+                                class="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">
+                          Confirm &amp; Receive Stock
+                        </button>
+                      </form>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <div class="p-8 text-center text-sm text-slate-500">
+            No pending incoming donations waiting for receipt confirmation at this hub.
+          </div>
+        {% endif %}
+      </div>
+    </section>
+
+    {# ── TAB 4: Outgoing Allocations & QR Dispatch ───────────────────── #}
+    <section id="tab-panel-allocations" role="tabpanel" aria-labelledby="tab-btn-allocations" class="hub-tab-panel hidden space-y-5">
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 p-4 sm:p-5 border-b border-slate-200">
+          <div>
+            <h2 class="text-base sm:text-lg font-bold text-slate-900">Outgoing Allocations &amp; QR Dispatch</h2>
+            <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+              Mark planned allocations dispatched when the vehicle departs, or open and print the signed QR delivery slip.
+            </p>
+          </div>
+          <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">{{ planned_rows | length }} Planned</span>
+        </div>
+
+        {% if planned_rows or dispatched_rows %}
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <th class="px-4 py-3">Allocation #</th>
+                  <th class="px-4 py-3">Destination Camp</th>
+                  <th class="px-4 py-3">Item &amp; Code</th>
+                  <th class="px-4 py-3">Quantity</th>
+                  <th class="px-4 py-3">Status</th>
+                  <th class="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                {% for a in planned_rows %}
+                  <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-3 font-bold text-slate-900">#{{ a.allocation_id }}</td>
+                    <td class="px-4 py-3">
+                      <div class="font-semibold text-slate-900">{{ a.camp_name or ('Camp #' ~ a.camp_id) }}</div>
+                      <div class="text-xs text-slate-500">Camp #{{ a.camp_id }} ({{ a.camp_district or '—' }})</div>
+                    </td>
+                    <td class="px-4 py-3">
+                      <span class="font-medium text-slate-900">{{ a.item_name }}</span>
+                      <span class="text-xs text-slate-500">({{ a.item_code }})</span>
+                    </td>
+                    <td class="px-4 py-3 whitespace-nowrap">
+                      <span class="font-bold text-sky-700">{{ a.qty }}</span>
+                      <span class="text-xs text-slate-500">{{ a.unit }}</span>
+                    </td>
+                    <td class="px-4 py-3 whitespace-nowrap">
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-sky-100 text-sky-800">{{ a.status or 'planned' }}</span>
+                    </td>
+                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                      <div class="inline-flex items-center justify-end gap-2">
+                        <button type="button"
+                                class="open-qr-slip-btn min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition"
+                                data-allocation-id="{{ a.allocation_id }}"
+                                data-camp-name="{{ a.camp_name or ('Camp #' ~ a.camp_id) }}"
+                                data-item="{{ a.item_name }} ({{ a.item_code }})"
+                                data-qty="{{ a.qty }} {{ a.unit }}"
+                                data-status="{{ a.status or 'planned' }}">
+                          Show / Print QR Slip
+                        </button>
+                        <form action="/allocation/{{ a.allocation_id }}/dispatch" method="post" class="inline-block">
+                          <button type="submit"
+                                  class="min-h-[40px] px-3.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition">
+                            Mark Dispatched
+                          </button>
+                        </form>
+                      </div>
+                    </td>
+                  </tr>
+                {% endfor %}
+                {% for a in dispatched_rows %}
+                  <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-3 font-bold text-slate-900">#{{ a.allocation_id }}</td>
+                    <td class="px-4 py-3">
+                      <div class="font-semibold text-slate-900">{{ a.camp_name or ('Camp #' ~ a.camp_id) }}</div>
+                      <div class="text-xs text-slate-500">Camp #{{ a.camp_id }} ({{ a.camp_district or '—' }})</div>
+                    </td>
+                    <td class="px-4 py-3">
+                      <span class="font-medium text-slate-900">{{ a.item_name }}</span>
+                      <span class="text-xs text-slate-500">({{ a.item_code }})</span>
+                    </td>
+                    <td class="px-4 py-3 whitespace-nowrap">
+                      <span class="font-bold text-sky-700">{{ a.qty }}</span>
+                      <span class="text-xs text-slate-500">{{ a.unit }}</span>
+                    </td>
+                    <td class="px-4 py-3 whitespace-nowrap">
+                      <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">{{ a.status or 'dispatched' }}</span>
+                    </td>
+                    <td class="px-4 py-3 text-right whitespace-nowrap">
+                      <button type="button"
+                              class="open-qr-slip-btn min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition"
+                              data-allocation-id="{{ a.allocation_id }}"
+                              data-camp-name="{{ a.camp_name or ('Camp #' ~ a.camp_id) }}"
+                              data-item="{{ a.item_name }} ({{ a.item_code }})"
+                              data-qty="{{ a.qty }} {{ a.unit }}"
+                              data-status="{{ a.status or 'dispatched' }}">
+                        Show / Print QR Slip
+                      </button>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <div class="p-8 text-center text-sm text-slate-500">
+            No planned dispatches currently pending at this hub.
+          </div>
+        {% endif %}
+      </div>
+    </section>
+
+    {# ── TAB 5: Movement Audit Log ───────────────────────────────────── #}
+    <section id="tab-panel-movements" role="tabpanel" aria-labelledby="tab-btn-movements" class="hub-tab-panel hidden">
+      <div class="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div class="p-4 sm:p-5 border-b border-slate-200">
+          <h2 class="text-base sm:text-lg font-bold text-slate-900">Stock Movement Audit Ledger</h2>
+          <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+            Immutable ledger tracking recent inventory changes: donation receipts, allocations, transfers, and manual corrections.
+          </p>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-3">Time</th>
+                <th class="px-4 py-3">Item</th>
+                <th class="px-4 py-3">Delta</th>
+                <th class="px-4 py-3">Reason</th>
+                <th class="px-4 py-3">Reference</th>
+                <th class="px-4 py-3">Authorized By</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for m in movement_rows %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
+                    {{ m.created_at.strftime('%m-%d %H:%M:%S') if (m.created_at is defined and m.created_at and m.created_at.strftime is defined) else (m.created_at or '—') }}
+                  </td>
+                  <td class="px-4 py-3">
+                    <strong>{{ m.item_name }}</strong> <span class="text-xs text-slate-500">({{ m.item_code }})</span>
+                  </td>
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    {% if (m.change_qty or 0) > 0 %}
+                      <span class="font-bold text-emerald-700">+{{ m.change_qty }} {{ m.unit }}</span>
+                    {% else %}
+                      <span class="font-bold text-red-700">{{ m.change_qty }} {{ m.unit }}</span>
+                    {% endif %}
+                  </td>
+                  <td class="px-4 py-3">
+                    <code class="text-xs bg-slate-100 px-2 py-0.5 rounded">{{ m.reason }}</code>
+                  </td>
+                  <td class="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                    {% if m.donation_id %}Donation #{{ m.donation_id }}
+                    {% elif m.allocation_id %}Alloc #{{ m.allocation_id }}
+                    {% elif m.transfer_id is defined and m.transfer_id %}Transfer #{{ m.transfer_id }}
+                    {% else %}—{% endif %}
+                  </td>
+                  <td class="px-4 py-3 text-slate-700">{{ m.user_name or 'System' }}</td>
+                </tr>
+              {% else %}
+                <tr>
+                  <td colspan="6" class="text-center px-4 py-8 text-slate-500">
+                    No movement logs recorded yet.
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    {# ── Manual Stock Adjustment Modal ───────────────────────────────── #}
+    <div id="adjust-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 items-center justify-center p-4 backdrop-blur-sm">
+      <div class="bg-white max-w-lg w-full rounded-2xl p-5 sm:p-6 shadow-xl space-y-4">
+        <div class="flex items-center justify-between">
+          <h3 class="text-lg font-bold text-slate-900">Manual Stock Correction</h3>
+          <button type="button"
+                  onclick="document.getElementById('adjust-modal').classList.add('hidden'); document.getElementById('adjust-modal').classList.remove('flex');"
+                  class="min-h-[40px] min-w-[40px] rounded-lg text-slate-500 hover:bg-slate-100 text-lg">&times;</button>
+        </div>
+        <p class="text-xs text-slate-600">
+          Changes to stock will immediately write a <code>stock_movements</code> ledger row. Negative results are prohibited.
         </p>
-        <a href="/hubs" class="btn btn-primary" style="display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.7rem 1.4rem;">
-            Go to Hubs
-        </a>
+        <form action="/stock/adjust" method="post" class="space-y-4">
+          {% if hub %}
+            <input type="hidden" name="hub_id" value="{{ hub.hub_id }}">
+          {% endif %}
+          <div>
+            <label for="item_id" class="block text-sm font-semibold text-slate-800 mb-1">Item *</label>
+            <select id="item_id" name="item_id" required
+                    class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+              {% for item in item_catalog %}
+                <option value="{{ item.item_id }}">{{ item.item_code }} — {{ item.name }} ({{ item.unit }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="change_qty" class="block text-sm font-semibold text-slate-800 mb-1">Quantity Change (+ adds, - removes) *</label>
+            <input type="number" id="change_qty" name="change_qty" required placeholder="e.g. 50 or -20"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900">
+          </div>
+          <div>
+            <label for="reason" class="block text-sm font-semibold text-slate-800 mb-1">Mandatory Audit Reason *</label>
+            <textarea id="reason" name="reason" required rows="2" placeholder="e.g., Physical count reconciliation / damaged goods disposed"
+                      class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900"></textarea>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button"
+                    onclick="document.getElementById('adjust-modal').classList.add('hidden'); document.getElementById('adjust-modal').classList.remove('flex');"
+                    class="min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+              Cancel
+            </button>
+            <button type="submit"
+                    class="min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+              Save Adjustment
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
-    {% endif %}
+
+    {# ── Printable QR Slip Modal ─────────────────────────────────────── #}
+    <div id="qr-slip-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 items-center justify-center p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="qr-slip-title">
+      <div id="qr-slip-print-area" class="bg-white max-w-md w-full rounded-2xl p-6 shadow-xl space-y-4 text-center">
+        <div class="flex items-center justify-between no-print">
+          <h3 id="qr-slip-title" class="text-lg font-bold text-slate-900">Allocation Delivery QR Slip</h3>
+          <button type="button" id="qr-slip-close-btn"
+                  class="min-h-[40px] min-w-[40px] rounded-lg text-slate-500 hover:bg-slate-100 text-lg">&times;</button>
+        </div>
+        <div class="border border-slate-200 rounded-2xl p-4 space-y-3">
+          <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Kerala Relief Coordination Dispatch Slip</div>
+          <div id="qr-slip-alloc-id" class="text-xl font-extrabold text-slate-900"></div>
+          <div class="text-sm text-slate-700 space-y-1 text-left bg-slate-50 rounded-xl p-3 border border-slate-100">
+            <div><span class="font-semibold">Hub:</span> {{ hub.name or ('Hub #' ~ hub.hub_id) }}</div>
+            <div><span class="font-semibold">Target Camp:</span> <span id="qr-slip-camp"></span></div>
+            <div><span class="font-semibold">Item:</span> <span id="qr-slip-item"></span></div>
+            <div><span class="font-semibold">Quantity:</span> <span id="qr-slip-qty"></span></div>
+            <div><span class="font-semibold">Status:</span> <span id="qr-slip-status"></span></div>
+          </div>
+          <div class="flex items-center justify-center py-2">
+            <img id="qr-slip-img" src="" alt="Allocation Delivery QR Code" class="w-52 h-52 object-contain border border-slate-200 rounded-xl bg-white p-2">
+          </div>
+          <div id="qr-slip-error" class="hidden rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            Could not load QR code image for this allocation.
+          </div>
+          <p class="text-[11px] text-slate-500">Scan at the destination camp to verify delivery.</p>
+        </div>
+        <div class="flex items-center justify-center gap-2 no-print">
+          <button type="button" id="qr-slip-print-btn"
+                  onclick="window.print()"
+                  class="flex-1 min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+            Print QR Slip
+          </button>
+          <button type="button" id="qr-slip-cancel-btn"
+                  class="min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  {% else %}
+    {# ── Empty State: No Active Hub ──────────────────────────────────── #}
+    <div class="bg-white border border-slate-200 rounded-2xl p-10 text-center shadow-sm space-y-3">
+      <h2 class="text-lg font-bold text-slate-900">No Active Hub Available</h2>
+      <p class="text-sm text-slate-600 max-w-md mx-auto">
+        There is no active distribution hub selected for this disaster yet. Activate or select a relief hub to view inventory, incoming donations, and planned dispatches.
+      </p>
+      <a href="/hubs"
+         class="inline-flex items-center justify-center min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+        Go to Hubs
+      </a>
+    </div>
+  {% endif %}
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const feedback = document.getElementById("hub-feedback");
+    function showFeedback(msg, isError) {
+      if (!feedback) return;
+      feedback.textContent = msg;
+      feedback.className = isError
+        ? "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+        : "rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900";
+      feedback.classList.remove("hidden");
+    }
+
+    // Tab switching
+    const tabBtns = document.querySelectorAll(".hub-tab-btn");
+    const tabPanels = document.querySelectorAll(".hub-tab-panel");
+    function activateTab(tabName) {
+      tabBtns.forEach((btn) => {
+        const active = btn.getAttribute("data-tab") === tabName;
+        btn.setAttribute("aria-selected", String(active));
+        btn.className = active
+          ? "hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-sky-600 text-white shadow-sm"
+          : "hub-tab-btn shrink-0 inline-flex items-center min-h-[44px] px-4 rounded-xl text-sm font-semibold transition bg-white border border-slate-200 text-slate-700 hover:bg-slate-50";
+      });
+      tabPanels.forEach((panel) => {
+        panel.classList.toggle("hidden", panel.id !== `tab-panel-${tabName}`);
+      });
+    }
+    tabBtns.forEach((btn) => {
+      btn.addEventListener("click", function () {
+        activateTab(btn.getAttribute("data-tab"));
+      });
+    });
+    document.querySelectorAll("[data-tab-jump]").forEach((el) => {
+      el.addEventListener("click", function () {
+        activateTab(el.getAttribute("data-tab-jump"));
+      });
+    });
+
+    // QR slip modal
+    const qrModal = document.getElementById("qr-slip-modal");
+    const qrImg = document.getElementById("qr-slip-img");
+    const qrErr = document.getElementById("qr-slip-error");
+    const qrAllocEl = document.getElementById("qr-slip-alloc-id");
+    const qrCampEl = document.getElementById("qr-slip-camp");
+    const qrItemEl = document.getElementById("qr-slip-item");
+    const qrQtyEl = document.getElementById("qr-slip-qty");
+    const qrStatusEl = document.getElementById("qr-slip-status");
+
+    function closeQrModal() {
+      if (!qrModal) return;
+      qrModal.classList.add("hidden");
+      qrModal.classList.remove("flex");
+    }
+
+    if (qrImg) {
+      qrImg.addEventListener("error", function () {
+        if (qrErr) qrErr.classList.remove("hidden");
+      });
+      qrImg.addEventListener("load", function () {
+        if (qrErr) qrErr.classList.add("hidden");
+      });
+    }
+
+    document.querySelectorAll(".open-qr-slip-btn").forEach((btn) => {
+      btn.addEventListener("click", function () {
+        if (!qrModal) return;
+        const allocId = btn.getAttribute("data-allocation-id");
+        if (qrAllocEl) qrAllocEl.textContent = `Allocation #${allocId}`;
+        if (qrCampEl) qrCampEl.textContent = btn.getAttribute("data-camp-name") || "—";
+        if (qrItemEl) qrItemEl.textContent = btn.getAttribute("data-item") || "—";
+        if (qrQtyEl) qrQtyEl.textContent = btn.getAttribute("data-qty") || "—";
+        if (qrStatusEl) qrStatusEl.textContent = btn.getAttribute("data-status") || "—";
+        if (qrErr) qrErr.classList.add("hidden");
+        if (qrImg) qrImg.src = `/allocation/${encodeURIComponent(allocId)}/qr.png`;
+        qrModal.classList.remove("hidden");
+        qrModal.classList.add("flex");
+      });
+    });
+
+    const qrCloseBtn = document.getElementById("qr-slip-close-btn");
+    const qrCancelBtn = document.getElementById("qr-slip-cancel-btn");
+    if (qrCloseBtn) qrCloseBtn.addEventListener("click", closeQrModal);
+    if (qrCancelBtn) qrCancelBtn.addEventListener("click", closeQrModal);
+    if (qrModal) {
+      qrModal.addEventListener("click", function (e) {
+        if (e.target === qrModal) closeQrModal();
+      });
+    }
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") closeQrModal();
+    });
+
+    // Admin batch write-off action
+    document.querySelectorAll(".writeoff-batch-btn").forEach((btn) => {
+      btn.addEventListener("click", async function () {
+        const batchId = btn.getAttribute("data-batch-id");
+        if (!batchId) return;
+        if (feedback) feedback.classList.add("hidden");
+        btn.disabled = true;
+        try {
+          const resp = await fetch(`/stock/batches/${encodeURIComponent(batchId)}/writeoff`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+          });
+          if (resp.ok) {
+            window.location.reload();
+            return;
+          }
+          const data = await resp.json().catch(() => ({}));
+          showFeedback(data.detail || `Write-off failed (HTTP ${resp.status}).`, true);
+        } catch (_err) {
+          showFeedback("Network error while writing off batch.", true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  })();
+</script>
 {% endblock %}
