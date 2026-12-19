@@ -1204,6 +1204,79 @@ class TestCampHubBlockRoutesMocked(unittest.TestCase):
             self.assertFalse(resp.json()["already_unblocked"])
             self.assertEqual(resp.json()["block_id"], 77)
 
+    def test_closed_camp_update_block_unblock_and_receive_do_not_500(self):
+        """Closed camp gives 403 for unassigned officer, 400 on cancelled donation receive, and never 500."""
+        mock_conn, mock_cur = self._mock_conn()
+        closed_officer = {"user_id": 6, "username": "off_closed", "role": "camp_officer", "camp_id": None, "disaster_id": 1}
+        closed_officer_cookie = serializer.dumps(make_session_payload({"user_id": 6, "username": "off_closed", "role": "camp_officer"}))
+        user_map = {**self.users, 6: closed_officer}
+        client = TestClient(app)
+
+        closed_camp = {
+            "camp_id": 1, "name": "Closed Relief Camp", "district_id": 1, "district": "Alappuzha",
+            "lsg": None, "village": None, "camp_type": None, "disabled_friendly": None,
+            "address": "Kuttanad", "latitude": Decimal("9.5"), "longitude": Decimal("76.3"),
+            "capacity": 200, "occupancy": 0, "children_count": 0, "elderly_count": 0,
+            "pregnant_count": 0, "disabled_count": 0, "damage_level": 1, "access_difficulty": 1,
+            "damage_override": False, "opening_checklist_json": None, "damage_assessment_json": None,
+            "status": "closed", "last_supply_at": None, "created_at": None, "updated_at": None,
+        }
+
+        with (
+            patch("routers.camps_router.get_conn", return_value=mock_conn),
+            patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: user_map.get(uid)),
+        ):
+            # 1. Officer with closed camp (camp_id=None) gets clean 403 on update, block-hub, unblock-hub, receive
+            client.cookies.set("session_user", closed_officer_cookie)
+            for path, payload in (
+                ("/camps/1/update", {"occupancy": 0}),
+                ("/camps/1/block-hub", {"hub_id": 1}),
+                ("/camps/1/unblock-hub", {"hub_id": 1}),
+                ("/camps/1/donations/5/receive", None),
+            ):
+                with self.subTest(officer_closed_path=path):
+                    r = client.post(path, json=payload) if payload is not None else client.post(path, headers={"Accept": "application/json"})
+                    self.assertEqual(r.status_code, 403)
+
+            # 2. Admin calling update on a closed camp succeeds cleanly without 500 and preserves closed status
+            client.cookies.set("session_user", self.cookies[1])
+            mock_cur.fetchone.side_effect = [
+                closed_camp,
+                {"district_id": 1, "name": "Alappuzha"},
+                {**closed_camp, "occupancy": 0},
+            ]
+            r_upd = client.post(
+                "/camps/1/update",
+                json={"occupancy": 0, "damage_level": 1, "access_difficulty": 1},
+            )
+            self.assertEqual(r_upd.status_code, 200)
+            self.assertEqual(r_upd.json()["status"], "closed")
+
+            # 3. Admin calling block-hub and unblock-hub on a closed camp row does not 500
+            mock_cur.fetchone.side_effect = [
+                {"camp_id": 1, "status": "closed"},
+                {"hub_id": 1, "status": "active"},
+                {"block_id": 88, "disaster_id": 1, "camp_id": 1, "hub_id": 1, "reason": "Audit", "blocked_at": "2026-12-19", "cleared_at": None},
+            ]
+            r_blk = client.post("/camps/1/block-hub", json={"hub_id": 1, "reason": "Audit"})
+            self.assertEqual(r_blk.status_code, 200)
+
+            mock_cur.fetchone.side_effect = [
+                {"camp_id": 1, "status": "closed"},
+                {"hub_id": 1, "status": "active"},
+                {"block_id": 88, "disaster_id": 1, "camp_id": 1, "hub_id": 1, "reason": "Audit", "blocked_at": "2026-12-19", "cleared_at": "2026-12-19"},
+            ]
+            r_unblk = client.post("/camps/1/unblock-hub", json={"hub_id": 1})
+            self.assertEqual(r_unblk.status_code, 200)
+
+            # 4. Receiving a camp donation cancelled by camp close returns 400 cleanly
+            mock_cur.fetchone.side_effect = [
+                {"donation_id": 5, "disaster_id": 1, "destination_type": "camp", "assigned_camp_id": 1, "status": "cancelled", "expires_at": None},
+            ]
+            r_rec = client.post("/camps/1/donations/5/receive", headers={"Accept": "application/json"})
+            self.assertEqual(r_rec.status_code, 400)
+            self.assertIn("cancelled", r_rec.json()["detail"])
+
 
 @unittest.skipUnless(_live_db_available(), "PostgreSQL camp_hub_blocks table not available")
 class TestCampHubBlocksPostgres(unittest.TestCase):

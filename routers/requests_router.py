@@ -733,6 +733,12 @@ async def create_request(
             input_data = await request.json()
         except Exception:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload.")
+        if not isinstance(input_data, dict):
+            msg = ["Request body must be a JSON object."]
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                content={"errors": msg, "detail": msg},
+            )
     else:
         form = await request.form()
         input_data = {}
