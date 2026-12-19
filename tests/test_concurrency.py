@@ -433,6 +433,15 @@ class TestAllocationConcurrencyPostgres(unittest.TestCase):
                 )
             setup_conn.commit()
 
+            initial_stock = 60
+            with setup_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COALESCE(SUM(qty_remaining), 0) FROM stock_batches WHERE hub_id = %s AND item_id = %s;",
+                    (hub_a, item_id),
+                )
+                initial_batch_total = int(cur.fetchone()[0])
+            setup_conn.rollback()
+
             barrier = threading.Barrier(2)
             outcomes = []
             outcomes_lock = threading.Lock()
@@ -509,25 +518,62 @@ class TestAllocationConcurrencyPostgres(unittest.TestCase):
                 batch_sum = int(batch_sum)
                 batch_min = int(batch_min)
 
-            self.assertGreaterEqual(stock_remaining, 0)
-            self.assertGreaterEqual(batch_min, 0)
-            self.assertGreaterEqual(batch_sum, 0)
-            self.assertGreaterEqual(min_alloc, 0)
-            self.assertGreaterEqual(total_allocated, 0)
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM allocation_runs ar
+                    WHERE ar.disaster_id = %s
+                      AND EXISTS (
+                          SELECT 1
+                          FROM allocations a
+                          WHERE a.run_id = ar.run_id
+                      );
+                    """,
+                    (disaster_id,),
+                )
+                alloc_runs_with_allocs = int(cur.fetchone()[0])
+
+            diag = (
+                f"stock_remaining={stock_remaining}, batch_sum={batch_sum}, "
+                f"total_allocated={total_allocated}, movement_sum={movement_sum}, "
+                f"outcomes={outcomes}, allocation_runs_with_allocations={alloc_runs_with_allocs}"
+            )
+            self.assertEqual(total_allocated, 30, f"Expected total_allocated == 30: {diag}")
+            self.assertEqual(
+                initial_stock - stock_remaining,
+                30,
+                f"Expected initial_stock ({initial_stock}) - stock_remaining == 30: {diag}",
+            )
+            self.assertEqual(
+                initial_batch_total - batch_sum,
+                30,
+                f"Expected initial_batch_total ({initial_batch_total}) - batch_sum == 30: {diag}",
+            )
+            self.assertEqual(
+                alloc_runs_with_allocs,
+                1,
+                f"Expected allocation_runs count with allocations == 1: {diag}",
+            )
+
+            self.assertGreaterEqual(stock_remaining, 0, diag)
+            self.assertGreaterEqual(batch_min, 0, diag)
+            self.assertGreaterEqual(batch_sum, 0, diag)
+            self.assertGreaterEqual(min_alloc, 0, diag)
+            self.assertGreaterEqual(total_allocated, 0, diag)
             self.assertEqual(
                 total_allocated,
                 60 - stock_remaining,
-                f"Conservation failed: SUM(allocations.qty)={total_allocated}, initial_stock=60, final_stock={stock_remaining}, outcomes={outcomes}",
+                f"Conservation failed (initial_stock={initial_stock}): {diag}",
             )
             self.assertEqual(
                 movement_sum,
                 -total_allocated,
-                f"Movement mismatch: SUM(allocation movements)={movement_sum}, SUM(allocations.qty)={total_allocated}",
+                f"Movement mismatch: {diag}",
             )
             self.assertEqual(
                 batch_sum,
                 stock_remaining,
-                f"Batch mismatch: SUM(stock_batches.qty_remaining)={batch_sum}, final_stock={stock_remaining}",
+                f"Batch mismatch: {diag}",
             )
         finally:
             try:
