@@ -1,6 +1,8 @@
 # main.py
 # Disaster Relief Coordination System - Main Application
 
+from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from urllib.parse import quote
 
@@ -25,12 +27,33 @@ from routers.donors_router import router as donors_router
 from routers.forecast_router import router as forecast_router
 from routers.dashboard_router import router as dashboard_router
 from routers.approvals_router import router as approvals_router
+from routers.automation_router import (
+    router as automation_router,
+    shutdown_scheduler,
+    start_scheduler,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Start the 6 AM daily draft scheduler on startup and shut it down cleanly on exit."""
+    try:
+        start_scheduler()
+    except Exception:
+        logger.exception("Failed to start daily draft scheduler; continuing startup.")
+    try:
+        yield
+    finally:
+        shutdown_scheduler()
 
 
 app = FastAPI(
     title="Priority-Based Disaster Relief Allocation Platform",
     description="Emergency relief coordination system for Kerala disaster response.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 _BASE_DIR = Path(__file__).resolve().parent
@@ -98,6 +121,7 @@ app.include_router(donors_router)
 app.include_router(forecast_router)
 app.include_router(dashboard_router)
 app.include_router(approvals_router)
+app.include_router(automation_router)
 
 # Mount static assets if directory exists
 _static_dir = Path(__file__).resolve().parent / "static"
