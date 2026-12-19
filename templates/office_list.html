@@ -1,0 +1,332 @@
+{% extends "base.html" %}
+
+{% block title %}Government Offices — Kerala Relief Coordination System{% endblock %}
+
+{% block content %}
+{% set viewer = current_user if (current_user is defined and current_user) else (user if (user is defined and user) else none) %}
+{% set viewer_is_admin = (is_admin if (is_admin is defined) else (viewer and viewer.role == 'admin')) %}
+{% set office_rows = offices if (offices is defined and offices) else [] %}
+{% set p_raw_per_page = (per_page | int) if (per_page is defined and per_page is not none and (per_page | int) > 0) else 50 %}
+{% set p_per_page = 50 if p_raw_per_page > 50 else p_raw_per_page %}
+{% set p_page = (page | int) if (page is defined and page is not none and (page | int) > 0) else 1 %}
+{% set p_total_count = (total_count | int) if (total_count is defined and total_count is not none) else (office_rows | length) %}
+{% set p_total_pages = (total_pages | int) if (total_pages is defined and total_pages is not none and (total_pages | int) > 0) else 1 %}
+
+<div class="space-y-5">
+  {# ── Header ────────────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div>
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Government Offices</h1>
+      <p class="text-sm text-slate-600 mt-0.5">
+        Permanent government offices catalog. Activate any office as a relief distribution hub for the active disaster.
+      </p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2 shrink-0">
+      <a href="/hubs"
+         class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+        Active Hubs
+      </a>
+      {% if viewer_is_admin %}
+        <button type="button"
+                id="toggle-add-office-btn"
+                aria-expanded="false"
+                aria-controls="add-office-panel"
+                class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold shadow-sm transition">
+          + Add Government Office
+        </button>
+      {% endif %}
+    </div>
+  </div>
+
+  <div id="offices-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm font-medium" role="alert"></div>
+
+  {# ── Admin-only Add Government Office Form ─────────────────────────────── #}
+  {% if viewer_is_admin %}
+    <div id="add-office-panel" class="{% if errors is not defined or not errors %}hidden{% endif %} bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 shadow-sm space-y-4">
+      <div>
+        <h2 class="text-base font-bold text-slate-900">Register Permanent Government Office</h2>
+        <p class="text-xs text-slate-600 mt-0.5">
+          Once saved, this office can be activated as a disaster hub in any relief operation.
+        </p>
+      </div>
+
+      {% if errors is defined and errors %}
+        <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900" role="alert">
+          <div class="font-semibold mb-1">Please correct the following:</div>
+          <ul class="list-disc list-inside space-y-0.5">
+            {% for err in errors %}
+              <li>{{ err }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+      {% endif %}
+
+      <form action="/offices" method="post" class="space-y-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="off-name" class="block text-sm font-semibold text-slate-800 mb-1">Office Name *</label>
+            <input type="text" id="off-name" name="name" required
+                   value="{{ form_data.name if (form_data is defined and form_data and form_data.name) else '' }}"
+                   placeholder="e.g. Civil Station Ernakulam"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+          <div>
+            <label for="off-type" class="block text-sm font-semibold text-slate-800 mb-1">Office Type</label>
+            <input type="text" id="off-type" name="office_type"
+                   value="{{ form_data.office_type if (form_data is defined and form_data and form_data.office_type) else 'Government Office' }}"
+                   placeholder="e.g. Collectorate, Taluk Office"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="off-district" class="block text-sm font-semibold text-slate-800 mb-1">District *</label>
+            <input type="text" id="off-district" name="district" required list="office-kerala-districts"
+                   value="{{ form_data.district if (form_data is defined and form_data and form_data.district) else '' }}"
+                   placeholder="Select or type district"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+            <datalist id="office-kerala-districts">
+              <option value="Alappuzha">
+              <option value="Ernakulam">
+              <option value="Idukki">
+              <option value="Kannur">
+              <option value="Kasaragod">
+              <option value="Kollam">
+              <option value="Kottayam">
+              <option value="Kozhikode">
+              <option value="Malappuram">
+              <option value="Palakkad">
+              <option value="Pathanamthitta">
+              <option value="Thiruvananthapuram">
+              <option value="Thrissur">
+              <option value="Wayanad">
+            </datalist>
+          </div>
+          <div>
+            <label for="off-address" class="block text-sm font-semibold text-slate-800 mb-1">Address</label>
+            <input type="text" id="off-address" name="address"
+                   value="{{ form_data.address if (form_data is defined and form_data and form_data.address) else '' }}"
+                   placeholder="Street address or landmark"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label for="off-lat" class="block text-sm font-semibold text-slate-800 mb-1">Latitude *</label>
+            <input type="number" step="any" id="off-lat" name="latitude" required
+                   value="{{ form_data.latitude if (form_data is defined and form_data and form_data.latitude is not none) else '' }}"
+                   placeholder="e.g. 9.9816"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+          <div>
+            <label for="off-lng" class="block text-sm font-semibold text-slate-800 mb-1">Longitude *</label>
+            <input type="number" step="any" id="off-lng" name="longitude" required
+                   value="{{ form_data.longitude if (form_data is defined and form_data and form_data.longitude is not none) else '' }}"
+                   placeholder="e.g. 76.2999"
+                   class="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row sm:justify-end gap-2">
+          <button type="button" id="cancel-add-office-btn"
+                  class="min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+            Cancel
+          </button>
+          <button type="submit"
+                  class="min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+            Save Government Office
+          </button>
+        </div>
+      </form>
+    </div>
+  {% endif %}
+
+  {# ── Office Listings ───────────────────────────────────────────────────── #}
+  {% if office_rows %}
+    {# Mobile cards (375px safe) #}
+    <div class="space-y-3 md:hidden">
+      {% for o in office_rows %}
+        {% set is_hub_active = (o.hub_status is defined and o.hub_status == 'active') %}
+        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="font-bold text-slate-900 break-words">
+                {{ o.name if (o.name is defined and o.name) else ('Office #' ~ (o.office_id if (o.office_id is defined and o.office_id is not none) else '—')) }}
+              </div>
+              <div class="text-xs text-slate-500 mt-0.5">
+                {% if o.office_code is defined and o.office_code %}{{ o.office_code }} &middot; {% endif %}
+                #{{ o.office_id if (o.office_id is defined and o.office_id is not none) else '—' }}
+                &middot; {{ o.office_type if (o.office_type is defined and o.office_type) else 'Government Office' }}
+              </div>
+            </div>
+            {% if is_hub_active %}
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 shrink-0">Active Hub</span>
+            {% else %}
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-200 text-slate-700 shrink-0">Standby</span>
+            {% endif %}
+          </div>
+
+          <div class="text-xs text-slate-600 space-y-1">
+            <div><span class="font-semibold text-slate-700">District:</span> {{ o.district if (o.district is defined and o.district) else '—' }}</div>
+            <div><span class="font-semibold text-slate-700">Address:</span> {{ o.address if (o.address is defined and o.address) else '—' }}</div>
+            {% if o.latitude is defined and o.longitude is defined and o.latitude is not none and o.longitude is not none %}
+              <div><span class="font-semibold text-slate-700">GPS:</span> {{ o.latitude | round(4) }}° N, {{ o.longitude | round(4) }}° E</div>
+            {% endif %}
+          </div>
+
+          <div class="flex flex-col gap-2">
+            {% if is_hub_active and o.active_hub_id is defined and o.active_hub_id is not none %}
+              <a href="/stock?hub_id={{ o.active_hub_id }}"
+                 class="inline-flex items-center justify-center w-full min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+                Open Hub Cockpit
+              </a>
+            {% elif viewer_is_admin and o.office_id is defined and o.office_id is not none %}
+              <form action="/hubs/activate" method="post" class="w-full">
+                <input type="hidden" name="office_id" value="{{ o.office_id }}">
+                <button type="submit"
+                        class="w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition">
+                  Activate as Disaster Hub
+                </button>
+              </form>
+            {% endif %}
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+
+    {# Desktop table #}
+    <div class="hidden md:block bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+              <th class="px-4 py-3">Office</th>
+              <th class="px-4 py-3">Office Type</th>
+              <th class="px-4 py-3">District</th>
+              <th class="px-4 py-3">Coordinates</th>
+              <th class="px-4 py-3">Disaster Hub Status</th>
+              <th class="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200">
+            {% for o in office_rows %}
+              {% set is_hub_active = (o.hub_status is defined and o.hub_status == 'active') %}
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-3">
+                  <div class="font-semibold text-slate-900">
+                    {{ o.name if (o.name is defined and o.name) else ('Office #' ~ (o.office_id if (o.office_id is defined and o.office_id is not none) else '—')) }}
+                  </div>
+                  <div class="text-xs text-slate-500">
+                    {% if o.office_code is defined and o.office_code %}{{ o.office_code }} &middot; {% endif %}
+                    #{{ o.office_id if (o.office_id is defined and o.office_id is not none) else '—' }}
+                    {% if o.address is defined and o.address %} &middot; {{ o.address }}{% endif %}
+                  </div>
+                </td>
+                <td class="px-4 py-3 text-slate-700">
+                  {{ o.office_type if (o.office_type is defined and o.office_type) else 'Government Office' }}
+                </td>
+                <td class="px-4 py-3 text-slate-700">
+                  {{ o.district if (o.district is defined and o.district) else '—' }}
+                </td>
+                <td class="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                  {% if o.latitude is defined and o.longitude is defined and o.latitude is not none and o.longitude is not none %}
+                    {{ o.latitude | round(4) }}° N, {{ o.longitude | round(4) }}° E
+                  {% else %}
+                    —
+                  {% endif %}
+                </td>
+                <td class="px-4 py-3 whitespace-nowrap">
+                  {% if is_hub_active %}
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">
+                      Active{% if o.active_hub_id is defined and o.active_hub_id is not none %} (Hub #{{ o.active_hub_id }}){% endif %}
+                    </span>
+                  {% else %}
+                    <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">Standby</span>
+                  {% endif %}
+                </td>
+                <td class="px-4 py-3 text-right whitespace-nowrap">
+                  {% if is_hub_active and o.active_hub_id is defined and o.active_hub_id is not none %}
+                    <a href="/stock?hub_id={{ o.active_hub_id }}"
+                       class="inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition">
+                      Open Hub Cockpit
+                    </a>
+                  {% elif viewer_is_admin and o.office_id is defined and o.office_id is not none %}
+                    <form action="/hubs/activate" method="post" class="inline-block">
+                      <input type="hidden" name="office_id" value="{{ o.office_id }}">
+                      <button type="submit"
+                              class="inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">
+                        Activate as Disaster Hub
+                      </button>
+                    </form>
+                  {% else %}
+                    <span class="text-xs text-slate-400">—</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {% else %}
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center shadow-sm">
+      <div class="text-base font-semibold text-slate-900">No government offices registered yet</div>
+      <p class="text-sm text-slate-600 mt-1">
+        Add permanent government offices so they can be activated as relief distribution hubs during a disaster.
+      </p>
+    </div>
+  {% endif %}
+
+  {# ── Pagination Bar ────────────────────────────────────────────────────── #}
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-sm">
+    <div class="text-slate-600">
+      Page <span class="font-semibold text-slate-900">{{ p_page }}</span> of
+      <span class="font-semibold text-slate-900">{{ p_total_pages }}</span>
+      ({{ p_total_count }} total office{{ '' if p_total_count == 1 else 's' }}, {{ p_per_page }}/page)
+    </div>
+    <div class="flex items-center gap-2">
+      {% if p_page > 1 %}
+        <a href="/offices?page={{ p_page - 1 }}&amp;per_page={{ p_per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+          &larr; Previous
+        </a>
+      {% endif %}
+      {% if p_page < p_total_pages %}
+        <a href="/offices?page={{ p_page + 1 }}&amp;per_page={{ p_per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-medium text-slate-700">
+          Next &rarr;
+        </a>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const toggleBtn = document.getElementById("toggle-add-office-btn");
+    const cancelBtn = document.getElementById("cancel-add-office-btn");
+    const panel = document.getElementById("add-office-panel");
+    if (!panel) return;
+
+    function setOpen(isOpen) {
+      panel.classList.toggle("hidden", !isOpen);
+      if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(isOpen));
+    }
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", function () {
+        setOpen(panel.classList.contains("hidden"));
+      });
+    }
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", function () {
+        setOpen(false);
+      });
+    }
+  })();
+</script>
+{% endblock %}
