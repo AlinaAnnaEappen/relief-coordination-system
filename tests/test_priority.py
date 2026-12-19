@@ -1202,5 +1202,108 @@ class TestDay8PriorityRunTimezone(unittest.TestCase):
             verify_conn.close()
 
 
+class TestDay8PriorityFormatParam(unittest.TestCase):
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.original_overrides = dict(app.dependency_overrides)
+        self.now = datetime(2026, 12, 19, 13, 0, 0)
+        self.run_meta = (10, self.now, json.dumps(DEFAULT_SAW_WEIGHTS), "Admin User", "admin1")
+        self.dataset = [
+            {
+                "rank": 1,
+                "score": 88.5,
+                "breakdown": {"people": 0.9, "vulnerable": 0.8, "damage": 1.0, "access": 0.5, "time": 0.2, "escalation": 1.0},
+                "camp_id": 101,
+                "name": "Format Test Camp",
+                "district_id": 1,
+                "district": "Alappuzha",
+                "occupancy": 250,
+                "has_escalation": True,
+                "damage_override": False,
+                "damage_assessment_json": None,
+            }
+        ]
+        app.dependency_overrides[deps.get_current_user] = lambda: {
+            "user_id": 1,
+            "username": "admin1",
+            "role": "admin",
+            "camp_id": None,
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(self.original_overrides)
+
+    def _populated_conn(self):
+        return _FakePriorityConn(_FakePriorityCursor(self.dataset, run_meta=self.run_meta))
+
+    def _empty_conn(self):
+        return _FakePriorityConn(_FakePriorityCursor([], run_meta=None))
+
+    def _assert_contract_json(self, resp):
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("application/json", resp.headers.get("content-type", "").lower())
+        body = resp.json()
+        expected_keys = (
+            "run", "ranking", "scores", "items", "weights", "configured_weights",
+            "time_cap", "total", "total_count", "total_pages", "page",
+            "per_page", "district", "districts", "has_run", "empty_message", "pagination",
+        )
+        for key in expected_keys:
+            self.assertIn(key, body)
+        return body
+
+    def test_format_json_overrides_html_accept_and_preserves_accept_behaviour(self):
+        with patch.object(priority_router, "get_conn", side_effect=self._populated_conn):
+            client = TestClient(app)
+
+            r_param = client.get("/priority/latest?format=json", headers={"Accept": "text/html"})
+            body_param = self._assert_contract_json(r_param)
+            self.assertEqual(body_param["total_count"], 1)
+            self.assertTrue(body_param["has_run"])
+
+            r_accept = client.get("/priority/latest", headers={"Accept": "application/json"})
+            body_accept = self._assert_contract_json(r_accept)
+            self.assertEqual(body_accept["total_count"], 1)
+
+            r_html = client.get("/priority/latest", headers={"Accept": "text/html"})
+            self.assertEqual(r_html.status_code, 200)
+            self.assertIn("text/html", r_html.headers.get("content-type", "").lower())
+
+    def test_format_case_insensitive_and_unknown_format_returns_default_html(self):
+        with patch.object(priority_router, "get_conn", side_effect=self._populated_conn):
+            client = TestClient(app)
+
+            r_upper = client.get("/priority/latest?format=JSON", headers={"Accept": "text/html"})
+            body_upper = self._assert_contract_json(r_upper)
+            self.assertEqual(body_upper["total_count"], 1)
+
+            r_xml_default = client.get("/priority/latest?format=xml")
+            self.assertEqual(r_xml_default.status_code, 200)
+            self.assertIn("text/html", r_xml_default.headers.get("content-type", "").lower())
+
+            r_xml_html = client.get("/priority/latest?format=xml", headers={"Accept": "text/html"})
+            self.assertEqual(r_xml_html.status_code, 200)
+            self.assertIn("text/html", r_xml_html.headers.get("content-type", "").lower())
+
+    def test_empty_state_returns_200_in_both_formats(self):
+        with patch.object(priority_router, "get_conn", side_effect=self._empty_conn):
+            client = TestClient(app)
+
+            r_json_param = client.get("/priority/latest?format=json", headers={"Accept": "text/html"})
+            b_empty = self._assert_contract_json(r_json_param)
+            self.assertEqual(b_empty["total_count"], 0)
+            self.assertFalse(b_empty["has_run"])
+            self.assertIsNotNone(b_empty["empty_message"])
+
+            r_html = client.get("/priority/latest", headers={"Accept": "text/html"})
+            self.assertEqual(r_html.status_code, 200)
+            self.assertIn("text/html", r_html.headers.get("content-type", "").lower())
+
+
 if __name__ == "__main__":
     unittest.main()

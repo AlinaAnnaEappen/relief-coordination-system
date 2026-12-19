@@ -284,6 +284,7 @@ def get_latest_priority(
     district: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=50),
+    format: Optional[str] = Query(None),
     user: Dict[str, Any] = Depends(require_role("admin")),
 ):
     """
@@ -445,8 +446,16 @@ def get_latest_priority(
     else:
         empty_message = None
 
+    wants_json_param = format is not None and format.strip().lower() == "json"
     accept_header = request.headers.get("accept", "")
-    if "text/html" in accept_header or "text/*" in accept_header or "*/*" in accept_header:
+    accept_lower = accept_header.lower()
+    wants_json_accept = (
+        "application/json" in accept_lower
+        and "text/html" not in accept_lower
+        and "text/*" not in accept_lower
+        and "*/*" not in accept_lower
+    )
+    if not (wants_json_param or wants_json_accept):
         return templates.TemplateResponse(
             request=request,
             name="admin_priority.html",
