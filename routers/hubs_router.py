@@ -428,6 +428,34 @@ async def suggest_hub_transfers(
         conn.close()
 
 
+def _compute_transfer_allowed_actions(
+    row: Dict[str, Any],
+    user_role: Optional[str],
+    user_hub_id: Optional[int],
+) -> list[str]:
+    """Return UI action names permitted for the viewer on a transfer row."""
+    status_val = row.get("status")
+    actions: list[str] = []
+
+    if user_role == "admin":
+        if status_val == "suggested":
+            actions.append("approve")
+        if status_val in ("suggested", "approved"):
+            actions.append("cancel")
+        return actions
+
+    if user_role == "hub_coordinator":
+        if user_hub_id is None:
+            return actions
+        if status_val == "approved" and row.get("from_hub_id") == user_hub_id:
+            actions.append("dispatch")
+        if status_val == "dispatched" and row.get("to_hub_id") == user_hub_id:
+            actions.append("confirm")
+        return actions
+
+    return actions
+
+
 @router.get("/transfers")
 async def list_transfers(
     page: int = Query(1, ge=1),
@@ -440,8 +468,9 @@ async def list_transfers(
     Paginated list of hub-to-hub transfers for the active disaster (admin, hub_coordinator).
 
     Returns a JSON object (both by default and when ``?format=json`` is set) with shape:
-    ``{disaster_id, total_count, total_pages, page, per_page, status, transfers}``.
-    ``total_pages`` is ``max(1, ceil(total_count / per_page))``.
+    ``{disaster_id, total_count, total_pages, page, per_page, status, user_role, user_hub_id, transfers}``.
+    ``total_pages`` is ``max(1, ceil(total_count / per_page))``, and each transfer row includes
+    ``allowed_actions`` computed from the row values and viewer role/hub.
     """
     if status_filter is not None and status_filter not in VALID_TRANSFER_STATUSES:
         raise HTTPException(
@@ -512,6 +541,8 @@ async def list_transfers(
                 tuple(query_params),
             )
             transfers = _serialize_rows(cur.fetchall())
+            for row in transfers:
+                row["allowed_actions"] = _compute_transfer_allowed_actions(row, role, user_hub_id)
     finally:
         conn.close()
 
@@ -522,6 +553,8 @@ async def list_transfers(
         "page": page,
         "per_page": per_page,
         "status": status_filter,
+        "user_role": role,
+        "user_hub_id": user_hub_id,
         "transfers": transfers,
     }
     return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(payload))
