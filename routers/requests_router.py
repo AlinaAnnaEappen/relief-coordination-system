@@ -241,6 +241,7 @@ def _run_anomaly_forecasts(
                     disaster_id,
                     camp_id,
                     item_id,
+                    wait_for_model=False,
                 )
         finally:
             if forecast_conn is not None:
