@@ -208,6 +208,26 @@ async def get_stock(
                 (effective_hub_id,),
             )
             recent_movements = cur.fetchall()
+
+            if effective_hub_id is None:
+                expiring_batches = []
+            else:
+                cur.execute(
+                    """
+                    SELECT i.item_code, i.name AS item_name,
+                           sb.batch_id, sb.qty_remaining, sb.expiry_date
+                    FROM stock_batches sb
+                    JOIN items i ON sb.item_id = i.item_id
+                    WHERE sb.hub_id = %s
+                      AND sb.qty_remaining > 0
+                      AND sb.expiry_date IS NOT NULL
+                      AND sb.expiry_date >= CURRENT_DATE
+                      AND sb.expiry_date <= CURRENT_DATE + 2
+                    ORDER BY sb.expiry_date ASC, sb.batch_id ASC;
+                    """,
+                    (effective_hub_id,),
+                )
+                expiring_batches = cur.fetchall()
     finally:
         conn.close()
 
@@ -227,6 +247,7 @@ async def get_stock(
             "incoming_donations": incoming_donations,
             "planned_allocations": planned_allocations,
             "recent_movements": recent_movements,
+            "expiring_batches": expiring_batches,
             "user": user,
             "current_user": user,
             "is_admin": role == "admin",
