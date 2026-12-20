@@ -1543,6 +1543,93 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
         self.assertEqual(resp.json()["status"], "pending")
         self.assertTrue(mock_conn.commit.called)
 
+    @patch("routers.requests_router.forecast_camp_item")
+    @patch("routers.requests_router.get_conn")
+    def test_post_requests_passes_wait_for_model_false(self, mock_get_conn, mock_forecast):
+        """POST /requests must call forecast_camp_item with wait_for_model=False."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        mock_forecast.return_value = {"low": 100.0, "median": 200.0, "high": 300.0, "source": "qrf", "interval_available": True}
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            self._created_row(is_anomaly=False, anomaly_reason=None),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with patch.object(deps, "_resolve_user_from_db", return_value=officer_user):
+            resp = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 1, "qty": 200}]},
+            )
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(mock_forecast.call_count, 1)
+        self.assertIs(mock_forecast.call_args.kwargs.get("wait_for_model"), False)
+
+    @patch("routers.requests_router.get_conn")
+    def test_cold_model_post_requests_uses_baseline_fallback_saves_non_anomaly_and_warms_once(self, mock_get_conn):
+        """When model is cold (no DB/QRF training), POST /requests gets baseline_fallback, saves is_anomaly=False, and warms once."""
+        from engines import forecast_engine
+
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        officer_user = {"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1}
+
+        # Cursor sequence: 1) camp lookup, 2..5) real forecast_camp_item DB reads, 6) INSERT INTO requests RETURNING
+        mock_cur.fetchone.side_effect = [
+            self._camp_with_updates(5),
+            {"item_id": 1, "item_code": "FW01", "group_code": "FW"},
+            {"camp_id": 1},
+            {"n_updates": 5},
+            {
+                "occupancy": 180, "children_count": 20, "elderly_count": 15,
+                "pregnant_count": 2, "disabled_count": 3,
+                "damage_level": 2, "access_difficulty": 1, "update_date": None,
+            },
+            self._created_row(is_anomaly=False, anomaly_reason=None),
+        ]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [{"item_id": 1, "item_code": "FW01", "name": "Drinking water", "unit": "litre", "requires_approval": "No"}],
+        ]
+
+        captured_results = []
+        orig_forecast_camp_item = forecast_engine.forecast_camp_item
+
+        def _spy_forecast(*args, **kwargs):
+            res = orig_forecast_camp_item(*args, **kwargs)
+            captured_results.append(res)
+            return res
+
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+        with (
+            patch.object(deps, "_resolve_user_from_db", return_value=officer_user),
+            patch("routers.requests_router.forecast_camp_item", side_effect=_spy_forecast),
+            patch.object(forecast_engine, "qrf_usable", return_value=True),
+            patch.object(forecast_engine, "is_model_ready", return_value=False),
+            patch.object(forecast_engine, "warmup_model_async", return_value=True) as spy_warm,
+            patch.object(forecast_engine, "train_qrf", side_effect=AssertionError("Must not train QRF synchronously")),
+        ):
+            resp = client.post(
+                "/requests",
+                json={"camp_id": 1, "items": [{"item_id": 1, "qty": 9999}]},
+            )
+
+        self.assertEqual(resp.status_code, 201)
+        self.assertFalse(resp.json()["is_anomaly"])
+        self.assertEqual(len(captured_results), 1)
+        self.assertEqual(captured_results[0]["source"], "baseline_fallback")
+        self.assertFalse(captured_results[0]["interval_available"])
+        self.assertEqual(spy_warm.call_count, 1)
+        self.assertTrue(mock_conn.commit.called)
+
 
 if __name__ == "__main__":
     unittest.main()
