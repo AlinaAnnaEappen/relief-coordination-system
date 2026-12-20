@@ -1730,6 +1730,112 @@ class TestCampClosePostgres(unittest.TestCase):
             real_conn.close()
 
 
+class TestCampQrScanRoute(unittest.TestCase):
+    """Route, RBAC, ordering, and regression tests for GET /camps/qr-scan."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.users = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "State Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": None},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Camp Officer", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None, "district": "Alappuzha"},
+            3: {"user_id": 3, "username": "donor1", "full_name": "Donor User", "role": "donor", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": None},
+            4: {"user_id": 4, "username": "hub1", "full_name": "Hub Coord", "role": "hub_coordinator", "disaster_id": 1, "camp_id": None, "hub_id": 1, "district": "Alappuzha"},
+            5: {"user_id": 5, "username": "off_closed", "full_name": "Closed Camp Officer", "role": "camp_officer", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": "Alappuzha"},
+        }
+        self.cookies = {
+            uid: serializer.dumps(make_session_payload(u))
+            for uid, u in self.users.items()
+        }
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    @patch("routers.camps_router.get_conn")
+    def test_qr_scan_route_allows_officer_and_admin_with_200_and_no_db(self, mock_get_conn):
+        client = TestClient(app)
+        with patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)):
+            for uid, expected_text in ((2, "Camp #1"), (1, "at the receiving relief camp")):
+                with self.subTest(uid=uid):
+                    client.cookies.set("session_user", self.cookies[uid])
+                    resp = client.get("/camps/qr-scan", headers={"Accept": "text/html"})
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("/allocation/verify-qr", resp.text)
+                    self.assertIn("/static/jsQR.js", resp.text)
+                    self.assertIn(expected_text, resp.text)
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.camps_router.get_conn")
+    def test_qr_scan_route_officer_without_open_camp_gets_clean_200(self, mock_get_conn):
+        client = TestClient(app)
+        client.cookies.set("session_user", self.cookies[5])
+        with patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)):
+            resp = client.get("/camps/qr-scan", headers={"Accept": "text/html"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("at the receiving relief camp", resp.text)
+        self.assertIn("Unassigned Camp", resp.text)
+        mock_get_conn.assert_not_called()
+
+    @patch("routers.camps_router.get_conn")
+    def test_qr_scan_route_forbids_donor_and_hub_coordinator_with_403(self, mock_get_conn):
+        client = TestClient(app)
+        with patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)):
+            for uid in (3, 4):
+                client.cookies.set("session_user", self.cookies[uid])
+                for accept in ("text/html", "application/json"):
+                    with self.subTest(uid=uid, accept=accept):
+                        resp = client.get("/camps/qr-scan", headers={"Accept": accept})
+                        self.assertEqual(resp.status_code, 403)
+        mock_get_conn.assert_not_called()
+
+    def test_qr_scan_route_unauthenticated_matches_other_html_pages(self):
+        client = TestClient(app)
+        r_html = client.get("/camps/qr-scan", headers={"Accept": "text/html"}, follow_redirects=False)
+        r_new_html = client.get("/camps/new", headers={"Accept": "text/html"}, follow_redirects=False)
+        self.assertEqual(r_html.status_code, r_new_html.status_code)
+        self.assertEqual(r_html.status_code, 303)
+        self.assertEqual(r_html.headers.get("location"), "/login?next=/camps/qr-scan&expired=1")
+        self.assertEqual(r_new_html.headers.get("location"), "/login?next=/camps/new&expired=1")
+
+        r_json = client.get("/camps/qr-scan", headers={"Accept": "application/json"}, follow_redirects=False)
+        self.assertEqual(r_json.status_code, 401)
+
+    @patch("routers.camps_router.get_conn")
+    def test_qr_scan_not_caught_by_camp_id_and_camps_1_and_new_still_work(self, mock_get_conn):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        mock_cur.fetchone.return_value = {
+            "camp_id": 1, "name": "St. Mary HSS Camp", "district": "Alappuzha",
+            "lsg": "Ambalapuzha", "village": "Ambalapuzha", "camp_type": "School",
+            "disabled_friendly": True, "address": "Near Boat Jetty",
+            "latitude": Decimal("9.4981"), "longitude": Decimal("76.3388"),
+            "capacity": 400, "occupancy": 120, "children_count": 20, "elderly_count": 15,
+            "pregnant_count": 2, "disabled_count": 4, "damage_level": 2, "access_difficulty": 1,
+            "damage_override": False, "opening_checklist_json": None, "damage_assessment_json": None,
+            "status": "active", "last_supply_at": None, "created_at": None, "updated_at": None,
+        }
+
+        client = TestClient(app)
+        with patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid)):
+            # /camps/qr-scan does not fail with 422 int parsing
+            client.cookies.set("session_user", self.cookies[2])
+            r_qr = client.get("/camps/qr-scan", headers={"Accept": "text/html"})
+            self.assertEqual(r_qr.status_code, 200)
+            self.assertNotEqual(r_qr.status_code, 422)
+
+            # /camps/1 still works for officer
+            r_camp1 = client.get("/camps/1", headers={"Accept": "text/html"})
+            self.assertEqual(r_camp1.status_code, 200)
+            self.assertIn("St. Mary HSS Camp", r_camp1.text)
+
+            # /camps/new still works for admin
+            client.cookies.set("session_user", self.cookies[1])
+            r_new = client.get("/camps/new", headers={"Accept": "text/html"})
+            self.assertEqual(r_new.status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()
 

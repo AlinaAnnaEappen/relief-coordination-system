@@ -835,6 +835,19 @@ async def new_camp_form(
     )
 
 
+@router.get("/camps/qr-scan", response_class=HTMLResponse)
+async def get_camp_qr_scan_page(
+    request: Request,
+    user: dict = Depends(require_role("camp_officer", "admin")),
+):
+    """Render the QR delivery scanner page for camp officers and admins."""
+    return templates.TemplateResponse(
+        request=request,
+        name="camp_qr_scan.html",
+        context={"request": request, "user": user, "current_user": user},
+    )
+
+
 @router.post("/camps", response_class=HTMLResponse)
 async def create_camp(
     request: Request,
