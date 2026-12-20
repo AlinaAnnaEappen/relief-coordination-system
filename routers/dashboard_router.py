@@ -35,6 +35,15 @@ templates = Jinja2Templates(directory=str(_TEMPLATE_DIR))
 
 _REQUEST_STATUSES = ("pending", "partially_allocated", "fulfilled", "cancelled")
 _ALLOCATION_STATUSES = ("planned", "dispatched", "delivered", "cancelled")
+_DONATION_STATUSES = (
+    "pledged",
+    "offered",
+    "hub_assigned",
+    "received",
+    "expired",
+    "rejected",
+    "cancelled",
+)
 
 
 def _empty_dashboard_payload(
@@ -51,6 +60,7 @@ def _empty_dashboard_payload(
     }
     return {
         "disaster": None,
+        "active_disaster": None,
         "kpis": {
             "open_camps": 0,
             "total_occupancy": 0,
@@ -65,7 +75,18 @@ def _empty_dashboard_payload(
                 "total": 0,
                 "by_status": {s: 0 for s in _ALLOCATION_STATUSES},
             },
+            "donations": {
+                "total": 0,
+                "by_status": {s: 0 for s in _DONATION_STATUSES},
+            },
         },
+        "top_priorities": [],
+        "shortages_summary": {
+            "open_lines": 0,
+            "unmet_qty_total": 0,
+            "by_item": [],
+        },
+        "hub_stock_summary": [],
         "triage": {
             "anomalies": 0,
             "inactive_camps": 0,
@@ -224,6 +245,7 @@ def get_dashboard(
                     else (str(started_at) if started_at is not None else None)
                 ),
             }
+            payload["active_disaster"] = dict(payload["disaster"])
 
             # 2. Open camps, occupancy, needing supply, and 2-day inactivity triage count
             if dist_pred:
@@ -469,6 +491,236 @@ def get_dashboard(
                     "items": [dict(r) for r in unlist_rows],
                 },
             }
+
+            # 6c. Donations KPI breakdown (active disaster; destination-district filtered when set)
+            if dist_pred:
+                don_rows = _safe_preview_query(
+                    cur,
+                    "dash_kpis_donations",
+                    f"""
+                    SELECT dn.status, COUNT(*) AS cnt
+                    FROM donations AS dn
+                    LEFT JOIN camps AS dn_c ON dn_c.camp_id = dn.assigned_camp_id
+                    LEFT JOIN disaster_hubs AS dn_dh ON dn_dh.hub_id = dn.assigned_hub_id
+                    LEFT JOIN offices AS dn_o ON dn_o.office_id = dn_dh.office_id
+                    JOIN districts AS d ON d.district_id = COALESCE(dn_c.district_id, dn_o.district_id)
+                    WHERE dn.disaster_id = %s
+                    {dist_pred}
+                    GROUP BY dn.status;
+                    """,
+                    (active_did, *dist_params),
+                )
+            else:
+                don_rows = _safe_preview_query(
+                    cur,
+                    "dash_kpis_donations",
+                    """
+                    SELECT status, COUNT(*) AS cnt
+                    FROM donations
+                    WHERE disaster_id = %s
+                    GROUP BY status;
+                    """,
+                    (active_did,),
+                )
+            don_by_status = {s: 0 for s in _DONATION_STATUSES}
+            don_total = 0
+            for drow in don_rows:
+                st = str(_get_val(drow, "status", 0, ""))
+                cnt = int(_get_val(drow, "cnt", 1, 0) or 0)
+                don_total += cnt
+                if st in don_by_status:
+                    don_by_status[st] += cnt
+                elif st:
+                    don_by_status[st] = cnt
+            payload["kpis"]["donations"] = {
+                "total": don_total,
+                "by_status": don_by_status,
+            }
+
+            # 6d. Top priorities (max 20) from the LATEST priority run of active disaster
+            top_prio_rows = _safe_preview_query(
+                cur,
+                "dash_top_priorities",
+                f"""
+                WITH latest_pr AS (
+                    SELECT run_id
+                    FROM priority_runs
+                    WHERE disaster_id = %s
+                    ORDER BY run_id DESC
+                    LIMIT 1
+                )
+                SELECT
+                    ps.rank,
+                    ps.camp_id,
+                    c.name AS camp_name,
+                    d.name AS district,
+                    ps.score,
+                    ps.run_id
+                FROM priority_scores AS ps
+                JOIN latest_pr AS lpr ON ps.run_id = lpr.run_id
+                JOIN camps AS c ON ps.camp_id = c.camp_id
+                JOIN districts AS d ON c.district_id = d.district_id
+                WHERE 1=1
+                {dist_pred}
+                ORDER BY ps.rank ASC, ps.score DESC, ps.camp_id ASC
+                LIMIT 20;
+                """,
+                (active_did, *dist_params),
+            )
+            payload["top_priorities"] = [
+                {
+                    "rank": int(_get_val(pr, "rank", 0, 0) or 0),
+                    "camp_id": int(_get_val(pr, "camp_id", 1, 0) or 0),
+                    "camp_name": str(_get_val(pr, "camp_name", 2, "")),
+                    "district": str(_get_val(pr, "district", 3, "")),
+                    "score": float(_get_val(pr, "score", 4, 0.0) or 0.0),
+                    "run_id": int(_get_val(pr, "run_id", 5, 0) or 0),
+                }
+                for pr in top_prio_rows
+            ]
+
+            # 6e. Shortages summary (unmet request_items on non-draft, non-cancelled requests)
+            short_tot_rows = _safe_preview_query(
+                cur,
+                "dash_shortages_totals",
+                f"""
+                SELECT
+                    COUNT(*) AS open_lines,
+                    COALESCE(SUM(ri.qty_requested - ri.qty_allocated), 0) AS unmet_qty_total
+                FROM request_items AS ri
+                JOIN requests AS r ON ri.request_id = r.request_id
+                JOIN camps AS c ON r.camp_id = c.camp_id
+                JOIN districts AS d ON c.district_id = d.district_id
+                WHERE r.disaster_id = %s
+                  AND r.is_draft = FALSE
+                  AND r.status <> 'cancelled'
+                  AND ri.approval_status <> 'rejected'
+                  AND (ri.qty_requested - ri.qty_allocated) > 0
+                {dist_pred};
+                """,
+                (active_did, *dist_params),
+            )
+            short_tot = short_tot_rows[0] if short_tot_rows else None
+            short_item_rows = _safe_preview_query(
+                cur,
+                "dash_shortages_by_item",
+                f"""
+                SELECT
+                    ri.item_id,
+                    i.name AS item_name,
+                    COALESCE(SUM(ri.qty_requested - ri.qty_allocated), 0) AS unmet_qty,
+                    COUNT(DISTINCT r.camp_id) AS camps_affected
+                FROM request_items AS ri
+                JOIN requests AS r ON ri.request_id = r.request_id
+                JOIN items AS i ON ri.item_id = i.item_id
+                JOIN camps AS c ON r.camp_id = c.camp_id
+                JOIN districts AS d ON c.district_id = d.district_id
+                WHERE r.disaster_id = %s
+                  AND r.is_draft = FALSE
+                  AND r.status <> 'cancelled'
+                  AND ri.approval_status <> 'rejected'
+                  AND (ri.qty_requested - ri.qty_allocated) > 0
+                {dist_pred}
+                GROUP BY ri.item_id, i.name
+                ORDER BY unmet_qty DESC, ri.item_id ASC
+                LIMIT 10;
+                """,
+                (active_did, *dist_params),
+            )
+            payload["shortages_summary"] = {
+                "open_lines": int(_get_val(short_tot, "open_lines", 0, 0) or 0),
+                "unmet_qty_total": int(_get_val(short_tot, "unmet_qty_total", 1, 0) or 0),
+                "by_item": [
+                    {
+                        "item_id": int(_get_val(sr, "item_id", 0, 0) or 0),
+                        "item_name": str(_get_val(sr, "item_name", 1, "")),
+                        "unmet_qty": int(_get_val(sr, "unmet_qty", 2, 0) or 0),
+                        "camps_affected": int(_get_val(sr, "camps_affected", 3, 0) or 0),
+                    }
+                    for sr in short_item_rows
+                ],
+            }
+
+            # 6f. Hub stock & expiry + active transfer counts per active hub (set-based CTEs)
+            hub_stock_rows = _safe_preview_query(
+                cur,
+                "dash_hub_stock",
+                f"""
+                WITH stk AS (
+                    SELECT
+                        s.hub_id,
+                        COUNT(*) FILTER (WHERE s.qty_available > 0) AS stock_lines,
+                        COALESCE(SUM(s.qty_available), 0) AS stock_units
+                    FROM stock AS s
+                    GROUP BY s.hub_id
+                ),
+                bat AS (
+                    SELECT
+                        sb.hub_id,
+                        COUNT(*) FILTER (
+                            WHERE sb.qty_remaining > 0
+                              AND sb.expiry_date IS NOT NULL
+                              AND sb.expiry_date >= CURRENT_DATE
+                              AND sb.expiry_date <= CURRENT_DATE + 2
+                        ) AS batches_expiring_48h,
+                        COUNT(*) FILTER (
+                            WHERE sb.qty_remaining > 0
+                              AND sb.expiry_date IS NOT NULL
+                              AND sb.expiry_date < CURRENT_DATE
+                        ) AS batches_expired
+                    FROM stock_batches AS sb
+                    GROUP BY sb.hub_id
+                ),
+                tr_in AS (
+                    SELECT ht.to_hub_id AS hub_id, COUNT(*) AS active_transfers_in
+                    FROM hub_transfers AS ht
+                    WHERE ht.disaster_id = %s
+                      AND ht.status IN ('suggested', 'approved', 'dispatched')
+                    GROUP BY ht.to_hub_id
+                ),
+                tr_out AS (
+                    SELECT ht.from_hub_id AS hub_id, COUNT(*) AS active_transfers_out
+                    FROM hub_transfers AS ht
+                    WHERE ht.disaster_id = %s
+                      AND ht.status IN ('suggested', 'approved', 'dispatched')
+                    GROUP BY ht.from_hub_id
+                )
+                SELECT
+                    dh.hub_id,
+                    o.name AS hub_name,
+                    COALESCE(stk.stock_lines, 0) AS stock_lines,
+                    COALESCE(stk.stock_units, 0) AS stock_units,
+                    COALESCE(bat.batches_expiring_48h, 0) AS batches_expiring_48h,
+                    COALESCE(bat.batches_expired, 0) AS batches_expired,
+                    COALESCE(tr_in.active_transfers_in, 0) AS active_transfers_in,
+                    COALESCE(tr_out.active_transfers_out, 0) AS active_transfers_out
+                FROM disaster_hubs AS dh
+                JOIN offices AS o ON dh.office_id = o.office_id
+                JOIN districts AS d ON o.district_id = d.district_id
+                LEFT JOIN stk ON stk.hub_id = dh.hub_id
+                LEFT JOIN bat ON bat.hub_id = dh.hub_id
+                LEFT JOIN tr_in ON tr_in.hub_id = dh.hub_id
+                LEFT JOIN tr_out ON tr_out.hub_id = dh.hub_id
+                WHERE dh.disaster_id = %s
+                  AND dh.status = 'active'
+                {dist_pred}
+                ORDER BY dh.hub_id ASC;
+                """,
+                (active_did, active_did, active_did, *dist_params),
+            )
+            payload["hub_stock_summary"] = [
+                {
+                    "hub_id": int(_get_val(hr, "hub_id", 0, 0) or 0),
+                    "hub_name": str(_get_val(hr, "hub_name", 1, "")),
+                    "stock_lines": int(_get_val(hr, "stock_lines", 2, 0) or 0),
+                    "stock_units": int(_get_val(hr, "stock_units", 3, 0) or 0),
+                    "batches_expiring_48h": int(_get_val(hr, "batches_expiring_48h", 4, 0) or 0),
+                    "batches_expired": int(_get_val(hr, "batches_expired", 5, 0) or 0),
+                    "active_transfers_in": int(_get_val(hr, "active_transfers_in", 6, 0) or 0),
+                    "active_transfers_out": int(_get_val(hr, "active_transfers_out", 7, 0) or 0),
+                }
+                for hr in hub_stock_rows
+            ]
 
             # 7. GeoJSON Camps (OPEN by default; optional standby toggle)
             if include_standby:

@@ -1810,10 +1810,10 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 active_user["current"] = admin_user
                 b_final, sql_final = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_donor_pledge")
                 self.assertEqual(sql_final["donations_total"], 1)
-                self.assertNotIn("donations", b_final["kpis"])
+                self.assertEqual(b_final["kpis"]["donations"]["total"], sql_final["donations_total"])
                 print(
-                    f"[DAY10 CHECK] after_donor_pledge.donations_gap: "
-                    f"dashboard=not_shown_in_kpis sql={sql_final['donations_total']} (GAP) OK"
+                    f"[DAY10 CHECK] after_donor_pledge.donations: "
+                    f"dashboard={b_final['kpis']['donations']['total']} sql={sql_final['donations_total']} OK"
                 )
 
                 # f) forecast_vs_actual: low <= median <= high + items & actual_requested vs SQL
@@ -2002,6 +2002,522 @@ class TestDay10MultiCampLoadPerformance(unittest.TestCase):
                     limit_ms,
                     f"1000-camp HTML warm median {html_warm_median:.2f} ms (>= {limit_ms:.1f} ms)",
                 )
+        finally:
+            conn.rollback()
+            conn.close()
+
+
+class TestDay10cDashboardExtraKeys(unittest.TestCase):
+    """Day 10c additive keys: kpis.donations, active_disaster, top_priorities, shortages_summary, hub_stock_summary."""
+
+    def setUp(self):
+        from main import app as main_app
+
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self._main_app = main_app
+        self._orig_app_overrides = dict(main_app.dependency_overrides)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        self._main_app.dependency_overrides.clear()
+        self._main_app.dependency_overrides.update(self._orig_app_overrides)
+
+    def _assert_new_key_types_and_existing_keys_intact(self, body_or_ctx):
+        # All existing keys preserved
+        for old_key in (
+            "disaster",
+            "kpis",
+            "triage",
+            "triage_alerts",
+            "forecast_vs_actual",
+            "map_geojson",
+            "map_links_geojson",
+            "model",
+            "district",
+            "districts",
+            "include_standby",
+        ):
+            self.assertIn(old_key, body_or_ctx)
+        for old_kpi in (
+            "open_camps",
+            "total_occupancy",
+            "camps_needing_supply",
+            "active_hubs",
+            "requests",
+            "drafts_pending",
+            "allocations",
+        ):
+            self.assertIn(old_kpi, body_or_ctx["kpis"])
+
+        # New additive keys & types
+        self.assertIn("active_disaster", body_or_ctx)
+        self.assertEqual(body_or_ctx["active_disaster"], body_or_ctx["disaster"])
+
+        self.assertIn("donations", body_or_ctx["kpis"])
+        don = body_or_ctx["kpis"]["donations"]
+        self.assertIsInstance(don["total"], int)
+        self.assertIsInstance(don["by_status"], dict)
+        for st in dashboard_router._DONATION_STATUSES:
+            self.assertIn(st, don["by_status"])
+            self.assertIsInstance(don["by_status"][st], int)
+
+        self.assertIn("top_priorities", body_or_ctx)
+        self.assertIsInstance(body_or_ctx["top_priorities"], list)
+        self.assertLessEqual(len(body_or_ctx["top_priorities"]), 20)
+
+        self.assertIn("shortages_summary", body_or_ctx)
+        ss = body_or_ctx["shortages_summary"]
+        self.assertIsInstance(ss["open_lines"], int)
+        self.assertIsInstance(ss["unmet_qty_total"], int)
+        self.assertIsInstance(ss["by_item"], list)
+        self.assertLessEqual(len(ss["by_item"]), 10)
+
+        self.assertIn("hub_stock_summary", body_or_ctx)
+        self.assertIsInstance(body_or_ctx["hub_stock_summary"], list)
+
+    def test_empty_state_savepoint_degradation_and_json_html_context_parity(self):
+        config.DEV_BYPASS_LOGIN = True
+        empty_conn = TestDashboardRouterAndGeoJSON()._make_empty_disaster_conn(with_disaster=False)
+        app = FastAPI()
+        app.include_router(dashboard_router.router)
+        with patch.object(dashboard_router, "get_conn", return_value=empty_conn):
+            r_json = TestClient(app).get("/dashboard?format=json")
+            with patch.object(
+                dashboard_router.templates,
+                "TemplateResponse",
+                wraps=dashboard_router.templates.TemplateResponse,
+            ) as spy_tpl:
+                r_html = TestClient(app).get("/dashboard", headers={"Accept": "text/html"})
+
+        self.assertEqual(r_json.status_code, 200)
+        self.assertEqual(r_html.status_code, 200)
+        b = r_json.json()
+        ctx = spy_tpl.call_args.kwargs["context"]
+        for container in (b, ctx):
+            self._assert_new_key_types_and_existing_keys_intact(container)
+            self.assertIsNone(container["active_disaster"])
+            self.assertEqual(container["kpis"]["donations"]["total"], 0)
+            self.assertEqual(container["top_priorities"], [])
+            self.assertEqual(
+                container["shortages_summary"],
+                {"open_lines": 0, "unmet_qty_total": 0, "by_item": []},
+            )
+            self.assertEqual(container["hub_stock_summary"], [])
+
+        # Simulate missing table/column in one optional SAVEPOINT query -> must still return 200
+        def _boom_donations(_s, _p):
+            raise RuntimeError("relation donations does not exist")
+
+        base_handlers = list(TestDashboardRouterAndGeoJSON()._make_populated_conn()._handlers)
+        err_conn = _FakeDashConn([("FROM donations", _boom_donations)] + base_handlers)
+        with patch.object(dashboard_router, "get_conn", return_value=err_conn):
+            r_deg = TestClient(app).get("/dashboard?format=json")
+        self.assertEqual(r_deg.status_code, 200)
+        self._assert_new_key_types_and_existing_keys_intact(r_deg.json())
+        self.assertEqual(r_deg.json()["kpis"]["donations"]["total"], 0)
+        print("[DAY10C CHECK] empty_and_savepoint_degradation: dashboard=200 sql=empty_ok OK")
+
+    def test_extra_keys_ground_truth_priorities_shortages_donations_hubs_and_district(self):
+        from routers import allocation_router, donors_router, priority_router
+
+        config.DEV_BYPASS_LOGIN = False
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE;")
+                users_by_name = {
+                    str(r[1]): {
+                        "user_id": int(r[0]),
+                        "username": str(r[1]),
+                        "role": str(r[2]),
+                        "camp_id": 1 if str(r[2]) == "camp_officer" else None,
+                        "hub_id": 1 if str(r[2]) == "hub_coordinator" else None,
+                        "disaster_id": disaster_id,
+                    }
+                    for r in cur.fetchall()
+                }
+                admin_user = dict(users_by_name["admin1"])
+                donor_user = dict(users_by_name["donor1"])
+
+                # Active hubs & their districts
+                cur.execute(
+                    """
+                    SELECT dh.hub_id, o.name, d.name
+                    FROM disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    JOIN districts d ON o.district_id = d.district_id
+                    WHERE dh.disaster_id = %s AND dh.status = 'active'
+                    ORDER BY dh.hub_id ASC;
+                    """,
+                    (disaster_id,),
+                )
+                active_hubs = [(int(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+                self.assertGreaterEqual(len(active_hubs), 2)
+                hub_a_id, _, hub_a_dist = active_hubs[0]
+                hub_b_id, _, _ = active_hubs[1]
+
+                # Pick a non-perishable active item with known total stock across all hubs
+                cur.execute(
+                    """
+                    SELECT i.item_id, i.name, COALESCE(SUM(s.qty_available), 0) AS total_stock
+                    FROM items i
+                    LEFT JOIN stock s ON s.item_id = i.item_id
+                    WHERE i.active = TRUE AND COALESCE(i.perishable, 'No') = 'No'
+                    GROUP BY i.item_id, i.name
+                    ORDER BY i.item_id ASC
+                    LIMIT 1;
+                    """
+                )
+                short_item_id, short_item_name, short_item_stock = [
+                    int(x) if idx in (0, 2) else str(x)
+                    for idx, x in enumerate(cur.fetchone())
+                ]
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            active_user = {"current": admin_user}
+            self._main_app.dependency_overrides[deps.get_current_user] = lambda: active_user["current"]
+
+            with (
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(priority_router, "get_conn", return_value=proxy),
+                patch.object(allocation_router, "get_conn", return_value=proxy),
+                patch.object(donors_router, "get_conn", return_value=proxy),
+                conn.cursor() as cur,
+            ):
+                client = TestClient(self._main_app)
+
+                # 0) Empty run/donations check (live seeded DB) + HTML context parity
+                r_init_json = client.get("/dashboard?format=json")
+                with patch.object(
+                    dashboard_router.templates,
+                    "TemplateResponse",
+                    wraps=dashboard_router.templates.TemplateResponse,
+                ) as spy_tpl:
+                    r_init_html = client.get("/dashboard", headers={"Accept": "text/html"})
+                self.assertEqual(r_init_json.status_code, 200)
+                self.assertEqual(r_init_html.status_code, 200)
+                b0 = r_init_json.json()
+                ctx0 = spy_tpl.call_args.kwargs["context"]
+                self._assert_new_key_types_and_existing_keys_intact(b0)
+                self._assert_new_key_types_and_existing_keys_intact(ctx0)
+                self.assertEqual(b0["top_priorities"], [])
+                self.assertEqual(b0["kpis"]["donations"]["total"], 0)
+                self.assertEqual(b0["hub_stock_summary"], ctx0["hub_stock_summary"])
+
+                # 1) Create an oversized request (> total stock) + priority run + allocation run -> guaranteed shortage
+                oversized_qty = short_item_stock + 2500
+                cur.execute(
+                    """
+                    INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft)
+                    VALUES (%s, 1, %s, 'pending', FALSE)
+                    RETURNING request_id;
+                    """,
+                    (disaster_id, admin_user["user_id"]),
+                )
+                extra_req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status)
+                    VALUES (%s, %s, %s, 0, 'approved');
+                    """,
+                    (extra_req_id, short_item_id, oversized_qty),
+                )
+
+                r_prio = client.post("/priority/run", headers={"Accept": "application/json"})
+                self.assertEqual(r_prio.status_code, 200, msg=r_prio.text)
+                r_alloc = client.post("/allocation/run", headers={"Accept": "application/json"})
+                self.assertEqual(r_alloc.status_code, 200, msg=r_alloc.text)
+
+                # 2) Donor pledge via POST /donations as donor1
+                active_user["current"] = donor_user
+                r_don = client.post(
+                    "/donations",
+                    json={"destination_type": "hub", "hub_id": hub_a_id, "items": [{"item_id": short_item_id, "qty": 5}]},
+                )
+                self.assertEqual(r_don.status_code, 201, msg=r_don.text)
+                active_user["current"] = admin_user
+
+                # 3) Insert 1 batch expiring in +1 day (<48h), 1 batch already expired (-1 day), and 1 active hub_transfer
+                cur.execute(
+                    """
+                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
+                    VALUES (%s, %s, NULL, 7, CURRENT_DATE + 1);
+                    """,
+                    (hub_a_id, short_item_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
+                    VALUES (%s, %s, NULL, 3, CURRENT_DATE - 1);
+                    """,
+                    (hub_a_id, short_item_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO hub_transfers (disaster_id, from_hub_id, to_hub_id, item_id, qty, status, reason)
+                    VALUES (%s, %s, %s, %s, 10, 'approved', 'Day10c test transfer');
+                    """,
+                    (disaster_id, hub_a_id, hub_b_id, short_item_id),
+                )
+
+                # Fetch dashboard JSON + HTML context
+                r_json = client.get("/dashboard?format=json")
+                with patch.object(
+                    dashboard_router.templates,
+                    "TemplateResponse",
+                    wraps=dashboard_router.templates.TemplateResponse,
+                ) as spy_tpl2:
+                    r_html = client.get("/dashboard", headers={"Accept": "text/html"})
+                self.assertEqual(r_json.status_code, 200)
+                self.assertEqual(r_html.status_code, 200)
+                b = r_json.json()
+                ctx = spy_tpl2.call_args.kwargs["context"]
+                self._assert_new_key_types_and_existing_keys_intact(b)
+                self._assert_new_key_types_and_existing_keys_intact(ctx)
+                self.assertEqual(b["top_priorities"], ctx["top_priorities"])
+                self.assertEqual(b["shortages_summary"], ctx["shortages_summary"])
+                self.assertEqual(b["hub_stock_summary"], ctx["hub_stock_summary"])
+                self.assertEqual(b["kpis"]["donations"], ctx["kpis"]["donations"])
+
+                # SQL check: top_priorities
+                cur.execute(
+                    """
+                    WITH latest_pr AS (
+                        SELECT run_id FROM priority_runs WHERE disaster_id = %s ORDER BY run_id DESC LIMIT 1
+                    )
+                    SELECT ps.rank, ps.camp_id, c.name, d.name, ps.score, ps.run_id
+                    FROM priority_scores ps
+                    JOIN latest_pr lpr ON ps.run_id = lpr.run_id
+                    JOIN camps c ON ps.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    ORDER BY ps.rank ASC, ps.score DESC, ps.camp_id ASC
+                    LIMIT 20;
+                    """,
+                    (disaster_id,),
+                )
+                sql_top = [
+                    {
+                        "rank": int(r[0]),
+                        "camp_id": int(r[1]),
+                        "camp_name": str(r[2]),
+                        "district": str(r[3]),
+                        "score": float(r[4]),
+                        "run_id": int(r[5]),
+                    }
+                    for r in cur.fetchall()
+                ]
+                self.assertEqual(b["top_priorities"], sql_top)
+                self.assertGreater(len(sql_top), 0)
+                print(f"[DAY10C CHECK] top_priorities: dashboard={len(b['top_priorities'])} sql={len(sql_top)} OK")
+
+                # SQL check: shortages_summary
+                cur.execute(
+                    """
+                    SELECT COUNT(*), COALESCE(SUM(ri.qty_requested - ri.qty_allocated), 0)
+                    FROM request_items ri
+                    JOIN requests r ON ri.request_id = r.request_id
+                    WHERE r.disaster_id = %s AND r.is_draft = FALSE AND r.status <> 'cancelled'
+                      AND ri.approval_status <> 'rejected' AND (ri.qty_requested - ri.qty_allocated) > 0;
+                    """,
+                    (disaster_id,),
+                )
+                s_open, s_unmet = [int(x or 0) for x in cur.fetchone()]
+                cur.execute(
+                    """
+                    SELECT ri.item_id, i.name, COALESCE(SUM(ri.qty_requested - ri.qty_allocated), 0) AS unmet_qty,
+                           COUNT(DISTINCT r.camp_id) AS camps_affected
+                    FROM request_items ri
+                    JOIN requests r ON ri.request_id = r.request_id
+                    JOIN items i ON ri.item_id = i.item_id
+                    WHERE r.disaster_id = %s AND r.is_draft = FALSE AND r.status <> 'cancelled'
+                      AND ri.approval_status <> 'rejected' AND (ri.qty_requested - ri.qty_allocated) > 0
+                    GROUP BY ri.item_id, i.name
+                    ORDER BY unmet_qty DESC, ri.item_id ASC
+                    LIMIT 10;
+                    """,
+                    (disaster_id,),
+                )
+                sql_by_item = [
+                    {
+                        "item_id": int(r[0]),
+                        "item_name": str(r[1]),
+                        "unmet_qty": int(r[2]),
+                        "camps_affected": int(r[3]),
+                    }
+                    for r in cur.fetchall()
+                ]
+                self.assertEqual(b["shortages_summary"]["open_lines"], s_open)
+                self.assertEqual(b["shortages_summary"]["unmet_qty_total"], s_unmet)
+                self.assertEqual(b["shortages_summary"]["by_item"], sql_by_item)
+                self.assertGreater(s_unmet, 0)
+                print(
+                    f"[DAY10C CHECK] shortages_summary: dashboard=({b['shortages_summary']['open_lines']},{b['shortages_summary']['unmet_qty_total']}) "
+                    f"sql=({s_open},{s_unmet}) OK"
+                )
+
+                # SQL check: kpis.donations
+                cur.execute(
+                    "SELECT status, COUNT(*) FROM donations WHERE disaster_id = %s GROUP BY status;",
+                    (disaster_id,),
+                )
+                sql_don_map = {s: 0 for s in dashboard_router._DONATION_STATUSES}
+                sql_don_total = 0
+                for st, cnt in cur.fetchall():
+                    sql_don_total += int(cnt)
+                    sql_don_map[str(st)] = int(cnt)
+                self.assertEqual(b["kpis"]["donations"]["total"], sql_don_total)
+                self.assertEqual(b["kpis"]["donations"]["by_status"], sql_don_map)
+                self.assertEqual(sql_don_total, 1)
+                self.assertEqual(sql_don_map["pledged"], 1)
+                print(
+                    f"[DAY10C CHECK] kpis.donations: dashboard={b['kpis']['donations']['total']} "
+                    f"sql={sql_don_total} (pledged={sql_don_map['pledged']}) OK"
+                )
+
+                # SQL check: hub_stock_summary (all active hubs + expiring 48h + expired + transfers in/out)
+                cur.execute(
+                    """
+                    SELECT
+                        dh.hub_id,
+                        o.name,
+                        (SELECT COUNT(*) FROM stock s WHERE s.hub_id = dh.hub_id AND s.qty_available > 0),
+                        (SELECT COALESCE(SUM(s.qty_available), 0) FROM stock s WHERE s.hub_id = dh.hub_id),
+                        (SELECT COUNT(*) FROM stock_batches sb WHERE sb.hub_id = dh.hub_id AND sb.qty_remaining > 0 AND sb.expiry_date IS NOT NULL AND sb.expiry_date >= CURRENT_DATE AND sb.expiry_date <= CURRENT_DATE + 2),
+                        (SELECT COUNT(*) FROM stock_batches sb WHERE sb.hub_id = dh.hub_id AND sb.qty_remaining > 0 AND sb.expiry_date IS NOT NULL AND sb.expiry_date < CURRENT_DATE),
+                        (SELECT COUNT(*) FROM hub_transfers ht WHERE ht.disaster_id = %s AND ht.to_hub_id = dh.hub_id AND ht.status IN ('suggested', 'approved', 'dispatched')),
+                        (SELECT COUNT(*) FROM hub_transfers ht WHERE ht.disaster_id = %s AND ht.from_hub_id = dh.hub_id AND ht.status IN ('suggested', 'approved', 'dispatched'))
+                    FROM disaster_hubs dh
+                    JOIN offices o ON dh.office_id = o.office_id
+                    WHERE dh.disaster_id = %s AND dh.status = 'active'
+                    ORDER BY dh.hub_id ASC;
+                    """,
+                    (disaster_id, disaster_id, disaster_id),
+                )
+                sql_hubs = [
+                    {
+                        "hub_id": int(r[0]),
+                        "hub_name": str(r[1]),
+                        "stock_lines": int(r[2]),
+                        "stock_units": int(r[3]),
+                        "batches_expiring_48h": int(r[4]),
+                        "batches_expired": int(r[5]),
+                        "active_transfers_in": int(r[6]),
+                        "active_transfers_out": int(r[7]),
+                    }
+                    for r in cur.fetchall()
+                ]
+                self.assertEqual(b["hub_stock_summary"], sql_hubs)
+                hub_a_entry = [h for h in b["hub_stock_summary"] if h["hub_id"] == hub_a_id][0]
+                hub_b_entry = [h for h in b["hub_stock_summary"] if h["hub_id"] == hub_b_id][0]
+                self.assertGreaterEqual(hub_a_entry["batches_expiring_48h"], 1)
+                self.assertGreaterEqual(hub_a_entry["batches_expired"], 1)
+                self.assertEqual(hub_a_entry["active_transfers_out"], 1)
+                self.assertEqual(hub_b_entry["active_transfers_in"], 1)
+                print(
+                    f"[DAY10C CHECK] hub_stock_summary: dashboard_hubs={len(b['hub_stock_summary'])} sql_hubs={len(sql_hubs)} "
+                    f"(exp48h={hub_a_entry['batches_expiring_48h']}, expired={hub_a_entry['batches_expired']}, "
+                    f"tx_out={hub_a_entry['active_transfers_out']}, tx_in={hub_b_entry['active_transfers_in']}) OK"
+                )
+
+                # District filter check: filter to hub_a's district
+                r_dist = client.get(f"/dashboard?format=json&district={hub_a_dist}")
+                self.assertEqual(r_dist.status_code, 200)
+                bd = r_dist.json()
+                self.assertTrue(all(tp["district"].lower() == hub_a_dist.lower() for tp in bd["top_priorities"]))
+                self.assertEqual([h["hub_id"] for h in bd["hub_stock_summary"]], [hub_a_id])
+                self.assertEqual(bd["kpis"]["donations"]["total"], 1)
+
+                r_other = client.get("/dashboard?format=json&district=Thiruvananthapuram")
+                self.assertEqual(r_other.status_code, 200)
+                bo = r_other.json()
+                self.assertEqual(bo["hub_stock_summary"], [])
+                self.assertEqual(bo["kpis"]["donations"]["total"], 0)
+                self.assertGreater(bo["shortages_summary"]["unmet_qty_total"], 0)
+                print(
+                    f"[DAY10C CHECK] district_filter: {hub_a_dist}_hubs={[h['hub_id'] for h in bd['hub_stock_summary']]} "
+                    f"Thiruvananthapuram_don={bo['kpis']['donations']['total']} Thiruvananthapuram_unmet={bo['shortages_summary']['unmet_qty_total']} OK"
+                )
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_1000_open_camps_with_extra_keys_performance_regression_check(self):
+        import statistics
+
+        config.DEV_BYPASS_LOGIN = True
+        app = FastAPI()
+        app.include_router(dashboard_router.router)
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE dc.camp_id IS NULL AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                    ORDER BY c.camp_id ASC
+                    LIMIT 1000;
+                    """,
+                    (disaster_id,),
+                )
+                cids = [int(r[0]) for r in cur.fetchall()]
+                self.assertEqual(len(cids), 1000)
+                for idx, cid in enumerate(cids):
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', %s, %s);",
+                        (disaster_id, cid, 40 + (idx % 100), 1 + (idx % 4)),
+                    )
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                client = TestClient(app)
+
+                t0 = time.perf_counter()
+                rj0 = client.get("/dashboard?format=json")
+                json_first_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(rj0.status_code, 200)
+                self._assert_new_key_types_and_existing_keys_intact(rj0.json())
+
+                json_warm = []
+                for _ in range(5):
+                    tw = time.perf_counter()
+                    self.assertEqual(client.get("/dashboard?format=json").status_code, 200)
+                    json_warm.append((time.perf_counter() - tw) * 1000.0)
+                json_warm_median = statistics.median(json_warm)
+
+                t1 = time.perf_counter()
+                rh0 = client.get("/dashboard", headers={"Accept": "text/html"})
+                html_first_ms = (time.perf_counter() - t1) * 1000.0
+                self.assertEqual(rh0.status_code, 200)
+
+                html_warm = []
+                for _ in range(5):
+                    th = time.perf_counter()
+                    self.assertEqual(client.get("/dashboard", headers={"Accept": "text/html"}).status_code, 200)
+                    html_warm.append((time.perf_counter() - th) * 1000.0)
+                html_warm_median = statistics.median(html_warm)
+
+                print(
+                    f"[BENCHMARK] 1000+ open camps (Day 10c extra keys) JSON: first={json_first_ms:.2f} ms, "
+                    f"warm_median={json_warm_median:.2f} ms"
+                )
+                print(
+                    f"[BENCHMARK] 1000+ open camps (Day 10c extra keys) HTML: first={html_first_ms:.2f} ms, "
+                    f"warm_median={html_warm_median:.2f} ms"
+                )
+                limit_ms = _bench_limit(1000.0, 5000.0)
+                self.assertLess(json_warm_median, limit_ms)
+                self.assertLess(html_warm_median, limit_ms)
         finally:
             conn.rollback()
             conn.close()
