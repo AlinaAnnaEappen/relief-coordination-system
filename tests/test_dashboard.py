@@ -1400,5 +1400,612 @@ class TestDay9MapGroundTruth(unittest.TestCase):
         self.assertEqual(b["map_links_geojson"], {"type": "FeatureCollection", "features": []})
 
 
+class _RolledBackDay10ConnProxy:
+    """Single-transaction proxy: commit/rollback/close are no-ops; outer test controls rollback."""
+
+    def __init__(self, real_conn):
+        self._real = real_conn
+
+    def cursor(self, *args, **kwargs):
+        return self._real.cursor(*args, **kwargs)
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
+    """Day 10a ground-truth check: dashboard JSON & HTML track DB 100% across live workflows."""
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.original_overrides = dict(deps.app.dependency_overrides) if hasattr(deps, "app") else None
+        from main import app as main_app
+
+        self._main_app = main_app
+        self._orig_app_overrides = dict(main_app.dependency_overrides)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        self._main_app.dependency_overrides.clear()
+        self._main_app.dependency_overrides.update(self._orig_app_overrides)
+
+    @staticmethod
+    def _extract_html_kpis(html: str):
+        import re
+
+        no_scripts = re.sub(r"<script\b[^>]*>.*?</script>", " ", html, flags=re.DOTALL | re.IGNORECASE)
+        bad_tokens = {}
+        for tok in ("None", "undefined", "NaN", "UndefinedError", "Traceback", "Internal Server Error"):
+            found = re.findall(rf"\b{tok}\b", no_scripts)
+            if found:
+                bad_tokens[tok] = len(found)
+
+        def _cap(pattern):
+            m = re.search(pattern, no_scripts, re.DOTALL)
+            return int(m.group(1)) if m else None
+
+        return {
+            "bad_tokens": bad_tokens,
+            "open_camps": _cap(r">Open Camps</div>\s*<div[^>]*>(\d+)</div>"),
+            "camps_needing_supply": _cap(r"Needing supply:\s*<span[^>]*>(\d+)</span>"),
+            "total_occupancy": _cap(r">Total Evacuees</div>\s*<div[^>]*>(\d+)</div>"),
+            "active_hubs": _cap(r"Active hubs:\s*<span[^>]*>(\d+)</span>"),
+            "requests_total": _cap(r">Requests</div>\s*<div[^>]*>(\d+)</div>"),
+            "requests_pending": _cap(r"Pending:\s*<span[^>]*>(\d+)</span>"),
+            "drafts_pending": _cap(r"Drafts:\s*<span[^>]*>(\d+)</span>"),
+            "requests_fulfilled": _cap(r"Fulfilled\s+(\d+)"),
+            "allocations_total": _cap(r">Allocations</div>\s*<div[^>]*>(\d+)</div>"),
+            "allocations_delivered": _cap(r"Delivered:\s*<span[^>]*>(\d+)</span>"),
+            "allocations_dispatched": _cap(r"Dispatched:\s*<span[^>]*>(\d+)</span>"),
+            "allocations_planned": _cap(r"Planned\s+(\d+)"),
+        }
+
+    @staticmethod
+    def _sql_truth(cur, disaster_id: int, district_name: str = None, target_date_val=None):
+        from datetime import date as _date
+
+        tdate = target_date_val or _date.today()
+        dist_join = ""
+        dist_where = ""
+        dist_params = ()
+        if district_name:
+            dist_join = " JOIN camps c ON c.camp_id = {alias}.camp_id JOIN districts d ON c.district_id = d.district_id "
+            dist_where = " AND LOWER(d.name) = LOWER(%s)"
+            dist_params = (district_name,)
+
+        cur.execute(
+            f"""
+            SELECT COUNT(*),
+                   COALESCE(SUM(dc.occupancy), 0),
+                   COUNT(*) FILTER (WHERE dc.last_supply_at IS NULL)
+            FROM disaster_camps dc
+            {dist_join.format(alias='dc') if dist_join else ''}
+            WHERE dc.disaster_id = %s AND dc.status = 'open' {dist_where};
+            """,
+            (disaster_id, *dist_params),
+        )
+        open_camps, total_occ, needing_supply = [int(x or 0) for x in cur.fetchone()]
+
+        if district_name:
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                FROM disaster_hubs dh
+                JOIN offices o ON dh.office_id = o.office_id
+                JOIN districts d ON o.district_id = d.district_id
+                WHERE dh.disaster_id = %s AND dh.status = 'active'
+                  AND LOWER(d.name) = LOWER(%s);
+                """,
+                (disaster_id, district_name),
+            )
+        else:
+            cur.execute(
+                "SELECT COUNT(*) FROM disaster_hubs WHERE disaster_id = %s AND status = 'active';",
+                (disaster_id,),
+            )
+        active_hubs = int(cur.fetchone()[0] or 0)
+
+        cur.execute(
+            f"""
+            SELECT r.status, COUNT(*)
+            FROM requests r
+            {dist_join.format(alias='r') if dist_join else ''}
+            WHERE r.disaster_id = %s {dist_where}
+            GROUP BY r.status;
+            """,
+            (disaster_id, *dist_params),
+        )
+        req_by_status = {"pending": 0, "partially_allocated": 0, "fulfilled": 0, "cancelled": 0}
+        for st, cnt in cur.fetchall():
+            if st in req_by_status:
+                req_by_status[st] = int(cnt or 0)
+        req_total = sum(req_by_status.values())
+
+        cur.execute(
+            f"""
+            SELECT a.status, COUNT(*)
+            FROM allocations a
+            JOIN allocation_runs ar ON a.run_id = ar.run_id
+            {dist_join.format(alias='a') if dist_join else ''}
+            WHERE ar.disaster_id = %s {dist_where}
+            GROUP BY a.status;
+            """,
+            (disaster_id, *dist_params),
+        )
+        alloc_by_status = {"planned": 0, "dispatched": 0, "delivered": 0, "cancelled": 0}
+        for st, cnt in cur.fetchall():
+            if st in alloc_by_status:
+                alloc_by_status[st] = int(cnt or 0)
+        alloc_total = sum(alloc_by_status.values())
+
+        cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s;", (disaster_id,))
+        donations_total = int(cur.fetchone()[0] or 0)
+
+        cur.execute(
+            "SELECT COUNT(*), COALESCE(SUM(qty_available), 0) FROM stock;"
+        )
+        stock_rows, stock_sum = [int(x or 0) for x in cur.fetchone()]
+
+        cur.execute(
+            "SELECT COUNT(*), COALESCE(SUM(qty_remaining), 0) FROM stock_batches;"
+        )
+        batch_rows, batch_sum = [int(x or 0) for x in cur.fetchone()]
+
+        # Map ground truth (camps + hubs + links)
+        camp_dist_sql = " AND LOWER(d.name) = LOWER(%s)" if district_name else ""
+        cur.execute(
+            f"""
+            SELECT c.camp_id, c.name, d.name, dc.occupancy, c.capacity,
+                   ps.score, a_ho.name,
+                   (COALESCE(dc.damage_level, 1) >= 4
+                    OR EXISTS (
+                        SELECT 1 FROM requests r
+                        WHERE r.camp_id = c.camp_id AND r.disaster_id = %s
+                          AND r.is_draft = FALSE
+                          AND r.status IN ('pending', 'partially_allocated')
+                          AND (r.escalated = TRUE OR r.emergency_override_approved = TRUE)
+                    )) AS emergency
+            FROM disaster_camps dc
+            JOIN camps c ON dc.camp_id = c.camp_id
+            JOIN districts d ON c.district_id = d.district_id
+            LEFT JOIN camp_hub_assignments cha
+                ON cha.disaster_id = dc.disaster_id AND cha.camp_id = dc.camp_id AND cha.assigned_to IS NULL
+            LEFT JOIN disaster_hubs a_dh ON a_dh.hub_id = cha.hub_id AND a_dh.disaster_id = cha.disaster_id
+            LEFT JOIN offices a_ho ON a_ho.office_id = a_dh.office_id
+            LEFT JOIN priority_scores ps ON ps.camp_id = c.camp_id
+                AND ps.run_id = (SELECT pr.run_id FROM priority_runs pr WHERE pr.disaster_id = %s ORDER BY pr.run_id DESC LIMIT 1)
+            WHERE dc.disaster_id = %s AND dc.status = 'open'
+              AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+              {camp_dist_sql}
+            ORDER BY c.camp_id ASC;
+            """,
+            (disaster_id, disaster_id, disaster_id, *dist_params),
+        )
+        map_camps = {
+            int(r[0]): {
+                "camp_id": int(r[0]),
+                "name": str(r[1]),
+                "district": str(r[2]),
+                "occupancy": int(r[3] or 0),
+                "capacity": int(r[4]) if r[4] is not None else None,
+                "saw_score": float(r[5]) if r[5] is not None else None,
+                "assigned_hub_name": str(r[6]) if r[6] is not None else None,
+                "emergency": bool(r[7]),
+            }
+            for r in cur.fetchall()
+        }
+
+        cur.execute(
+            f"""
+            SELECT ri.item_id, COALESCE(SUM(ri.qty_requested), 0)
+            FROM requests r
+            JOIN request_items ri ON r.request_id = ri.request_id
+            WHERE r.disaster_id = %s
+              AND r.created_at::date = %s
+              AND r.status <> 'cancelled'
+              AND r.is_draft = FALSE
+              AND ri.approval_status <> 'rejected'
+            GROUP BY ri.item_id;
+            """,
+            (disaster_id, tdate),
+        )
+        actual_by_item = {int(r[0]): int(r[1] or 0) for r in cur.fetchall()}
+
+        return {
+            "open_camps": open_camps,
+            "total_occupancy": total_occ,
+            "camps_needing_supply": needing_supply,
+            "active_hubs": active_hubs,
+            "requests": {"total": req_total, "by_status": req_by_status},
+            "allocations": {"total": alloc_total, "by_status": alloc_by_status},
+            "donations_total": donations_total,
+            "stock": (stock_rows, stock_sum),
+            "stock_batches": (batch_rows, batch_sum),
+            "map_camps": map_camps,
+            "actual_by_item": actual_by_item,
+        }
+
+    def _assert_dashboard_matches_sql(self, client, cur, disaster_id: int, stage: str):
+        # Reload twice (JSON x2 + HTML x2) to prove no stale cache
+        r_j1 = client.get("/dashboard?format=json")
+        r_j2 = client.get("/dashboard?format=json")
+        r_h1 = client.get("/dashboard", headers={"Accept": "text/html"})
+        r_h2 = client.get("/dashboard", headers={"Accept": "text/html"})
+
+        for resp in (r_j1, r_j2, r_h1, r_h2):
+            self.assertEqual(resp.status_code, 200)
+
+        b1 = r_j1.json()
+        b2 = r_j2.json()
+        self.assertEqual(b1["kpis"], b2["kpis"])
+        self.assertEqual(b1["triage"], b2["triage"])
+        self.assertEqual(b1["map_geojson"], b2["map_geojson"])
+
+        sql = self._sql_truth(cur, disaster_id)
+        h1 = self._extract_html_kpis(r_h1.text)
+        h2 = self._extract_html_kpis(r_h2.text)
+        self.assertEqual(h1["bad_tokens"], {})
+        self.assertEqual(h2["bad_tokens"], {})
+        self.assertEqual(h1, h2)
+
+        k = b1["kpis"]
+        checks = [
+            ("open_camps", k["open_camps"], sql["open_camps"], h1["open_camps"]),
+            ("total_occupancy", k["total_occupancy"], sql["total_occupancy"], h1["total_occupancy"]),
+            ("camps_needing_supply", k["camps_needing_supply"], sql["camps_needing_supply"], h1["camps_needing_supply"]),
+            ("active_hubs", k["active_hubs"], sql["active_hubs"], h1["active_hubs"]),
+            ("requests.total", k["requests"]["total"], sql["requests"]["total"], h1["requests_total"]),
+            ("requests.pending", k["requests"]["by_status"]["pending"], sql["requests"]["by_status"]["pending"], h1["requests_pending"]),
+            ("requests.fulfilled", k["requests"]["by_status"]["fulfilled"], sql["requests"]["by_status"]["fulfilled"], h1["requests_fulfilled"]),
+            ("allocations.total", k["allocations"]["total"], sql["allocations"]["total"], h1["allocations_total"]),
+            ("allocations.planned", k["allocations"]["by_status"]["planned"], sql["allocations"]["by_status"]["planned"], h1["allocations_planned"]),
+            ("allocations.dispatched", k["allocations"]["by_status"]["dispatched"], sql["allocations"]["by_status"]["dispatched"], h1["allocations_dispatched"]),
+            ("allocations.delivered", k["allocations"]["by_status"]["delivered"], sql["allocations"]["by_status"]["delivered"], h1["allocations_delivered"]),
+        ]
+        for metric_name, dash_val, sql_val, html_val in checks:
+            self.assertEqual(dash_val, sql_val, f"[{stage}] JSON {metric_name} mismatch")
+            self.assertEqual(html_val, sql_val, f"[{stage}] HTML {metric_name} mismatch")
+            print(f"[DAY10 CHECK] {stage}.{metric_name}: dashboard={dash_val} sql={sql_val} OK")
+
+        return b1, sql
+
+    def test_day10_end_to_end_allocation_qr_delivery_pledge_and_map_ground_truth(self):
+        from routers import allocation_router, donors_router, priority_router
+        from routers.allocation_router import create_allocation_qr_token
+
+        config.DEV_BYPASS_LOGIN = False
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE;")
+                users_by_name = {
+                    str(r[1]): {
+                        "user_id": int(r[0]),
+                        "username": str(r[1]),
+                        "role": str(r[2]),
+                        "camp_id": 1 if str(r[2]) == "camp_officer" else None,
+                        "hub_id": 1 if str(r[2]) == "hub_coordinator" else None,
+                        "disaster_id": disaster_id,
+                    }
+                    for r in cur.fetchall()
+                }
+                admin_user = dict(users_by_name["admin1"])
+                officer_user = {**users_by_name["officer1"], "camp_id": 1}
+                donor_user = dict(users_by_name["donor1"])
+
+                cur.execute(
+                    "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(perishable, 'No') = 'No' ORDER BY item_id ASC LIMIT 1;"
+                )
+                pledge_item_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT COALESCE(SUM(qty_available), 0) FROM stock;")
+                before_stock_sum = int(cur.fetchone()[0])
+                cur.execute("SELECT COALESCE(SUM(qty_remaining), 0) FROM stock_batches;")
+                before_batch_sum = int(cur.fetchone()[0])
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            active_user = {"current": admin_user}
+            self._main_app.dependency_overrides[deps.get_current_user] = lambda: active_user["current"]
+
+            with (
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(priority_router, "get_conn", return_value=proxy),
+                patch.object(allocation_router, "get_conn", return_value=proxy),
+                patch.object(donors_router, "get_conn", return_value=proxy),
+                conn.cursor() as cur,
+            ):
+                client = TestClient(self._main_app)
+
+                # a) Baseline
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, "baseline")
+
+                # b) Priority run + Allocation run -> planned allocations
+                r_prio = client.post("/priority/run", headers={"Accept": "application/json"})
+                self.assertEqual(r_prio.status_code, 200, msg=r_prio.text)
+                r_alloc = client.post("/allocation/run", headers={"Accept": "application/json"})
+                self.assertEqual(r_alloc.status_code, 200, msg=r_alloc.text)
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_allocation_planned")
+
+                # Pick a planned allocation for camp_id = 1
+                cur.execute(
+                    """
+                    SELECT a.allocation_id, a.camp_id, a.qty, ar.disaster_id
+                    FROM allocations a
+                    JOIN allocation_runs ar ON a.run_id = ar.run_id
+                    WHERE ar.disaster_id = %s AND a.camp_id = 1 AND a.status = 'planned'
+                    ORDER BY a.allocation_id ASC
+                    LIMIT 1;
+                    """,
+                    (disaster_id,),
+                )
+                alloc_row = cur.fetchone()
+                self.assertIsNotNone(alloc_row)
+                alloc_id, alloc_camp_id, alloc_qty, alloc_did = [int(x) for x in alloc_row]
+
+                # c) Dispatch allocation (admin) -> dispatched
+                r_disp = client.post(f"/allocation/{alloc_id}/dispatch", headers={"Accept": "application/json"})
+                self.assertEqual(r_disp.status_code, 200, msg=r_disp.text)
+                self.assertEqual(r_disp.json()["status"], "dispatched")
+                b_disp, sql_disp = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_dispatch")
+
+                # d) QR PNG + QR token verify-qr as officer1 -> delivered, double scan -> 409
+                r_qr = client.get(f"/allocation/{alloc_id}/qr.png")
+                self.assertEqual(r_qr.status_code, 200)
+                self.assertEqual(r_qr.headers.get("content-type"), "image/png")
+
+                qr_token = create_allocation_qr_token(alloc_id, alloc_camp_id, alloc_did)
+                active_user["current"] = officer_user
+                r_verify = client.post("/allocation/verify-qr", json={"token": qr_token})
+                self.assertEqual(r_verify.status_code, 200, msg=r_verify.text)
+                self.assertEqual(r_verify.json()["status"], "delivered")
+
+                active_user["current"] = admin_user
+                _, sql_deliv = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_qr_delivery")
+
+                # Verify stock & batch reduction happened in SQL and matches stock == batch balance
+                cur.execute(
+                    "SELECT COALESCE(SUM(qty_allocated), 0) FROM allocations a JOIN allocation_runs ar ON a.run_id=ar.run_id WHERE ar.disaster_id=%s;",
+                    (disaster_id,),
+                ) if False else cur.execute(
+                    "SELECT COALESCE(SUM(a.qty), 0) FROM allocations a JOIN allocation_runs ar ON a.run_id=ar.run_id WHERE ar.disaster_id=%s;",
+                    (disaster_id,),
+                )
+                total_alloc_qty = int(cur.fetchone()[0] or 0)
+                self.assertEqual(sql_deliv["stock"][1], before_stock_sum - total_alloc_qty)
+                self.assertEqual(sql_deliv["stock_batches"][1], before_batch_sum - total_alloc_qty)
+                self.assertEqual(sql_deliv["stock"][1], sql_deliv["stock_batches"][1])
+                print(
+                    f"[DAY10 CHECK] after_qr_delivery.stock_gap: "
+                    f"dashboard=not_shown_in_kpis sql_stock={sql_deliv['stock'][1]} sql_batches={sql_deliv['stock_batches'][1]} OK"
+                )
+
+                # Double scan -> 409 and dashboard unchanged
+                active_user["current"] = officer_user
+                r_dup = client.post("/allocation/verify-qr", json={"token": qr_token})
+                self.assertEqual(r_dup.status_code, 409)
+                active_user["current"] = admin_user
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_duplicate_qr_409")
+
+                # e) Donor pledge -> POST /donations as donor1
+                active_user["current"] = donor_user
+                r_pledge = client.post(
+                    "/donations",
+                    json={"destination_type": "hub", "hub_id": 1, "items": [{"item_id": pledge_item_id, "qty": 5}]},
+                )
+                self.assertEqual(r_pledge.status_code, 201, msg=r_pledge.text)
+                active_user["current"] = admin_user
+                b_final, sql_final = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_donor_pledge")
+                self.assertEqual(sql_final["donations_total"], 1)
+                self.assertNotIn("donations", b_final["kpis"])
+                print(
+                    f"[DAY10 CHECK] after_donor_pledge.donations_gap: "
+                    f"dashboard=not_shown_in_kpis sql={sql_final['donations_total']} (GAP) OK"
+                )
+
+                # f) forecast_vs_actual: low <= median <= high + items & actual_requested vs SQL
+                r_fva = client.get("/dashboard?format=json&target_date=2026-08-15")
+                self.assertEqual(r_fva.status_code, 200)
+                fva = r_fva.json()["forecast_vs_actual"]
+                sql_aug15 = self._sql_truth(cur, disaster_id, target_date_val="2026-08-15")
+                eligible_codes = {e["item_code"] for e in get_core_forecast_items()}
+                fva_codes = {it["item_code"] for it in fva["items"]}
+                self.assertEqual(fva_codes, eligible_codes)
+                for it in fva["items"]:
+                    self.assertLessEqual(0.0, it["forecast_low"])
+                    self.assertLessEqual(it["forecast_low"], it["forecast_median"])
+                    self.assertLessEqual(it["forecast_median"], it["forecast_high"])
+                    expected_actual = sql_aug15["actual_by_item"].get(it["item_id"], 0)
+                    self.assertEqual(it["actual_requested"], expected_actual)
+                cur.execute(
+                    """
+                    SELECT DISTINCT i.item_code
+                    FROM requests r
+                    JOIN request_items ri ON r.request_id = ri.request_id
+                    JOIN items i ON ri.item_id = i.item_id
+                    WHERE r.disaster_id = %s
+                      AND r.status IN ('pending', 'partially_allocated')
+                    ORDER BY i.item_code;
+                    """,
+                    (disaster_id,),
+                )
+                open_req_codes = [r[0] for r in cur.fetchall()]
+                print(
+                    f"[DAY10 CHECK] forecast_vs_actual.items: "
+                    f"dashboard={len(fva['items'])} forecastable_catalog={len(eligible_codes)} "
+                    f"open_req_items_remaining={len(open_req_codes)} OK"
+                )
+
+                # g) Map properties vs SQL + district filter
+                geo_camps = {
+                    int(f["properties"]["camp_id"]): f["properties"]
+                    for f in b_final["map_geojson"]["features"]
+                    if f["properties"]["kind"] == "camp"
+                }
+                geo_hubs = [
+                    f for f in b_final["map_geojson"]["features"] if f["properties"]["kind"] == "hub"
+                ]
+                self.assertEqual(set(geo_camps.keys()), set(sql_final["map_camps"].keys()))
+                self.assertEqual(len(geo_hubs), sql_final["active_hubs"])
+                for cid, exp in sql_final["map_camps"].items():
+                    got = geo_camps[cid]
+                    for fld in ("name", "district", "occupancy", "capacity", "saw_score", "assigned_hub_name", "emergency"):
+                        self.assertEqual(got.get(fld), exp[fld], f"camp {cid}.{fld} mismatch")
+                print(
+                    f"[DAY10 CHECK] map_final: camps={len(geo_camps)}/{len(sql_final['map_camps'])}, "
+                    f"hubs={len(geo_hubs)}/{sql_final['active_hubs']} OK"
+                )
+
+                r_dist = client.get("/dashboard?format=json&district=Thiruvananthapuram")
+                self.assertEqual(r_dist.status_code, 200)
+                b_dist = r_dist.json()
+                sql_dist = self._sql_truth(cur, disaster_id, district_name="Thiruvananthapuram")
+                self.assertEqual(b_dist["kpis"]["open_camps"], sql_dist["open_camps"])
+                self.assertEqual(b_dist["kpis"]["active_hubs"], sql_dist["active_hubs"])
+                print(
+                    f"[DAY10 CHECK] district_filter(Thiruvananthapuram): "
+                    f"camps={b_dist['kpis']['open_camps']}/{sql_dist['open_camps']}, "
+                    f"hubs={b_dist['kpis']['active_hubs']}/{sql_dist['active_hubs']} OK"
+                )
+        finally:
+            conn.rollback()
+            conn.close()
+
+
+class TestDay10MultiCampLoadPerformance(unittest.TestCase):
+    """Step 3: 1,000 open camps rolled-back dashboard HTML & JSON latency benchmark."""
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.app = FastAPI()
+        self.app.include_router(dashboard_router.router)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+
+    def test_1000_open_camps_dashboard_html_and_json_render_speed(self):
+        import statistics
+
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "SELECT hub_id FROM disaster_hubs WHERE disaster_id = %s AND status = 'active' ORDER BY hub_id ASC LIMIT 1;",
+                    (disaster_id,),
+                )
+                hub_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE dc.camp_id IS NULL
+                      AND c.latitude IS NOT NULL
+                      AND c.longitude IS NOT NULL
+                    ORDER BY c.camp_id ASC
+                    LIMIT 1000;
+                    """,
+                    (disaster_id,),
+                )
+                candidate_ids = [int(r[0]) for r in cur.fetchall()]
+                self.assertEqual(len(candidate_ids), 1000)
+
+                for idx, cid in enumerate(candidate_ids):
+                    occ = 50 + (idx % 200)
+                    dmg = 1 + (idx % 4)
+                    cur.execute(
+                        """
+                        INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level)
+                        VALUES (%s, %s, 'open', %s, %s);
+                        """,
+                        (disaster_id, cid, occ, dmg),
+                    )
+                    if idx < 200:
+                        cur.execute(
+                            """
+                            INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id)
+                            VALUES (%s, %s, %s);
+                            """,
+                            (disaster_id, cid, hub_id),
+                        )
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                client = TestClient(self.app)
+
+                # JSON: first + 5 warm
+                t0 = time.perf_counter()
+                r0 = client.get("/dashboard?format=json")
+                json_first_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(r0.status_code, 200)
+                self.assertGreaterEqual(r0.json()["kpis"]["open_camps"], 1000)
+
+                json_warm = []
+                for _ in range(5):
+                    tw = time.perf_counter()
+                    rw = client.get("/dashboard?format=json")
+                    json_warm.append((time.perf_counter() - tw) * 1000.0)
+                    self.assertEqual(rw.status_code, 200)
+                json_warm_median = statistics.median(json_warm)
+
+                # HTML: first + 5 warm
+                t1 = time.perf_counter()
+                h0 = client.get("/dashboard", headers={"Accept": "text/html"})
+                html_first_ms = (time.perf_counter() - t1) * 1000.0
+                self.assertEqual(h0.status_code, 200)
+
+                html_warm = []
+                for _ in range(5):
+                    th = time.perf_counter()
+                    hw = client.get("/dashboard", headers={"Accept": "text/html"})
+                    html_warm.append((time.perf_counter() - th) * 1000.0)
+                    self.assertEqual(hw.status_code, 200)
+                html_warm_median = statistics.median(html_warm)
+
+                print(
+                    f"[BENCHMARK] 1000+ open camps /dashboard JSON: first={json_first_ms:.2f} ms, "
+                    f"warm_median={json_warm_median:.2f} ms (warm={ [round(x, 2) for x in json_warm] })"
+                )
+                print(
+                    f"[BENCHMARK] 1000+ open camps /dashboard HTML: first={html_first_ms:.2f} ms, "
+                    f"warm_median={html_warm_median:.2f} ms (warm={ [round(x, 2) for x in html_warm] })"
+                )
+
+                limit_ms = _bench_limit(1000.0, 5000.0)
+                self.assertLess(
+                    json_warm_median,
+                    limit_ms,
+                    f"1000-camp JSON warm median {json_warm_median:.2f} ms (>= {limit_ms:.1f} ms)",
+                )
+                self.assertLess(
+                    html_warm_median,
+                    limit_ms,
+                    f"1000-camp HTML warm median {html_warm_median:.2f} ms (>= {limit_ms:.1f} ms)",
+                )
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
