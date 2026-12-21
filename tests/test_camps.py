@@ -285,6 +285,64 @@ class TestCampUpdates(unittest.TestCase):
         self.assertTrue(mock_conn.commit.called)
 
     @patch("routers.camps_router.get_conn")
+    def test_close_camp_locks_stock_in_sorted_order_and_skips_movement_when_no_stock_change(self, mock_get_conn):
+        """close_camp locks stock in sorted (hub_id, item_id) order, upserts stock, and skips movement if allocation already changed."""
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+        # Simulate unsorted fetch order (hub 2, item 10) then (hub 1, item 5)
+        mock_cur.fetchall.return_value = [
+            {"allocation_id": 8, "hub_id": 2, "item_id": 10, "qty": 15, "request_item_id": None},
+            {"allocation_id": 7, "hub_id": 1, "item_id": 5, "qty": 20, "request_item_id": None},
+        ]
+        # fetchone sequence:
+        # 1) disaster_camps FOR UPDATE
+        # 2) stock FOR UPDATE lock (1, 5) -> None (missing stock row)
+        # 3) stock FOR UPDATE lock (2, 10) -> {"qty_available": 50}
+        # 4) UPDATE allocations (id=8) RETURNING -> {"allocation_id": 8}
+        # 5) INSERT INTO stock ... ON CONFLICT RETURNING -> {"qty_available": 65}
+        # 6) UPDATE allocations (id=7) RETURNING -> None (already cancelled concurrently; skip stock & movement)
+        mock_cur.fetchone.side_effect = [
+            {"camp_id": 1, "status": "open"},
+            None,
+            {"qty_available": 50},
+            {"allocation_id": 8},
+            {"qty_available": 65},
+            None,
+        ]
+
+        admin_user = {"role": "admin", "user_id": 1, "disaster_id": 1}
+        dummy_req = MagicMock()
+        dummy_req.headers = {"accept": "application/json"}
+        res = asyncio.run(close_camp_for_disaster(camp_id=1, request=dummy_req, user=admin_user))
+        self.assertEqual(res.status_code, 200)
+
+        calls = [(c[0][0], c[0][1] if len(c[0]) > 1 else ()) for c in mock_cur.execute.call_args_list]
+        planned_q = next(q for q, _ in calls if "FROM allocations a" in q)
+        self.assertIn("ORDER BY a.hub_id ASC, a.item_id ASC, a.allocation_id ASC", planned_q)
+
+        lock_idx_pairs = [
+            (idx, params)
+            for idx, (q, params) in enumerate(calls)
+            if "FROM stock" in q and "FOR UPDATE" in q
+        ]
+        self.assertEqual([p for _, p in lock_idx_pairs], [(1, 5), (2, 10)])
+        first_alloc_update_idx = next(idx for idx, (q, _) in enumerate(calls) if "UPDATE allocations" in q)
+        self.assertTrue(all(idx < first_alloc_update_idx for idx, _ in lock_idx_pairs))
+
+        stock_upserts = [(q, p) for q, p in calls if "INSERT INTO stock (" in q]
+        self.assertEqual(len(stock_upserts), 1)
+        self.assertIn("ON CONFLICT (hub_id, item_id)", stock_upserts[0][0])
+        self.assertEqual(stock_upserts[0][1], (2, 10, 15))
+
+        mv_inserts = [p for q, p in calls if "INSERT INTO stock_movements" in q]
+        self.assertEqual(len(mv_inserts), 1)
+        self.assertEqual(mv_inserts[0], (2, 10, 15, 8, 1))
+        self.assertTrue(mock_conn.commit.called)
+
+    @patch("routers.camps_router.get_conn")
     def test_officer_confirms_direct_camp_donation(self, mock_get_conn):
         """Camp officer confirms receipt of pledged direct-to-camp donation atomically."""
         mock_conn = MagicMock()
@@ -1725,6 +1783,123 @@ class TestCampClosePostgres(unittest.TestCase):
                     ([don_camp_pledged, don_camp_received, don_hub_pledged],),
                 )
                 self.assertEqual(int(cur.fetchone()[0]), 3)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_close_camp_upserts_missing_stock_row_and_logs_movement_postgres(self):
+        """Live savepoint-rolled-back PostgreSQL check: close_camp upserts stock when the stock row is absent."""
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for live missing-stock close test")
+                district_id = int(dist_row[0])
+
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 1;")
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active items seeded for live missing-stock close test")
+                item_id = int(item_row[0])
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Missing Stock Disaster {uuid.uuid4().hex[:8]}",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Close Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (f"cls_stock_{uuid.uuid4().hex[:8]}", district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                    (f"Close Office {uuid.uuid4().hex[:8]}", district_id),
+                )
+                office_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, office_id),
+                )
+                hub_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Missing Stock Close Camp', %s, 9.5000, 76.3400, 150) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 80);",
+                    (disaster_id, camp_id),
+                )
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'fulfilled') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 25, 25, 'approved') RETURNING request_item_id;",
+                    (req_id, item_id),
+                )
+                ri_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO allocation_runs (disaster_id, run_by, note) VALUES (%s, %s, 'missing stock close test') RETURNING run_id;",
+                    (disaster_id, admin_uid),
+                )
+                run_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status) VALUES (%s, %s, %s, %s, %s, 25, 'planned') RETURNING allocation_id;",
+                    (run_id, camp_id, hub_id, item_id, ri_id),
+                )
+                alloc_id = int(cur.fetchone()[0])
+
+                # Confirm stock row does not exist before closing
+                cur.execute("SELECT COUNT(*) FROM stock WHERE hub_id = %s AND item_id = %s;", (hub_id, item_id))
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": "cls_stock", "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                resp = client.post(f"/camps/{camp_id}/close", headers={"Accept": "application/json"})
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["refunded_allocations"], 1)
+
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT qty_available FROM stock WHERE hub_id = %s AND item_id = %s;", (hub_id, item_id))
+                row = cur.fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(int(row[0]), 25)
+
+                cur.execute(
+                    "SELECT change_qty, reason FROM stock_movements WHERE allocation_id = %s;",
+                    (alloc_id,),
+                )
+                mv = cur.fetchone()
+                self.assertEqual((int(mv[0]), mv[1]), (25, "allocation_cancel_refund"))
+
+                cur.execute("SELECT status FROM allocations WHERE allocation_id = %s;", (alloc_id,))
+                self.assertEqual(cur.fetchone()[0], "cancelled")
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (ri_id,))
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+                cur.execute("SELECT status FROM requests WHERE request_id = %s;", (req_id,))
+                self.assertEqual(cur.fetchone()[0], "cancelled")
         finally:
             real_conn.rollback()
             real_conn.close()
