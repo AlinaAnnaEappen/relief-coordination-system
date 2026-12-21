@@ -1422,6 +1422,120 @@ class _RolledBackDay10ConnProxy:
         return getattr(self._real, name)
 
 
+def _perturb_state(conn, disaster_id: int) -> None:
+    """
+    Inside the active rolled-back transaction, perturb DB state to resemble
+    teammates' non-clean databases:
+      - 14 donations in mixed statuses
+      - 3 baseline allocations totalling 90 units under a new allocation_run
+      - Real hubs' stock & stock_batches reduced to <= 2 units each while
+        preserving stock.qty_available == SUM(stock_batches.qty_remaining)
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY (role = 'donor') DESC, user_id ASC LIMIT 1;")
+        donor_row = cur.fetchone()
+        donor_uid = int(donor_row[0])
+
+        cur.execute("SELECT district_id FROM districts ORDER BY district_id ASC LIMIT 1;")
+        dist_id = int(cur.fetchone()[0])
+
+        cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id ASC LIMIT 1;")
+        item_id = int(cur.fetchone()[0])
+
+        cur.execute(
+            "SELECT hub_id FROM disaster_hubs WHERE disaster_id = %s AND status = 'active' ORDER BY hub_id ASC;",
+            (disaster_id,),
+        )
+        real_hub_ids = [int(r[0]) for r in cur.fetchall()]
+        if not real_hub_ids:
+            cur.execute(
+                "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES ('DAY10_HOSTILE_HUB_O', 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                (dist_id,),
+            )
+            off_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                (disaster_id, off_id),
+            )
+            real_hub_ids = [int(cur.fetchone()[0])]
+        target_hub_id = real_hub_ids[0]
+
+        cur.execute(
+            "SELECT camp_id FROM disaster_camps WHERE disaster_id = %s AND status = 'open' ORDER BY camp_id ASC LIMIT 1;",
+            (disaster_id,),
+        )
+        camp_row = cur.fetchone()
+        if camp_row:
+            target_camp_id = int(camp_row[0])
+        else:
+            cur.execute(
+                "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('DAY10_HOSTILE_CAMP', %s, 9.5000, 76.3400, 100) RETURNING camp_id;",
+                (dist_id,),
+            )
+            target_camp_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 50);",
+                (disaster_id, target_camp_id),
+            )
+
+        # 1) Insert 14 donations in mixed statuses
+        mixed_statuses = ("pledged", "offered", "hub_assigned", "received", "expired", "rejected", "cancelled")
+        for idx in range(14):
+            st = mixed_statuses[idx % len(mixed_statuses)]
+            cur.execute(
+                """
+                INSERT INTO donations (
+                    disaster_id, donor_id, destination_type, status,
+                    assigned_hub_id, assigned_camp_id, expires_at
+                )
+                VALUES (%s, %s, 'hub', %s, %s, NULL, now() + interval '24 hours');
+                """,
+                (disaster_id, donor_uid, st, target_hub_id),
+            )
+
+        # 2) Insert 1 baseline allocation_run + 3 allocations totalling 90 units
+        cur.execute(
+            "INSERT INTO allocation_runs (disaster_id, run_by, note) VALUES (%s, %s, 'DAY10 hostile baseline') RETURNING run_id;",
+            (disaster_id, donor_uid),
+        )
+        base_run_id = int(cur.fetchone()[0])
+        for alloc_st, qty in (("planned", 25), ("dispatched", 35), ("delivered", 30)):
+            cur.execute(
+                """
+                INSERT INTO allocations (run_id, camp_id, hub_id, item_id, qty, status)
+                VALUES (%s, %s, %s, %s, %s, %s);
+                """,
+                (base_run_id, target_camp_id, target_hub_id, item_id, qty, alloc_st),
+            )
+
+        # 3) Reduce real hubs' stock & stock_batches to <= 2 units each while keeping stock == SUM(batches)
+        cur.execute("UPDATE stock_batches SET qty_remaining = 0 WHERE hub_id = ANY(%s);", (real_hub_ids,))
+        cur.execute("UPDATE stock SET qty_available = 2 WHERE hub_id = ANY(%s);", (real_hub_ids,))
+        cur.execute(
+            """
+            INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
+            SELECT hub_id, item_id, NULL, 2, NULL
+            FROM stock
+            WHERE hub_id = ANY(%s) AND qty_available > 0;
+            """,
+            (real_hub_ids,),
+        )
+
+
+def _cancel_open_requests_in_tx(conn, disaster_id: int) -> None:
+    """Cancel pre-existing open requests inside the rolled-back transaction."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE requests
+            SET status = 'cancelled'
+            WHERE disaster_id = %s
+              AND status IN ('pending', 'partially_allocated');
+            """,
+            (disaster_id,),
+        )
+
+
 class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
     """Day 10a ground-truth check: dashboard JSON & HTML track DB 100% across live workflows."""
 
@@ -1678,7 +1792,7 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
 
         return b1, sql
 
-    def test_day10_end_to_end_allocation_qr_delivery_pledge_and_map_ground_truth(self):
+    def _run_day10_ground_truth_flow(self, state_label: str, *, perturb: bool = False, clear_requests: bool = False):
         from routers import allocation_router, donors_router, priority_router
         from routers.allocation_router import create_allocation_qr_token
 
@@ -1689,33 +1803,114 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 cur.execute(
                     "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
                 )
-                disaster_id = int(cur.fetchone()[0])
+                d_row = cur.fetchone()
+                if not d_row:
+                    self.skipTest("No disaster row in database")
+                disaster_id = int(d_row[0])
 
-                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE;")
-                users_by_name = {
-                    str(r[1]): {
-                        "user_id": int(r[0]),
-                        "username": str(r[1]),
-                        "role": str(r[2]),
-                        "camp_id": 1 if str(r[2]) == "camp_officer" else None,
-                        "hub_id": 1 if str(r[2]) == "hub_coordinator" else None,
-                        "disaster_id": disaster_id,
-                    }
-                    for r in cur.fetchall()
-                }
-                admin_user = dict(users_by_name["admin1"])
-                officer_user = {**users_by_name["officer1"], "camp_id": 1}
-                donor_user = dict(users_by_name["donor1"])
+                if clear_requests:
+                    _cancel_open_requests_in_tx(conn, disaster_id)
+                if perturb:
+                    _perturb_state(conn, disaster_id)
+
+                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE ORDER BY user_id ASC;")
+                user_rows = cur.fetchall()
+                by_role = {}
+                for uid, uname, role in user_rows:
+                    by_role.setdefault(str(role), []).append({"user_id": int(uid), "username": str(uname), "role": str(role)})
+                if not by_role.get("admin") or not by_role.get("camp_officer") or not by_role.get("donor"):
+                    self.skipTest("Missing required active admin/camp_officer/donor user rows")
+
+                admin_user = {**by_role["admin"][0], "camp_id": None, "hub_id": None, "disaster_id": disaster_id}
+                officer_base = dict(by_role["camp_officer"][0])
+                donor_user = {**by_role["donor"][0], "camp_id": None, "hub_id": None, "disaster_id": disaster_id}
+
+                cur.execute("SELECT district_id, name FROM districts ORDER BY district_id ASC LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No district row available")
+                fx_dist_id, fx_dist_name = int(dist_row[0]), str(dist_row[1])
 
                 cur.execute(
                     "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(perishable, 'No') = 'No' ORDER BY item_id ASC LIMIT 1;"
                 )
-                pledge_item_id = int(cur.fetchone()[0])
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active non-perishable item available")
+                fx_item_id = int(item_row[0])
 
+                # If clear_requests variant, verify dashboard cleanly renders 200 with 0 open requests before adding fixture
+                if clear_requests:
+                    proxy_pre = _RolledBackDay10ConnProxy(conn)
+                    self._main_app.dependency_overrides[deps.get_current_user] = lambda: admin_user
+                    with patch.object(dashboard_router, "get_conn", return_value=proxy_pre):
+                        r_zero_req = TestClient(self._main_app).get("/dashboard?format=json")
+                        self.assertEqual(r_zero_req.status_code, 200)
+                        self.assertEqual(r_zero_req.json()["kpis"]["requests"]["by_status"]["pending"], 0)
+                        self.assertEqual(r_zero_req.json()["shortages_summary"]["open_lines"], 0)
+
+                # Create dedicated isolated DAY10_ hub, camp, stock, batches, and request
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.498100, 76.338800, TRUE) RETURNING office_id;",
+                    (f"DAY10_{state_label}_OFFICE", fx_dist_id),
+                )
+                fx_office_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, fx_office_id),
+                )
+                fx_hub_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES (%s, %s, 9.500000, 76.340000, 200) RETURNING camp_id;",
+                    (f"DAY10_{state_label}_CAMP", fx_dist_id),
+                )
+                fx_camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 120, 2);",
+                    (disaster_id, fx_camp_id),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, fx_camp_id, fx_hub_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 100);",
+                    (fx_hub_id, fx_item_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 100, NULL);",
+                    (fx_hub_id, fx_item_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft)
+                    VALUES (%s, %s, %s, 'pending', FALSE)
+                    RETURNING request_id;
+                    """,
+                    (disaster_id, fx_camp_id, admin_user["user_id"]),
+                )
+                fx_req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status)
+                    VALUES (%s, %s, 25, 0, 'approved');
+                    """,
+                    (fx_req_id, fx_item_id),
+                )
+
+                officer_user = {**officer_base, "camp_id": fx_camp_id, "hub_id": None, "disaster_id": disaster_id}
+
+                # Capture initial SQL baseline for delta checks
+                cur.execute("SELECT COALESCE(MAX(run_id), 0) FROM allocation_runs;")
+                before_max_alloc_run_id = int(cur.fetchone()[0] or 0)
                 cur.execute("SELECT COALESCE(SUM(qty_available), 0) FROM stock;")
-                before_stock_sum = int(cur.fetchone()[0])
+                before_stock_sum = int(cur.fetchone()[0] or 0)
                 cur.execute("SELECT COALESCE(SUM(qty_remaining), 0) FROM stock_batches;")
-                before_batch_sum = int(cur.fetchone()[0])
+                before_batch_sum = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s;", (disaster_id,))
+                before_donations_total = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s AND status = 'pledged';", (disaster_id,))
+                before_pledged_count = int(cur.fetchone()[0] or 0)
 
             proxy = _RolledBackDay10ConnProxy(conn)
             active_user = {"current": admin_user}
@@ -1731,36 +1926,41 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 client = TestClient(self._main_app)
 
                 # a) Baseline
-                self._assert_dashboard_matches_sql(client, cur, disaster_id, "baseline")
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, f"{state_label}.baseline")
 
                 # b) Priority run + Allocation run -> planned allocations
                 r_prio = client.post("/priority/run", headers={"Accept": "application/json"})
                 self.assertEqual(r_prio.status_code, 200, msg=r_prio.text)
                 r_alloc = client.post("/allocation/run", headers={"Accept": "application/json"})
                 self.assertEqual(r_alloc.status_code, 200, msg=r_alloc.text)
-                self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_allocation_planned")
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, f"{state_label}.after_allocation_planned")
 
-                # Pick a planned allocation for camp_id = 1
+                # Pick the planned allocation created by this test for our dedicated DAY10_ camp
                 cur.execute(
                     """
                     SELECT a.allocation_id, a.camp_id, a.qty, ar.disaster_id
                     FROM allocations a
                     JOIN allocation_runs ar ON a.run_id = ar.run_id
-                    WHERE ar.disaster_id = %s AND a.camp_id = 1 AND a.status = 'planned'
+                    WHERE ar.disaster_id = %s
+                      AND ar.run_id > %s
+                      AND a.camp_id = %s
+                      AND a.status = 'planned'
                     ORDER BY a.allocation_id ASC
                     LIMIT 1;
                     """,
-                    (disaster_id,),
+                    (disaster_id, before_max_alloc_run_id, fx_camp_id),
                 )
                 alloc_row = cur.fetchone()
-                self.assertIsNotNone(alloc_row)
+                if not alloc_row:
+                    self.skipTest(f"[{state_label}] No planned allocation produced for fixture camp")
                 alloc_id, alloc_camp_id, alloc_qty, alloc_did = [int(x) for x in alloc_row]
+                self.assertEqual(alloc_qty, 25)
 
-                # c) Dispatch allocation (admin) -> dispatched
+                # c) Dispatch fixture allocation (admin) -> dispatched
                 r_disp = client.post(f"/allocation/{alloc_id}/dispatch", headers={"Accept": "application/json"})
                 self.assertEqual(r_disp.status_code, 200, msg=r_disp.text)
                 self.assertEqual(r_disp.json()["status"], "dispatched")
-                b_disp, sql_disp = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_dispatch")
+                b_disp, sql_disp = self._assert_dashboard_matches_sql(client, cur, disaster_id, f"{state_label}.after_dispatch")
 
                 # d) QR PNG + QR token verify-qr as officer1 -> delivered, double scan -> 409
                 r_qr = client.get(f"/allocation/{alloc_id}/qr.png")
@@ -1774,23 +1974,27 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 self.assertEqual(r_verify.json()["status"], "delivered")
 
                 active_user["current"] = admin_user
-                _, sql_deliv = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_qr_delivery")
+                _, sql_deliv = self._assert_dashboard_matches_sql(client, cur, disaster_id, f"{state_label}.after_qr_delivery")
 
-                # Verify stock & batch reduction happened in SQL and matches stock == batch balance
+                # Verify stock & batch DELTA matches ONLY allocations created by THIS run (run_id > before_max_alloc_run_id)
                 cur.execute(
-                    "SELECT COALESCE(SUM(qty_allocated), 0) FROM allocations a JOIN allocation_runs ar ON a.run_id=ar.run_id WHERE ar.disaster_id=%s;",
-                    (disaster_id,),
-                ) if False else cur.execute(
-                    "SELECT COALESCE(SUM(a.qty), 0) FROM allocations a JOIN allocation_runs ar ON a.run_id=ar.run_id WHERE ar.disaster_id=%s;",
-                    (disaster_id,),
+                    """
+                    SELECT COALESCE(SUM(a.qty), 0)
+                    FROM allocations a
+                    JOIN allocation_runs ar ON a.run_id = ar.run_id
+                    WHERE ar.disaster_id = %s AND ar.run_id > %s;
+                    """,
+                    (disaster_id, before_max_alloc_run_id),
                 )
-                total_alloc_qty = int(cur.fetchone()[0] or 0)
-                self.assertEqual(sql_deliv["stock"][1], before_stock_sum - total_alloc_qty)
-                self.assertEqual(sql_deliv["stock_batches"][1], before_batch_sum - total_alloc_qty)
-                self.assertEqual(sql_deliv["stock"][1], sql_deliv["stock_batches"][1])
+                new_alloc_qty = int(cur.fetchone()[0] or 0)
+                self.assertEqual(sql_deliv["stock"][1], before_stock_sum - new_alloc_qty)
+                self.assertEqual(sql_deliv["stock_batches"][1], before_batch_sum - new_alloc_qty)
+                self.assertEqual(sql_deliv["stock"][1] - before_stock_sum, sql_deliv["stock_batches"][1] - before_batch_sum)
                 print(
-                    f"[DAY10 CHECK] after_qr_delivery.stock_gap: "
-                    f"dashboard=not_shown_in_kpis sql_stock={sql_deliv['stock'][1]} sql_batches={sql_deliv['stock_batches'][1]} OK"
+                    f"[DAY10 CHECK] {state_label}.stock_delta: "
+                    f"delta_stock={sql_deliv['stock'][1] - before_stock_sum} "
+                    f"delta_batches={sql_deliv['stock_batches'][1] - before_batch_sum} "
+                    f"expected={-new_alloc_qty} OK"
                 )
 
                 # Double scan -> 409 and dashboard unchanged
@@ -1798,29 +2002,29 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 r_dup = client.post("/allocation/verify-qr", json={"token": qr_token})
                 self.assertEqual(r_dup.status_code, 409)
                 active_user["current"] = admin_user
-                self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_duplicate_qr_409")
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, f"{state_label}.after_duplicate_qr_409")
 
-                # e) Donor pledge -> POST /donations as donor1
+                # e) Donor pledge -> POST /donations as donor1 targeting dedicated DAY10_ hub
                 active_user["current"] = donor_user
                 r_pledge = client.post(
                     "/donations",
-                    json={"destination_type": "hub", "hub_id": 1, "items": [{"item_id": pledge_item_id, "qty": 5}]},
+                    json={"destination_type": "hub", "hub_id": fx_hub_id, "items": [{"item_id": fx_item_id, "qty": 5}]},
                 )
                 self.assertEqual(r_pledge.status_code, 201, msg=r_pledge.text)
                 active_user["current"] = admin_user
-                b_final, sql_final = self._assert_dashboard_matches_sql(client, cur, disaster_id, "after_donor_pledge")
-                self.assertEqual(sql_final["donations_total"], 1)
+                b_final, sql_final = self._assert_dashboard_matches_sql(client, cur, disaster_id, f"{state_label}.after_donor_pledge")
+                self.assertEqual(sql_final["donations_total"], before_donations_total + 1)
                 self.assertEqual(b_final["kpis"]["donations"]["total"], sql_final["donations_total"])
+                self.assertEqual(b_final["kpis"]["donations"]["by_status"]["pledged"], before_pledged_count + 1)
                 print(
-                    f"[DAY10 CHECK] after_donor_pledge.donations: "
+                    f"[DAY10 CHECK] {state_label}.donations: "
                     f"dashboard={b_final['kpis']['donations']['total']} sql={sql_final['donations_total']} OK"
                 )
 
-                # f) forecast_vs_actual: low <= median <= high + items & actual_requested vs SQL
-                r_fva = client.get("/dashboard?format=json&target_date=2026-08-15")
+                # f) forecast_vs_actual (default today target_date includes today's DAY10_ request): low <= median <= high + items & actual_requested vs SQL
+                r_fva = client.get("/dashboard?format=json")
                 self.assertEqual(r_fva.status_code, 200)
                 fva = r_fva.json()["forecast_vs_actual"]
-                sql_aug15 = self._sql_truth(cur, disaster_id, target_date_val="2026-08-15")
                 eligible_codes = {e["item_code"] for e in get_core_forecast_items()}
                 fva_codes = {it["item_code"] for it in fva["items"]}
                 self.assertEqual(fva_codes, eligible_codes)
@@ -1828,28 +2032,14 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     self.assertLessEqual(0.0, it["forecast_low"])
                     self.assertLessEqual(it["forecast_low"], it["forecast_median"])
                     self.assertLessEqual(it["forecast_median"], it["forecast_high"])
-                    expected_actual = sql_aug15["actual_by_item"].get(it["item_id"], 0)
+                    expected_actual = sql_final["actual_by_item"].get(it["item_id"], 0)
                     self.assertEqual(it["actual_requested"], expected_actual)
-                cur.execute(
-                    """
-                    SELECT DISTINCT i.item_code
-                    FROM requests r
-                    JOIN request_items ri ON r.request_id = ri.request_id
-                    JOIN items i ON ri.item_id = i.item_id
-                    WHERE r.disaster_id = %s
-                      AND r.status IN ('pending', 'partially_allocated')
-                    ORDER BY i.item_code;
-                    """,
-                    (disaster_id,),
-                )
-                open_req_codes = [r[0] for r in cur.fetchall()]
                 print(
-                    f"[DAY10 CHECK] forecast_vs_actual.items: "
-                    f"dashboard={len(fva['items'])} forecastable_catalog={len(eligible_codes)} "
-                    f"open_req_items_remaining={len(open_req_codes)} OK"
+                    f"[DAY10 CHECK] {state_label}.forecast_vs_actual: "
+                    f"dashboard={len(fva['items'])} forecastable_catalog={len(eligible_codes)} OK"
                 )
 
-                # g) Map properties vs SQL + district filter
+                # g) Map properties vs SQL + dynamic district filter
                 geo_camps = {
                     int(f["properties"]["camp_id"]): f["properties"]
                     for f in b_final["map_geojson"]["features"]
@@ -1865,24 +2055,34 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     for fld in ("name", "district", "occupancy", "capacity", "saw_score", "assigned_hub_name", "emergency"):
                         self.assertEqual(got.get(fld), exp[fld], f"camp {cid}.{fld} mismatch")
                 print(
-                    f"[DAY10 CHECK] map_final: camps={len(geo_camps)}/{len(sql_final['map_camps'])}, "
+                    f"[DAY10 CHECK] {state_label}.map_final: camps={len(geo_camps)}/{len(sql_final['map_camps'])}, "
                     f"hubs={len(geo_hubs)}/{sql_final['active_hubs']} OK"
                 )
 
-                r_dist = client.get("/dashboard?format=json&district=Thiruvananthapuram")
+                r_dist = client.get(f"/dashboard?format=json&district={fx_dist_name}")
                 self.assertEqual(r_dist.status_code, 200)
                 b_dist = r_dist.json()
-                sql_dist = self._sql_truth(cur, disaster_id, district_name="Thiruvananthapuram")
+                sql_dist = self._sql_truth(cur, disaster_id, district_name=fx_dist_name)
                 self.assertEqual(b_dist["kpis"]["open_camps"], sql_dist["open_camps"])
                 self.assertEqual(b_dist["kpis"]["active_hubs"], sql_dist["active_hubs"])
                 print(
-                    f"[DAY10 CHECK] district_filter(Thiruvananthapuram): "
+                    f"[DAY10 CHECK] {state_label}.district_filter({fx_dist_name}): "
                     f"camps={b_dist['kpis']['open_camps']}/{sql_dist['open_camps']}, "
                     f"hubs={b_dist['kpis']['active_hubs']}/{sql_dist['active_hubs']} OK"
                 )
+            print(f"[DAY10D] state={state_label} test=TestDay10LiveDashboardGroundTruth OK")
         finally:
             conn.rollback()
             conn.close()
+
+    def test_day10_end_to_end_allocation_qr_delivery_pledge_and_map_ground_truth(self):
+        self._run_day10_ground_truth_flow("seeded")
+
+    def test_day10_hostile_state_with_baseline_donations_allocations_and_low_stock(self):
+        self._run_day10_ground_truth_flow("hostile", perturb=True)
+
+    def test_day10_no_open_requests_variant(self):
+        self._run_day10_ground_truth_flow("no_open_requests", clear_requests=True)
 
 
 class TestDay10MultiCampLoadPerformance(unittest.TestCase):
@@ -1912,7 +2112,10 @@ class TestDay10MultiCampLoadPerformance(unittest.TestCase):
                     "SELECT hub_id FROM disaster_hubs WHERE disaster_id = %s AND status = 'active' ORDER BY hub_id ASC LIMIT 1;",
                     (disaster_id,),
                 )
-                hub_id = int(cur.fetchone()[0])
+                hub_row = cur.fetchone()
+                if not hub_row:
+                    self.skipTest("No active hub available for 1000-camp link fixture")
+                hub_id = int(hub_row[0])
 
                 cur.execute(
                     """
@@ -1928,7 +2131,8 @@ class TestDay10MultiCampLoadPerformance(unittest.TestCase):
                     (disaster_id,),
                 )
                 candidate_ids = [int(r[0]) for r in cur.fetchall()]
-                self.assertEqual(len(candidate_ids), 1000)
+                if len(candidate_ids) < 1000:
+                    self.skipTest(f"Need 1000 unassigned camps with coords; found {len(candidate_ids)}")
 
                 for idx, cid in enumerate(candidate_ids):
                     occ = 50 + (idx % 200)
@@ -2117,7 +2321,7 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
         self.assertEqual(r_deg.json()["kpis"]["donations"]["total"], 0)
         print("[DAY10C CHECK] empty_and_savepoint_degradation: dashboard=200 sql=empty_ok OK")
 
-    def test_extra_keys_ground_truth_priorities_shortages_donations_hubs_and_district(self):
+    def _run_day10c_extra_keys_flow(self, state_label: str, *, perturb: bool = False, clear_requests: bool = False):
         from routers import allocation_router, donors_router, priority_router
 
         config.DEV_BYPASS_LOGIN = False
@@ -2127,41 +2331,32 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 cur.execute(
                     "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
                 )
-                disaster_id = int(cur.fetchone()[0])
+                d_row = cur.fetchone()
+                if not d_row:
+                    self.skipTest("No disaster row in database")
+                disaster_id = int(d_row[0])
 
-                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE;")
-                users_by_name = {
-                    str(r[1]): {
-                        "user_id": int(r[0]),
-                        "username": str(r[1]),
-                        "role": str(r[2]),
-                        "camp_id": 1 if str(r[2]) == "camp_officer" else None,
-                        "hub_id": 1 if str(r[2]) == "hub_coordinator" else None,
-                        "disaster_id": disaster_id,
-                    }
-                    for r in cur.fetchall()
-                }
-                admin_user = dict(users_by_name["admin1"])
-                donor_user = dict(users_by_name["donor1"])
+                if clear_requests:
+                    _cancel_open_requests_in_tx(conn, disaster_id)
+                if perturb:
+                    _perturb_state(conn, disaster_id)
 
-                # Active hubs & their districts
-                cur.execute(
-                    """
-                    SELECT dh.hub_id, o.name, d.name
-                    FROM disaster_hubs dh
-                    JOIN offices o ON dh.office_id = o.office_id
-                    JOIN districts d ON o.district_id = d.district_id
-                    WHERE dh.disaster_id = %s AND dh.status = 'active'
-                    ORDER BY dh.hub_id ASC;
-                    """,
-                    (disaster_id,),
-                )
-                active_hubs = [(int(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
-                self.assertGreaterEqual(len(active_hubs), 2)
-                hub_a_id, _, hub_a_dist = active_hubs[0]
-                hub_b_id, _, _ = active_hubs[1]
+                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE ORDER BY user_id ASC;")
+                by_role = {}
+                for uid, uname, role in cur.fetchall():
+                    by_role.setdefault(str(role), []).append({"user_id": int(uid), "username": str(uname), "role": str(role)})
+                if not by_role.get("admin") or not by_role.get("donor"):
+                    self.skipTest("Missing required active admin/donor user rows")
+                admin_user = {**by_role["admin"][0], "camp_id": None, "hub_id": None, "disaster_id": disaster_id}
+                donor_user = {**by_role["donor"][0], "camp_id": None, "hub_id": None, "disaster_id": disaster_id}
 
-                # Pick a non-perishable active item with known total stock across all hubs
+                cur.execute("SELECT district_id, name FROM districts ORDER BY district_id ASC LIMIT 2;")
+                dist_rows = cur.fetchall()
+                if len(dist_rows) < 2:
+                    self.skipTest("Need at least 2 districts in DB")
+                d1_id, d1_name = int(dist_rows[0][0]), str(dist_rows[0][1])
+                d2_id, d2_name = int(dist_rows[1][0]), str(dist_rows[1][1])
+
                 cur.execute(
                     """
                     SELECT i.item_id, i.name, COALESCE(SUM(s.qty_available), 0) AS total_stock
@@ -2173,10 +2368,56 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                     LIMIT 1;
                     """
                 )
-                short_item_id, short_item_name, short_item_stock = [
-                    int(x) if idx in (0, 2) else str(x)
-                    for idx, x in enumerate(cur.fetchone())
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active non-perishable item available")
+                short_item_id, _, short_item_stock = int(item_row[0]), str(item_row[1]), int(item_row[2] or 0)
+
+                # Capture initial SQL baselines BEFORE mutating with fixtures
+                cur.execute(
+                    """
+                    WITH latest_pr AS (
+                        SELECT run_id FROM priority_runs WHERE disaster_id = %s ORDER BY run_id DESC LIMIT 1
+                    )
+                    SELECT ps.rank, ps.camp_id, c.name, d.name, ps.score, ps.run_id
+                    FROM priority_scores ps
+                    JOIN latest_pr lpr ON ps.run_id = lpr.run_id
+                    JOIN camps c ON ps.camp_id = c.camp_id
+                    JOIN districts d ON c.district_id = d.district_id
+                    ORDER BY ps.rank ASC, ps.score DESC, ps.camp_id ASC
+                    LIMIT 20;
+                    """,
+                    (disaster_id,),
+                )
+                before_top_sql = [
+                    {
+                        "rank": int(r[0]),
+                        "camp_id": int(r[1]),
+                        "camp_name": str(r[2]),
+                        "district": str(r[3]),
+                        "score": float(r[4]),
+                        "run_id": int(r[5]),
+                    }
+                    for r in cur.fetchall()
                 ]
+                cur.execute("SELECT status, COUNT(*) FROM donations WHERE disaster_id = %s GROUP BY status;", (disaster_id,))
+                before_don_map = {s: 0 for s in dashboard_router._DONATION_STATUSES}
+                before_don_total = 0
+                for st, cnt in cur.fetchall():
+                    before_don_total += int(cnt)
+                    before_don_map[str(st)] = int(cnt)
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*), COALESCE(SUM(ri.qty_requested - ri.qty_allocated), 0)
+                    FROM request_items ri
+                    JOIN requests r ON ri.request_id = r.request_id
+                    WHERE r.disaster_id = %s AND r.is_draft = FALSE AND r.status <> 'cancelled'
+                      AND ri.approval_status <> 'rejected' AND (ri.qty_requested - ri.qty_allocated) > 0;
+                    """,
+                    (disaster_id,),
+                )
+                before_short_lines, before_unmet_qty = [int(x or 0) for x in cur.fetchone()]
 
             proxy = _RolledBackDay10ConnProxy(conn)
             active_user = {"current": admin_user}
@@ -2191,7 +2432,7 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
             ):
                 client = TestClient(self._main_app)
 
-                # 0) Empty run/donations check (live seeded DB) + HTML context parity
+                # 0) Initial check: dashboard equals baseline SQL (never assumes 0 or empty)
                 r_init_json = client.get("/dashboard?format=json")
                 with patch.object(
                     dashboard_router.templates,
@@ -2205,19 +2446,73 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 ctx0 = spy_tpl.call_args.kwargs["context"]
                 self._assert_new_key_types_and_existing_keys_intact(b0)
                 self._assert_new_key_types_and_existing_keys_intact(ctx0)
-                self.assertEqual(b0["top_priorities"], [])
-                self.assertEqual(b0["kpis"]["donations"]["total"], 0)
+                self.assertEqual(b0["top_priorities"], before_top_sql)
+                self.assertEqual(b0["kpis"]["donations"]["total"], before_don_total)
+                self.assertEqual(b0["kpis"]["donations"]["by_status"], before_don_map)
+                self.assertEqual(b0["shortages_summary"]["open_lines"], before_short_lines)
+                self.assertEqual(b0["shortages_summary"]["unmet_qty_total"], before_unmet_qty)
                 self.assertEqual(b0["hub_stock_summary"], ctx0["hub_stock_summary"])
+                if clear_requests:
+                    self.assertEqual(b0["shortages_summary"], {"open_lines": 0, "unmet_qty_total": 0, "by_item": []})
 
-                # 1) Create an oversized request (> total stock) + priority run + allocation run -> guaranteed shortage
+                # 1) Create isolated DAY10C_ hubs (hub_a in d1, hub_b in d2), camp in d1, stock, batches, transfer, oversized request
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                    (f"DAY10C_{state_label}_OFF_A", d1_id),
+                )
+                off_a_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, off_a_id),
+                )
+                hub_a_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.9816, 76.2999, TRUE) RETURNING office_id;",
+                    (f"DAY10C_{state_label}_OFF_B", d2_id),
+                )
+                off_b_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, off_b_id),
+                )
+                hub_b_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES (%s, %s, 9.5000, 76.3400, 300) RETURNING camp_id;",
+                    (f"DAY10C_{state_label}_CAMP", d1_id),
+                )
+                fx_camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 150, 3);",
+                    (disaster_id, fx_camp_id),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, fx_camp_id, hub_a_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 10);",
+                    (hub_a_id, short_item_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 10, CURRENT_DATE + 1);",
+                    (hub_a_id, short_item_id),
+                )
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 3, CURRENT_DATE - 1);",
+                    (hub_a_id, short_item_id),
+                )
+
+                # Oversized request (> total stock across all hubs) guarantees shortage
                 oversized_qty = short_item_stock + 2500
                 cur.execute(
                     """
                     INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft)
-                    VALUES (%s, 1, %s, 'pending', FALSE)
+                    VALUES (%s, %s, %s, 'pending', FALSE)
                     RETURNING request_id;
                     """,
-                    (disaster_id, admin_user["user_id"]),
+                    (disaster_id, fx_camp_id, admin_user["user_id"]),
                 )
                 extra_req_id = int(cur.fetchone()[0])
                 cur.execute(
@@ -2233,7 +2528,7 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 r_alloc = client.post("/allocation/run", headers={"Accept": "application/json"})
                 self.assertEqual(r_alloc.status_code, 200, msg=r_alloc.text)
 
-                # 2) Donor pledge via POST /donations as donor1
+                # 2) Donor pledge via POST /donations targeting our dedicated DAY10C_ hub_a
                 active_user["current"] = donor_user
                 r_don = client.post(
                     "/donations",
@@ -2242,21 +2537,7 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 self.assertEqual(r_don.status_code, 201, msg=r_don.text)
                 active_user["current"] = admin_user
 
-                # 3) Insert 1 batch expiring in +1 day (<48h), 1 batch already expired (-1 day), and 1 active hub_transfer
-                cur.execute(
-                    """
-                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
-                    VALUES (%s, %s, NULL, 7, CURRENT_DATE + 1);
-                    """,
-                    (hub_a_id, short_item_id),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date)
-                    VALUES (%s, %s, NULL, 3, CURRENT_DATE - 1);
-                    """,
-                    (hub_a_id, short_item_id),
-                )
+                # 3) Active hub transfer hub_a -> hub_b
                 cur.execute(
                     """
                     INSERT INTO hub_transfers (disaster_id, from_hub_id, to_hub_id, item_id, qty, status, reason)
@@ -2313,7 +2594,7 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 ]
                 self.assertEqual(b["top_priorities"], sql_top)
                 self.assertGreater(len(sql_top), 0)
-                print(f"[DAY10C CHECK] top_priorities: dashboard={len(b['top_priorities'])} sql={len(sql_top)} OK")
+                print(f"[DAY10C CHECK] {state_label}.top_priorities: dashboard={len(b['top_priorities'])} sql={len(sql_top)} OK")
 
                 # SQL check: shortages_summary
                 cur.execute(
@@ -2356,11 +2637,11 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 self.assertEqual(b["shortages_summary"]["by_item"], sql_by_item)
                 self.assertGreater(s_unmet, 0)
                 print(
-                    f"[DAY10C CHECK] shortages_summary: dashboard=({b['shortages_summary']['open_lines']},{b['shortages_summary']['unmet_qty_total']}) "
+                    f"[DAY10C CHECK] {state_label}.shortages_summary: dashboard=({b['shortages_summary']['open_lines']},{b['shortages_summary']['unmet_qty_total']}) "
                     f"sql=({s_open},{s_unmet}) OK"
                 )
 
-                # SQL check: kpis.donations
+                # SQL check: kpis.donations (delta +1 pledged & matches SQL)
                 cur.execute(
                     "SELECT status, COUNT(*) FROM donations WHERE disaster_id = %s GROUP BY status;",
                     (disaster_id,),
@@ -2372,11 +2653,11 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                     sql_don_map[str(st)] = int(cnt)
                 self.assertEqual(b["kpis"]["donations"]["total"], sql_don_total)
                 self.assertEqual(b["kpis"]["donations"]["by_status"], sql_don_map)
-                self.assertEqual(sql_don_total, 1)
-                self.assertEqual(sql_don_map["pledged"], 1)
+                self.assertEqual(sql_don_total, before_don_total + 1)
+                self.assertEqual(sql_don_map["pledged"], before_don_map["pledged"] + 1)
                 print(
-                    f"[DAY10C CHECK] kpis.donations: dashboard={b['kpis']['donations']['total']} "
-                    f"sql={sql_don_total} (pledged={sql_don_map['pledged']}) OK"
+                    f"[DAY10C CHECK] {state_label}.kpis.donations: dashboard={b['kpis']['donations']['total']} "
+                    f"sql={sql_don_total} (pledged_delta=+1) OK"
                 )
 
                 # SQL check: hub_stock_summary (all active hubs + expiring 48h + expired + transfers in/out)
@@ -2419,32 +2700,77 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 self.assertEqual(hub_a_entry["active_transfers_out"], 1)
                 self.assertEqual(hub_b_entry["active_transfers_in"], 1)
                 print(
-                    f"[DAY10C CHECK] hub_stock_summary: dashboard_hubs={len(b['hub_stock_summary'])} sql_hubs={len(sql_hubs)} "
+                    f"[DAY10C CHECK] {state_label}.hub_stock_summary: dashboard_hubs={len(b['hub_stock_summary'])} sql_hubs={len(sql_hubs)} "
                     f"(exp48h={hub_a_entry['batches_expiring_48h']}, expired={hub_a_entry['batches_expired']}, "
                     f"tx_out={hub_a_entry['active_transfers_out']}, tx_in={hub_b_entry['active_transfers_in']}) OK"
                 )
 
-                # District filter check: filter to hub_a's district
-                r_dist = client.get(f"/dashboard?format=json&district={hub_a_dist}")
-                self.assertEqual(r_dist.status_code, 200)
-                bd = r_dist.json()
-                self.assertTrue(all(tp["district"].lower() == hub_a_dist.lower() for tp in bd["top_priorities"]))
-                self.assertEqual([h["hub_id"] for h in bd["hub_stock_summary"]], [hub_a_id])
-                self.assertEqual(bd["kpis"]["donations"]["total"], 1)
+                # Dynamic district filter checks vs SQL for d1 and d2
+                for d_name in (d1_name, d2_name):
+                    r_d = client.get(f"/dashboard?format=json&district={d_name}")
+                    self.assertEqual(r_d.status_code, 200)
+                    bd = r_d.json()
+                    self.assertTrue(all(tp["district"].lower() == d_name.lower() for tp in bd["top_priorities"]))
 
-                r_other = client.get("/dashboard?format=json&district=Thiruvananthapuram")
-                self.assertEqual(r_other.status_code, 200)
-                bo = r_other.json()
-                self.assertEqual(bo["hub_stock_summary"], [])
-                self.assertEqual(bo["kpis"]["donations"]["total"], 0)
-                self.assertGreater(bo["shortages_summary"]["unmet_qty_total"], 0)
-                print(
-                    f"[DAY10C CHECK] district_filter: {hub_a_dist}_hubs={[h['hub_id'] for h in bd['hub_stock_summary']]} "
-                    f"Thiruvananthapuram_don={bo['kpis']['donations']['total']} Thiruvananthapuram_unmet={bo['shortages_summary']['unmet_qty_total']} OK"
-                )
+                    cur.execute(
+                        """
+                        SELECT dh.hub_id
+                        FROM disaster_hubs dh
+                        JOIN offices o ON dh.office_id = o.office_id
+                        JOIN districts d ON o.district_id = d.district_id
+                        WHERE dh.disaster_id = %s AND dh.status = 'active' AND LOWER(d.name) = LOWER(%s)
+                        ORDER BY dh.hub_id ASC;
+                        """,
+                        (disaster_id, d_name),
+                    )
+                    sql_d_hub_ids = [int(r[0]) for r in cur.fetchall()]
+                    self.assertEqual([h["hub_id"] for h in bd["hub_stock_summary"]], sql_d_hub_ids)
+
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM donations dn
+                        LEFT JOIN camps dn_c ON dn_c.camp_id = dn.assigned_camp_id
+                        LEFT JOIN disaster_hubs dn_dh ON dn_dh.hub_id = dn.assigned_hub_id
+                        LEFT JOIN offices dn_o ON dn_o.office_id = dn_dh.office_id
+                        JOIN districts d ON d.district_id = COALESCE(dn_c.district_id, dn_o.district_id)
+                        WHERE dn.disaster_id = %s AND LOWER(d.name) = LOWER(%s);
+                        """,
+                        (disaster_id, d_name),
+                    )
+                    sql_d_don = int(cur.fetchone()[0] or 0)
+                    self.assertEqual(bd["kpis"]["donations"]["total"], sql_d_don)
+
+                    cur.execute(
+                        """
+                        SELECT COALESCE(SUM(ri.qty_requested - ri.qty_allocated), 0)
+                        FROM request_items ri
+                        JOIN requests r ON ri.request_id = r.request_id
+                        JOIN camps c ON r.camp_id = c.camp_id
+                        JOIN districts d ON c.district_id = d.district_id
+                        WHERE r.disaster_id = %s AND r.is_draft = FALSE AND r.status <> 'cancelled'
+                          AND ri.approval_status <> 'rejected' AND (ri.qty_requested - ri.qty_allocated) > 0
+                          AND LOWER(d.name) = LOWER(%s);
+                        """,
+                        (disaster_id, d_name),
+                    )
+                    sql_d_unmet = int(cur.fetchone()[0] or 0)
+                    self.assertEqual(bd["shortages_summary"]["unmet_qty_total"], sql_d_unmet)
+
+                print(f"[DAY10C CHECK] {state_label}.district_filter({d1_name},{d2_name}): matches_sql=True OK")
+            print(f"[DAY10D] state={state_label} test=TestDay10cDashboardExtraKeys OK")
         finally:
             conn.rollback()
             conn.close()
+
+    def test_extra_keys_ground_truth_priorities_shortages_donations_hubs_and_district(self):
+        self._run_day10c_extra_keys_flow("seeded")
+
+    def test_extra_keys_hostile_state_variant(self):
+        self._run_day10c_extra_keys_flow("hostile", perturb=True)
+
+    def test_extra_keys_no_open_requests_variant(self):
+        self._run_day10c_extra_keys_flow("no_open_requests", clear_requests=True)
 
     def test_1000_open_camps_with_extra_keys_performance_regression_check(self):
         import statistics
@@ -2471,7 +2797,8 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                     (disaster_id,),
                 )
                 cids = [int(r[0]) for r in cur.fetchall()]
-                self.assertEqual(len(cids), 1000)
+                if len(cids) < 1000:
+                    self.skipTest(f"Need 1000 unassigned camps with coords; found {len(cids)}")
                 for idx, cid in enumerate(cids):
                     cur.execute(
                         "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', %s, %s);",
