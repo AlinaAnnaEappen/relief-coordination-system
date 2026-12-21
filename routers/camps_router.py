@@ -1047,34 +1047,56 @@ async def close_camp_for_disaster(
                 WHERE ar.disaster_id = %s
                   AND a.camp_id = %s
                   AND a.status = 'planned'
+                ORDER BY a.hub_id ASC, a.item_id ASC, a.allocation_id ASC
                 FOR UPDATE OF a;
                 """,
                 (disaster_id, camp_id),
             )
             planned_allocs = cur.fetchall() or []
+            for hid, iid in sorted({(int(a["hub_id"]), int(a["item_id"])) for a in planned_allocs}):
+                cur.execute(
+                    "SELECT qty_available FROM stock WHERE hub_id = %s AND item_id = %s FOR UPDATE;",
+                    (hid, iid),
+                )
+                cur.fetchone()
+
             refunded_request_item_ids: list[int] = []
             for alloc in planned_allocs:
                 cur.execute(
-                    "UPDATE allocations SET status = 'cancelled' WHERE allocation_id = %s;",
+                    """
+                    UPDATE allocations
+                    SET status = 'cancelled'
+                    WHERE allocation_id = %s AND status = 'planned'
+                    RETURNING allocation_id;
+                    """,
                     (alloc["allocation_id"],),
                 )
-                cur.execute(
-                    """
-                    UPDATE stock
-                    SET qty_available = qty_available + %s, updated_at = now()
-                    WHERE hub_id = %s AND item_id = %s;
-                    """,
-                    (alloc["qty"], alloc["hub_id"], alloc["item_id"]),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO stock_movements (
-                        hub_id, item_id, change_qty, reason, donation_id, allocation_id, transfer_id, created_by, created_at
+                if not cur.fetchone():
+                    continue
+
+                refund_qty = int(alloc["qty"])
+                if refund_qty > 0:
+                    cur.execute(
+                        """
+                        INSERT INTO stock (hub_id, item_id, qty_available, updated_at)
+                        VALUES (%s, %s, %s, now())
+                        ON CONFLICT (hub_id, item_id)
+                        DO UPDATE SET qty_available = stock.qty_available + EXCLUDED.qty_available,
+                                      updated_at = now()
+                        RETURNING qty_available;
+                        """,
+                        (alloc["hub_id"], alloc["item_id"], refund_qty),
                     )
-                    VALUES (%s, %s, %s, 'allocation_cancel_refund', NULL, %s, NULL, %s, now());
-                    """,
-                    (alloc["hub_id"], alloc["item_id"], alloc["qty"], alloc["allocation_id"], user_id),
-                )
+                    if cur.fetchone() is not None:
+                        cur.execute(
+                            """
+                            INSERT INTO stock_movements (
+                                hub_id, item_id, change_qty, reason, donation_id, allocation_id, transfer_id, created_by, created_at
+                            )
+                            VALUES (%s, %s, %s, 'allocation_cancel_refund', NULL, %s, NULL, %s, now());
+                            """,
+                            (alloc["hub_id"], alloc["item_id"], refund_qty, alloc["allocation_id"], user_id),
+                        )
                 if alloc.get("request_item_id"):
                     refunded_request_item_ids.append(int(alloc["request_item_id"]))
                     cur.execute(
