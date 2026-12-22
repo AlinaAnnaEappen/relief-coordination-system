@@ -1522,6 +1522,37 @@ def _perturb_state(conn, disaster_id: int) -> None:
         )
 
 
+def _make_legacy_batchless(conn, disaster_id: int) -> None:
+    """
+    Inside the active rolled-back transaction, remove active hubs' stock_batches
+    while leaving stock.qty_available untouched, simulating Phase 1 legacy stock
+    without batch rows (stock.qty_available > 0 and SUM(stock_batches) == 0).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM stock_batches sb
+            WHERE sb.hub_id IN (
+                SELECT hub_id FROM disaster_hubs WHERE disaster_id = %s
+            )
+              AND NOT EXISTS (
+                  SELECT 1 FROM hub_transfer_batches htb WHERE htb.batch_id = sb.batch_id
+              );
+            """,
+            (disaster_id,),
+        )
+        cur.execute(
+            """
+            UPDATE stock_batches
+            SET qty_remaining = 0
+            WHERE hub_id IN (
+                SELECT hub_id FROM disaster_hubs WHERE disaster_id = %s
+            );
+            """,
+            (disaster_id,),
+        )
+
+
 def _cancel_open_requests_in_tx(conn, disaster_id: int) -> None:
     """Cancel pre-existing open requests inside the rolled-back transaction."""
     with conn.cursor() as cur:
@@ -1792,7 +1823,14 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
 
         return b1, sql
 
-    def _run_day10_ground_truth_flow(self, state_label: str, *, perturb: bool = False, clear_requests: bool = False):
+    def _run_day10_ground_truth_flow(
+        self,
+        state_label: str,
+        *,
+        perturb: bool = False,
+        clear_requests: bool = False,
+        legacy_batchless: bool = False,
+    ):
         from routers import allocation_router, donors_router, priority_router
         from routers.allocation_router import create_allocation_qr_token
 
@@ -1812,6 +1850,8 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     _cancel_open_requests_in_tx(conn, disaster_id)
                 if perturb:
                     _perturb_state(conn, disaster_id)
+                if legacy_batchless:
+                    _make_legacy_batchless(conn, disaster_id)
 
                 cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE ORDER BY user_id ASC;")
                 user_rows = cur.fetchall()
@@ -1907,6 +1947,32 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 before_stock_sum = int(cur.fetchone()[0] or 0)
                 cur.execute("SELECT COALESCE(SUM(qty_remaining), 0) FROM stock_batches;")
                 before_batch_sum = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COALESCE(SUM(qty_available), 0) FROM stock WHERE hub_id = %s;", (fx_hub_id,))
+                before_fx_stock_sum = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COALESCE(SUM(qty_remaining), 0) FROM stock_batches WHERE hub_id = %s;", (fx_hub_id,))
+                before_fx_batch_sum = int(cur.fetchone()[0] or 0)
+                cur.execute(
+                    """
+                    WITH batch_totals AS (
+                        SELECT hub_id, item_id,
+                               COALESCE(SUM(qty_remaining) FILTER (
+                                   WHERE qty_remaining > 0 AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+                               ), 0) AS usable_batches,
+                               COALESCE(SUM(qty_remaining) FILTER (
+                                   WHERE qty_remaining > 0 AND expiry_date IS NOT NULL AND expiry_date < CURRENT_DATE
+                               ), 0) AS expired_batches
+                        FROM stock_batches
+                        GROUP BY hub_id, item_id
+                    )
+                    SELECT DISTINCT s.hub_id
+                    FROM stock s
+                    LEFT JOIN batch_totals bt ON bt.hub_id = s.hub_id AND bt.item_id = s.item_id
+                    WHERE s.qty_available > 0
+                      AND GREATEST(0, s.qty_available - COALESCE(bt.expired_batches, 0)) > COALESCE(bt.usable_batches, 0)
+                    ORDER BY s.hub_id ASC;
+                    """
+                )
+                batchless_hub_ids = [int(r[0]) for r in cur.fetchall()]
                 cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s;", (disaster_id,))
                 before_donations_total = int(cur.fetchone()[0] or 0)
                 cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s AND status = 'pledged';", (disaster_id,))
@@ -1987,13 +2053,48 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     (disaster_id, before_max_alloc_run_id),
                 )
                 new_alloc_qty = int(cur.fetchone()[0] or 0)
+                self.assertGreaterEqual(sql_deliv["stock"][1], 0)
+                self.assertGreaterEqual(sql_deliv["stock_batches"][1], 0)
                 self.assertEqual(sql_deliv["stock"][1], before_stock_sum - new_alloc_qty)
-                self.assertEqual(sql_deliv["stock_batches"][1], before_batch_sum - new_alloc_qty)
-                self.assertEqual(sql_deliv["stock"][1] - before_stock_sum, sql_deliv["stock_batches"][1] - before_batch_sum)
+
+                # Fixture hub always maintains stock == SUM(stock_batches), so check its batch delta unconditionally
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(a.qty), 0)
+                    FROM allocations a
+                    JOIN allocation_runs ar ON a.run_id = ar.run_id
+                    WHERE ar.disaster_id = %s AND ar.run_id > %s AND a.hub_id = %s;
+                    """,
+                    (disaster_id, before_max_alloc_run_id, fx_hub_id),
+                )
+                fx_new_alloc_qty = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COALESCE(SUM(qty_available), 0) FROM stock WHERE hub_id = %s;", (fx_hub_id,))
+                after_fx_stock_sum = int(cur.fetchone()[0] or 0)
+                cur.execute("SELECT COALESCE(SUM(qty_remaining), 0) FROM stock_batches WHERE hub_id = %s;", (fx_hub_id,))
+                after_fx_batch_sum = int(cur.fetchone()[0] or 0)
+                self.assertEqual(after_fx_stock_sum, before_fx_stock_sum - fx_new_alloc_qty)
+                self.assertEqual(after_fx_batch_sum, before_fx_batch_sum - fx_new_alloc_qty)
+                self.assertEqual(after_fx_stock_sum - before_fx_stock_sum, after_fx_batch_sum - before_fx_batch_sum)
+
+                if not batchless_hub_ids and before_stock_sum == before_batch_sum:
+                    self.assertEqual(sql_deliv["stock_batches"][1], before_batch_sum - new_alloc_qty)
+                    self.assertEqual(
+                        sql_deliv["stock"][1] - before_stock_sum,
+                        sql_deliv["stock_batches"][1] - before_batch_sum,
+                    )
+                else:
+                    for bhid in batchless_hub_ids:
+                        print(f"[DAY10E] batch assertion skipped: baseline has stock without batches for hub {bhid}")
+                    if not batchless_hub_ids:
+                        print(
+                            f"[DAY10E] batch assertion skipped: baseline has stock without batches "
+                            f"(stock_sum={before_stock_sum}, batch_sum={before_batch_sum})"
+                        )
                 print(
                     f"[DAY10 CHECK] {state_label}.stock_delta: "
                     f"delta_stock={sql_deliv['stock'][1] - before_stock_sum} "
                     f"delta_batches={sql_deliv['stock_batches'][1] - before_batch_sum} "
+                    f"fx_delta_batches={after_fx_batch_sum - before_fx_batch_sum} "
                     f"expected={-new_alloc_qty} OK"
                 )
 
@@ -2071,6 +2172,7 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     f"hubs={b_dist['kpis']['active_hubs']}/{sql_dist['active_hubs']} OK"
                 )
             print(f"[DAY10D] state={state_label} test=TestDay10LiveDashboardGroundTruth OK")
+            print(f"[DAY10E] state={state_label} test=TestDay10LiveDashboardGroundTruth OK")
         finally:
             conn.rollback()
             conn.close()
@@ -2080,6 +2182,12 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
 
     def test_day10_hostile_state_with_baseline_donations_allocations_and_low_stock(self):
         self._run_day10_ground_truth_flow("hostile", perturb=True)
+
+    def test_day10_legacy_batchless_stock_variant(self):
+        self._run_day10_ground_truth_flow("legacy_batchless", legacy_batchless=True)
+
+    def test_day10_legacy_batchless_hostile_variant(self):
+        self._run_day10_ground_truth_flow("legacy_batchless_hostile", perturb=True, legacy_batchless=True)
 
     def test_day10_no_open_requests_variant(self):
         self._run_day10_ground_truth_flow("no_open_requests", clear_requests=True)
@@ -2321,7 +2429,14 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
         self.assertEqual(r_deg.json()["kpis"]["donations"]["total"], 0)
         print("[DAY10C CHECK] empty_and_savepoint_degradation: dashboard=200 sql=empty_ok OK")
 
-    def _run_day10c_extra_keys_flow(self, state_label: str, *, perturb: bool = False, clear_requests: bool = False):
+    def _run_day10c_extra_keys_flow(
+        self,
+        state_label: str,
+        *,
+        perturb: bool = False,
+        clear_requests: bool = False,
+        legacy_batchless: bool = False,
+    ):
         from routers import allocation_router, donors_router, priority_router
 
         config.DEV_BYPASS_LOGIN = False
@@ -2340,6 +2455,8 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                     _cancel_open_requests_in_tx(conn, disaster_id)
                 if perturb:
                     _perturb_state(conn, disaster_id)
+                if legacy_batchless:
+                    _make_legacy_batchless(conn, disaster_id)
 
                 cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE ORDER BY user_id ASC;")
                 by_role = {}
@@ -2759,6 +2876,7 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
 
                 print(f"[DAY10C CHECK] {state_label}.district_filter({d1_name},{d2_name}): matches_sql=True OK")
             print(f"[DAY10D] state={state_label} test=TestDay10cDashboardExtraKeys OK")
+            print(f"[DAY10E] state={state_label} test=TestDay10cDashboardExtraKeys OK")
         finally:
             conn.rollback()
             conn.close()
@@ -2768,6 +2886,12 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
 
     def test_extra_keys_hostile_state_variant(self):
         self._run_day10c_extra_keys_flow("hostile", perturb=True)
+
+    def test_extra_keys_legacy_batchless_stock_variant(self):
+        self._run_day10c_extra_keys_flow("legacy_batchless", legacy_batchless=True)
+
+    def test_extra_keys_legacy_batchless_hostile_variant(self):
+        self._run_day10c_extra_keys_flow("legacy_batchless_hostile", perturb=True, legacy_batchless=True)
 
     def test_extra_keys_no_open_requests_variant(self):
         self._run_day10c_extra_keys_flow("no_open_requests", clear_requests=True)
