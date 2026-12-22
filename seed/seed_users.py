@@ -20,6 +20,7 @@ from database import get_conn
 DEMO_USERS = [
     ("admin1", "District Admin Control Room", "admin", None, None, None),
     ("officer1", "Kaithottukonam Camp Officer", "camp_officer", 1, None, None),
+    ("officer2", "Second Camp Officer", "camp_officer", 2, None, None),
     ("hub1", "Alappuzha Hub Coordinator", "hub_coordinator", None, 1, None),
     ("donor1", "Test Relief Donor", "donor", None, None, "Alappuzha"),
 ]
@@ -83,9 +84,9 @@ def _resolve_district_id(cur, district_name: Optional[str]) -> Optional[int]:
 
 def seed_users(conn=None, default_password: str = "test1234") -> int:
     """
-    Idempotently seed admin1, officer1, hub1, and donor1 with bcrypt hashes,
-    plus active temporary assignments for officer1 (camp 1) and hub1 (hub 1)
-    under disaster_id = 1.
+    Idempotently seed admin1, officer1, officer2, hub1, and donor1 with bcrypt hashes,
+    plus active temporary assignments for officer1 (camp 1), officer2 (camp 2),
+    and hub1 (hub 1) under disaster_id = 1.
     """
     owns_conn = conn is None
     if owns_conn:
