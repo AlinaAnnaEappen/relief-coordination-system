@@ -239,6 +239,27 @@ class TestPriorityEngine(unittest.TestCase):
         self.assertEqual(results[1]["camp_id"], 10)
         self.assertEqual(results[1]["rank"], 2)
 
+    def test_tie_breaking_equal_timestamp_prefers_lower_camp_id_deterministically(self):
+        """When score and oldest_open_request_at are both tied, lower camp_id always wins."""
+        same_ts = self.now - timedelta(hours=8)
+        base = {
+            "occupancy": 100,
+            "children_count": 0,
+            "elderly_count": 0,
+            "pregnant_count": 0,
+            "disabled_count": 0,
+            "damage_level": 2,
+            "access_difficulty": 1,
+            "last_supply_at": self.now,
+            "created_at": self.now,
+            "has_escalation": False,
+            "oldest_open_request_at": same_ts,
+        }
+        r1 = compute_priority([{**base, "camp_id": 30}, {**base, "camp_id": 5}, {**base, "camp_id": 15}], weights=DEFAULT_SAW_WEIGHTS, now=self.now)
+        r2 = compute_priority([{**base, "camp_id": 15}, {**base, "camp_id": 30}, {**base, "camp_id": 5}], weights=DEFAULT_SAW_WEIGHTS, now=self.now)
+        self.assertEqual([r["camp_id"] for r in r1], [5, 15, 30])
+        self.assertEqual(r1, r2)
+
     def test_weights_validation_error(self):
         """Weights must sum to 1.00; invalid weights must raise ValueError."""
         invalid_weights = {
