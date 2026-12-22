@@ -1399,6 +1399,15 @@ class TestDay9MapGroundTruth(unittest.TestCase):
         self.assertEqual(b["map_geojson"], {"type": "FeatureCollection", "features": []})
         self.assertEqual(b["map_links_geojson"], {"type": "FeatureCollection", "features": []})
 
+    def test_no_active_disaster_html_renders_map_empty_banner(self):
+        config.DEV_BYPASS_LOGIN = True
+        empty_conn = TestDashboardRouterAndGeoJSON()._make_empty_disaster_conn(with_disaster=False)
+        with patch.object(dashboard_router, "get_conn", return_value=empty_conn):
+            r = TestClient(self.app).get("/dashboard", headers={"Accept": "text/html"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('id="map-empty-banner"', r.text)
+        self.assertIn("map-geojson-data", r.text)
+
 
 class _RolledBackDay10ConnProxy:
     """Single-transaction proxy: commit/rollback/close are no-ops; outer test controls rollback."""
@@ -1973,6 +1982,7 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     """
                 )
                 batchless_hub_ids = [int(r[0]) for r in cur.fetchall()]
+                before_pair_batches = self._snapshot_hub_item_batches(cur)
                 cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s;", (disaster_id,))
                 before_donations_total = int(cur.fetchone()[0] or 0)
                 cur.execute("SELECT COUNT(*) FROM donations WHERE disaster_id = %s AND status = 'pledged';", (disaster_id,))
@@ -2075,6 +2085,9 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                 self.assertEqual(after_fx_stock_sum, before_fx_stock_sum - fx_new_alloc_qty)
                 self.assertEqual(after_fx_batch_sum, before_fx_batch_sum - fx_new_alloc_qty)
                 self.assertEqual(after_fx_stock_sum - before_fx_stock_sum, after_fx_batch_sum - before_fx_batch_sum)
+                pair_counts = self._assert_per_pair_stock_and_batches(
+                    cur, disaster_id, before_max_alloc_run_id, before_pair_batches
+                )
 
                 if not batchless_hub_ids and before_stock_sum == before_batch_sum:
                     self.assertEqual(sql_deliv["stock_batches"][1], before_batch_sum - new_alloc_qty)
@@ -2095,6 +2108,7 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
                     f"delta_stock={sql_deliv['stock'][1] - before_stock_sum} "
                     f"delta_batches={sql_deliv['stock_batches'][1] - before_batch_sum} "
                     f"fx_delta_batches={after_fx_batch_sum - before_fx_batch_sum} "
+                    f"pair_counts={pair_counts} "
                     f"expected={-new_alloc_qty} OK"
                 )
 
@@ -2177,6 +2191,96 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
             conn.rollback()
             conn.close()
 
+    @staticmethod
+    def _snapshot_hub_item_batches(cur):
+        cur.execute(
+            """
+            WITH batch_totals AS (
+                SELECT hub_id, item_id,
+                       COALESCE(SUM(qty_remaining) FILTER (
+                           WHERE qty_remaining > 0 AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+                       ), 0) AS usable_batches,
+                       COALESCE(SUM(qty_remaining) FILTER (
+                           WHERE qty_remaining > 0 AND expiry_date IS NOT NULL AND expiry_date < CURRENT_DATE
+                       ), 0) AS expired_batches,
+                       COALESCE(SUM(qty_remaining), 0) AS all_batches
+                FROM stock_batches
+                GROUP BY hub_id, item_id
+            )
+            SELECT s.hub_id, s.item_id, s.qty_available,
+                   COALESCE(bt.usable_batches, 0),
+                   COALESCE(bt.expired_batches, 0),
+                   COALESCE(bt.all_batches, 0)
+            FROM stock s
+            LEFT JOIN batch_totals bt ON bt.hub_id = s.hub_id AND bt.item_id = s.item_id;
+            """
+        )
+        return {
+            (int(r[0]), int(r[1])): {
+                "stock": int(r[2] or 0),
+                "usable_batches": int(r[3] or 0),
+                "expired_batches": int(r[4] or 0),
+                "all_batches": int(r[5] or 0),
+            }
+            for r in cur.fetchall()
+        }
+
+    def _assert_per_pair_stock_and_batches(self, cur, disaster_id: int, before_max_alloc_run_id: int, before_pairs: dict):
+        after_pairs = self._snapshot_hub_item_batches(cur)
+        cur.execute(
+            """
+            SELECT a.hub_id, a.item_id, COALESCE(SUM(a.qty), 0)
+            FROM allocations a
+            JOIN allocation_runs ar ON a.run_id = ar.run_id
+            WHERE ar.disaster_id = %s AND ar.run_id > %s
+            GROUP BY a.hub_id, a.item_id;
+            """,
+            (disaster_id, before_max_alloc_run_id),
+        )
+        alloc_by_pair = {(int(r[0]), int(r[1])): int(r[2] or 0) for r in cur.fetchall()}
+
+        counts = {"fully_batched": 0, "no_batches": 0, "partly_batched": 0}
+        for pair in sorted(set(before_pairs.keys()) | set(after_pairs.keys())):
+            b = before_pairs.get(pair, {"stock": 0, "usable_batches": 0, "expired_batches": 0, "all_batches": 0})
+            a = after_pairs.get(pair, {"stock": 0, "usable_batches": 0, "expired_batches": 0, "all_batches": 0})
+            alloc_q = alloc_by_pair.get(pair, 0)
+
+            self.assertGreaterEqual(a["stock"], 0, f"pair {pair} negative stock")
+            self.assertEqual(a["stock"], b["stock"] - alloc_q, f"pair {pair} stock delta mismatch")
+            self.assertGreaterEqual(a["all_batches"], 0, f"pair {pair} negative batches")
+            self.assertEqual(a["expired_batches"], b["expired_batches"], f"pair {pair} expired batches mutated")
+
+            usable_stock = max(0, b["stock"] - b["expired_batches"])
+            if b["all_batches"] == 0:
+                counts["no_batches"] += 1
+                self.assertEqual(a["all_batches"], 0, f"no-batch pair {pair} batches changed")
+            elif b["usable_batches"] >= usable_stock:
+                counts["fully_batched"] += 1
+                self.assertEqual(
+                    a["all_batches"],
+                    b["all_batches"] - alloc_q,
+                    f"fully-batched pair {pair} batch delta mismatch",
+                )
+                self.assertEqual(
+                    a["stock"] - b["stock"],
+                    a["all_batches"] - b["all_batches"],
+                    f"fully-batched pair {pair} stock vs batch delta mismatch",
+                )
+            else:
+                counts["partly_batched"] += 1
+                expected_usable_taken = min(alloc_q, b["usable_batches"])
+                self.assertEqual(
+                    a["usable_batches"],
+                    b["usable_batches"] - expected_usable_taken,
+                    f"partly-batched pair {pair} usable batch mismatch",
+                )
+                self.assertEqual(
+                    a["all_batches"],
+                    b["all_batches"] - expected_usable_taken,
+                    f"partly-batched pair {pair} total batch mismatch",
+                )
+        return counts
+
     def test_day10_end_to_end_allocation_qr_delivery_pledge_and_map_ground_truth(self):
         self._run_day10_ground_truth_flow("seeded")
 
@@ -2191,6 +2295,116 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
 
     def test_day10_no_open_requests_variant(self):
         self._run_day10_ground_truth_flow("no_open_requests", clear_requests=True)
+
+    def test_day10_fully_batched_no_batch_and_partly_batched_pairs_explicit(self):
+        from routers import allocation_router, priority_router
+
+        config.DEV_BYPASS_LOGIN = False
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                d_row = cur.fetchone()
+                if not d_row:
+                    self.skipTest("No disaster row in database")
+                disaster_id = int(d_row[0])
+                _cancel_open_requests_in_tx(conn, disaster_id)
+
+                cur.execute("SELECT user_id, username, role FROM users WHERE active = TRUE AND role = 'admin' ORDER BY user_id ASC LIMIT 1;")
+                adm = cur.fetchone()
+                if not adm:
+                    self.skipTest("Missing active admin user")
+                admin_user = {"user_id": int(adm[0]), "username": str(adm[1]), "role": "admin", "camp_id": None, "hub_id": None, "disaster_id": disaster_id}
+
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id ASC LIMIT 1;")
+                fx_dist_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(perishable, 'No') = 'No' ORDER BY item_id ASC LIMIT 3;"
+                )
+                items = [int(r[0]) for r in cur.fetchall()]
+                if len(items) < 3:
+                    self.skipTest("Need at least 3 active non-perishable items")
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES ('DAY11_PAIRS_OFFICE', 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                    (fx_dist_id,),
+                )
+                off_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, off_id),
+                )
+                fx_hub_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('DAY11_PAIRS_CAMP', %s, 9.5000, 76.3400, 200) RETURNING camp_id;",
+                    (fx_dist_id,),
+                )
+                fx_camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 120, 2);",
+                    (disaster_id, fx_camp_id),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, fx_camp_id, fx_hub_id),
+                )
+
+                # Item 0: fully batched (30 stock, 30 batches, 12 requested)
+                # Item 1: no batches (30 stock, 0 batches, 12 requested)
+                # Item 2: partly batched (30 stock, 10 batches, 12 requested)
+                for iid, batch_qty in ((items[0], 30), (items[1], 0), (items[2], 10)):
+                    cur.execute("INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 30);", (fx_hub_id, iid))
+                    if batch_qty > 0:
+                        cur.execute(
+                            "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, %s, NULL);",
+                            (fx_hub_id, iid, batch_qty),
+                        )
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, fx_camp_id, admin_user["user_id"]),
+                )
+                req_id = int(cur.fetchone()[0])
+                for iid in items:
+                    cur.execute(
+                        "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 12, 0, 'approved');",
+                        (req_id, iid),
+                    )
+
+                cur.execute("SELECT COALESCE(MAX(run_id), 0) FROM allocation_runs;")
+                before_max_alloc_run_id = int(cur.fetchone()[0] or 0)
+                before_pairs = self._snapshot_hub_item_batches(cur)
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            self._main_app.dependency_overrides[deps.get_current_user] = lambda: admin_user
+            with (
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(priority_router, "get_conn", return_value=proxy),
+                patch.object(allocation_router, "get_conn", return_value=proxy),
+                conn.cursor() as cur,
+            ):
+                client = TestClient(self._main_app)
+                self.assertEqual(client.post("/priority/run", headers={"Accept": "application/json"}).status_code, 200)
+                self.assertEqual(client.post("/allocation/run", headers={"Accept": "application/json"}).status_code, 200)
+                self._assert_dashboard_matches_sql(client, cur, disaster_id, "explicit_pair_modes")
+                pair_counts = self._assert_per_pair_stock_and_batches(cur, disaster_id, before_max_alloc_run_id, before_pairs)
+                self.assertGreaterEqual(pair_counts["fully_batched"], 1)
+                self.assertGreaterEqual(pair_counts["no_batches"], 1)
+                self.assertGreaterEqual(pair_counts["partly_batched"], 1)
+                after_pairs = self._snapshot_hub_item_batches(cur)
+                self.assertEqual(after_pairs[(fx_hub_id, items[0])]["stock"], 18)
+                self.assertEqual(after_pairs[(fx_hub_id, items[0])]["all_batches"], 18)
+                self.assertEqual(after_pairs[(fx_hub_id, items[1])]["stock"], 18)
+                self.assertEqual(after_pairs[(fx_hub_id, items[1])]["all_batches"], 0)
+                self.assertEqual(after_pairs[(fx_hub_id, items[2])]["stock"], 18)
+                self.assertEqual(after_pairs[(fx_hub_id, items[2])]["all_batches"], 0)
+                print(f"[DAY11 CHECK] explicit_pair_modes counts={pair_counts} OK")
+        finally:
+            conn.rollback()
+            conn.close()
 
 
 class TestDay10MultiCampLoadPerformance(unittest.TestCase):
