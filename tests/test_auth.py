@@ -78,8 +78,9 @@ class TestSeedUsers(unittest.TestCase):
         first_count = seed_users(mock_conn)
         second_count = seed_users(mock_conn)
 
-        self.assertEqual(first_count, 4)
-        self.assertEqual(second_count, 4)
+        # officer2 added to DEMO_USERS (A, Dec 2026)
+        self.assertEqual(first_count, 5)
+        self.assertEqual(second_count, 5)
         mock_conn.commit.assert_not_called()
 
         queries = [c[0][0] for c in mock_cur.execute.call_args_list]
@@ -332,8 +333,9 @@ class TestDay1LiveDBIntegration(unittest.TestCase):
         try:
             c1 = seed_users(conn)
             c2 = seed_users(conn)
-            self.assertEqual(c1, 4)
-            self.assertEqual(c2, 4)
+            # officer2 added to DEMO_USERS (A, Dec 2026)
+            self.assertEqual(c1, 5)
+            self.assertEqual(c2, 5)
             with conn.cursor() as cur:
                 cur.execute("SELECT username, password_hash, role FROM users WHERE username IN ('admin1', 'officer1', 'hub1', 'donor1') ORDER BY username;")
                 rows = cur.fetchall()
