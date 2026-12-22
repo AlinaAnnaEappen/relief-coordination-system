@@ -9,7 +9,7 @@ import datetime
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
