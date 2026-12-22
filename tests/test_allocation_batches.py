@@ -19,6 +19,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from engines.allocation_engine import run_allocation
+from seed.backfill_legacy_batches import backfill_legacy_batches
 
 
 class TestAllocationBatches(unittest.TestCase):
@@ -252,6 +253,89 @@ class TestAllocationBatches(unittest.TestCase):
             re.sub(r"\s+", " ", schema_body.group(1)).strip(),
         )
         self.assertIn("CREATE INDEX idx_allocation_batches_allocation_id ON allocation_batches(allocation_id);", schema_sql)
+
+    def test_backfill_legacy_batches_sql_is_idempotent(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+
+        # First run: 2 unbatched stock rows + 2 positive movement gaps; second run: 0 rows
+        cur.fetchone.side_effect = [
+            (222, 0, 0),
+            (222, 2, 2),
+            (222, 2, 2),
+            (222, 2, 2),
+        ]
+        cur.fetchall.side_effect = [
+            [(1, 10, 50), (2, 11, 25)],
+            [(1, 10, 50, 0, 50), (2, 11, 25, 0, 25)],
+            [],
+            [],
+            [],
+            [],
+        ]
+
+        first = backfill_legacy_batches(conn)
+        self.assertEqual(first["before_counts"], {"stock": 222, "stock_batches": 0, "stock_movements": 0})
+        self.assertEqual(first["after_counts"], {"stock": 222, "stock_batches": 2, "stock_movements": 2})
+        self.assertEqual(first["batches_inserted"], 2)
+        self.assertEqual(first["movements_inserted"], 2)
+        self.assertEqual(first["negative_gaps"], [])
+        self.assertEqual(first["remaining_divergence"], [])
+
+        first_call_count = len(cur.execute.call_args_list)
+        first_sqls = "\n".join(c.args[0] for c in cur.execute.call_args_list)
+        self.assertIn("NOT EXISTS", first_sqls)
+        self.assertIn("stock_batches", first_sqls)
+        self.assertIn("VALUES (%s, %s, NULL, %s, NULL, now())", first_sqls)
+        self.assertIn("'manual_adjustment', NULL, NULL, NULL, NULL, now()", first_sqls)
+
+        second = backfill_legacy_batches(conn)
+        self.assertEqual(second["before_counts"], second["after_counts"])
+        self.assertEqual(second["batches_inserted"], 0)
+        self.assertEqual(second["movements_inserted"], 0)
+        self.assertEqual(second["negative_gaps"], [])
+        self.assertEqual(second["remaining_divergence"], [])
+
+        second_sqls = [c.args[0] for c in cur.execute.call_args_list[first_call_count:]]
+        self.assertFalse(any("INSERT INTO stock_batches" in s for s in second_sqls))
+        self.assertFalse(any("INSERT INTO stock_movements" in s for s in second_sqls))
+        self.assertEqual(conn.commit.call_count, 2)
+
+    def test_backfill_legacy_batches_reports_negative_gap_without_insert(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+
+        cur.fetchone.side_effect = [
+            (2, 2, 1),
+            (2, 2, 1),
+        ]
+        cur.fetchall.side_effect = [
+            [],
+            [(1, 10, 20, 35, -15), (2, 11, 40, 10, 30)],
+            [(1, 10, 20, 50)],
+        ]
+
+        summary = backfill_legacy_batches(conn)
+        conn.commit.assert_called_once()
+        self.assertEqual(summary["batches_inserted"], 0)
+        self.assertEqual(summary["movements_inserted"], 1)
+        self.assertEqual(
+            summary["negative_gaps"],
+            [{"hub_id": 1, "item_id": 10, "qty_available": 20, "movement_sum": 35, "gap": -15}],
+        )
+        self.assertEqual(
+            summary["remaining_divergence"],
+            [{"hub_id": 1, "item_id": 10, "qty_available": 20, "batch_sum": 50}],
+        )
+
+        movement_inserts = [
+            c.args[1]
+            for c in cur.execute.call_args_list
+            if "INSERT INTO stock_movements" in c.args[0]
+        ]
+        self.assertEqual(movement_inserts, [(2, 11, 30)])
 
 
 if __name__ == "__main__":
