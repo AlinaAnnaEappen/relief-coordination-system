@@ -26,11 +26,18 @@
 {% block content %}
 {% set dash_user = current_user if current_user is defined and current_user else (user if user is defined and user else none) %}
 {% set dash_role = dash_user.role if dash_user else none %}
+{% set hdr_disaster = active_disaster if active_disaster is defined and active_disaster else (disaster if disaster is defined and disaster else none) %}
 {% set k = kpis if kpis is defined and kpis else {} %}
-{% set req_kpi = k.get('requests') if k.get('requests') else {} %}
-{% set req_status = req_kpi.get('by_status') if req_kpi.get('by_status') else {} %}
-{% set alloc_kpi = k.get('allocations') if k.get('allocations') else {} %}
-{% set alloc_status = alloc_kpi.get('by_status') if alloc_kpi.get('by_status') else {} %}
+{% set req_kpi = k['requests'] if 'requests' in k and k['requests'] else {} %}
+{% set req_status = req_kpi['by_status'] if 'by_status' in req_kpi and req_kpi['by_status'] else {} %}
+{% set alloc_kpi = k['allocations'] if 'allocations' in k and k['allocations'] else {} %}
+{% set alloc_status = alloc_kpi['by_status'] if 'by_status' in alloc_kpi and alloc_kpi['by_status'] else {} %}
+{% set don_kpi = k['donations'] if 'donations' in k and k['donations'] else {} %}
+{% set don_status = don_kpi['by_status'] if 'by_status' in don_kpi and don_kpi['by_status'] else {} %}
+{% set top_prio = top_priorities if top_priorities is defined and top_priorities else [] %}
+{% set short_sum = shortages_summary if shortages_summary is defined and shortages_summary else {} %}
+{% set short_items = short_sum['by_item'] if 'by_item' in short_sum and short_sum['by_item'] else [] %}
+{% set hub_stock = hub_stock_summary if hub_stock_summary is defined and hub_stock_summary else [] %}
 {% set tri = triage if triage is defined and triage else {} %}
 {% set ta = triage_alerts if triage_alerts is defined and triage_alerts else {} %}
 {% set ta_anom = ta.get('anomalies') if ta.get('anomalies') else {} %}
@@ -61,10 +68,10 @@
     <div class="min-w-0">
       <div class="flex flex-wrap items-center gap-2">
         <h1 class="text-xl sm:text-2xl font-bold text-slate-900">Admin Control Room</h1>
-        {% if disaster %}
+        {% if hdr_disaster %}
           <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold
-            {% if disaster.status == 'active' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
-            {{ disaster.name }} ({{ disaster.status }})
+            {% if hdr_disaster['status'] == 'active' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
+            {{ hdr_disaster['name'] }} ({{ hdr_disaster['status'] }})
           </span>
         {% else %}
           <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">
@@ -95,7 +102,7 @@
   <div id="automation-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm" role="status" aria-live="polite"></div>
 
   {# ── KPI Strip (Null-safe) ─────────────────────────────────────────────── #}
-  <section aria-label="Key performance indicators" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+  <section aria-label="Key performance indicators" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
     <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">
       <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Open Camps</div>
       <div class="text-2xl font-bold text-slate-900 mt-1">{{ k.get('open_camps', 0) if k.get('open_camps') is not none else 0 }}</div>
@@ -136,6 +143,22 @@
       <div class="text-[11px] text-slate-500 mt-0.5">
         Planned {{ alloc_status.get('planned', 0) or 0 }}
         &middot; Cancelled {{ alloc_status.get('cancelled', 0) or 0 }}
+      </div>
+    </div>
+
+    <div id="kpi-donations-card" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm col-span-2 md:col-span-1">
+      <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Donations</div>
+      <div class="text-2xl font-bold text-slate-900 mt-1">{{ don_kpi['total'] if 'total' in don_kpi and don_kpi['total'] is not none else 0 }}</div>
+      <div class="text-xs text-slate-600 mt-1">
+        Received: <span class="font-semibold text-emerald-700">{{ don_status['received'] if 'received' in don_status and don_status['received'] is not none else 0 }}</span>
+        &middot; Hub assigned: <span class="font-semibold text-sky-700">{{ don_status['hub_assigned'] if 'hub_assigned' in don_status and don_status['hub_assigned'] is not none else 0 }}</span>
+      </div>
+      <div class="text-[11px] text-slate-500 mt-0.5">
+        Pledged {{ don_status['pledged'] if 'pledged' in don_status and don_status['pledged'] is not none else 0 }}
+        &middot; Offered {{ don_status['offered'] if 'offered' in don_status and don_status['offered'] is not none else 0 }}
+        &middot; Expired {{ don_status['expired'] if 'expired' in don_status and don_status['expired'] is not none else 0 }}
+        &middot; Rejected {{ don_status['rejected'] if 'rejected' in don_status and don_status['rejected'] is not none else 0 }}
+        &middot; Cancelled {{ don_status['cancelled'] if 'cancelled' in don_status and don_status['cancelled'] is not none else 0 }}
       </div>
     </div>
   </section>
@@ -275,7 +298,7 @@
         <div>
           <h3 class="text-base font-bold text-slate-900">Priorities &amp; Shortages</h3>
           <p class="text-xs text-slate-600 mt-0.5">
-            Open camps ranked from the latest priority scores in the map payload. Full item-level shortage tables are on the Allocation page.
+            Top priority camps from the latest priority run and unmet item shortages for the active disaster. Full tables are on the Priority and Allocation pages.
           </p>
         </div>
         <div class="flex flex-wrap gap-2">
@@ -284,19 +307,114 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-sm">
         <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
           <div class="text-xs font-semibold text-slate-500">Camps Needing Supply</div>
-          <div class="text-lg font-bold text-slate-900 mt-0.5">{{ k.get('camps_needing_supply', 0) or 0 }}</div>
+          <div class="text-lg font-bold text-slate-900 mt-0.5">{{ k['camps_needing_supply'] if 'camps_needing_supply' in k and k['camps_needing_supply'] is not none else 0 }}</div>
         </div>
         <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
           <div class="text-xs font-semibold text-slate-500">Pending Requests</div>
-          <div class="text-lg font-bold text-amber-700 mt-0.5">{{ req_status.get('pending', 0) or 0 }}</div>
+          <div class="text-lg font-bold text-amber-700 mt-0.5">{{ req_status['pending'] if 'pending' in req_status and req_status['pending'] is not none else 0 }}</div>
         </div>
         <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
           <div class="text-xs font-semibold text-slate-500">Partially Allocated Requests</div>
-          <div class="text-lg font-bold text-sky-700 mt-0.5">{{ req_status.get('partially_allocated', 0) or 0 }}</div>
+          <div class="text-lg font-bold text-sky-700 mt-0.5">{{ req_status['partially_allocated'] if 'partially_allocated' in req_status and req_status['partially_allocated'] is not none else 0 }}</div>
         </div>
+        <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div class="text-xs font-semibold text-slate-500">Open Shortage Lines</div>
+          <div class="text-lg font-bold text-rose-700 mt-0.5">{{ short_sum['open_lines'] if 'open_lines' in short_sum and short_sum['open_lines'] is not none else 0 }}</div>
+        </div>
+        <div class="rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div class="text-xs font-semibold text-slate-500">Unmet Qty Total</div>
+          <div class="text-lg font-bold text-rose-700 mt-0.5">{{ short_sum['unmet_qty_total'] if 'unmet_qty_total' in short_sum and short_sum['unmet_qty_total'] is not none else 0 }}</div>
+        </div>
+      </div>
+
+      {# Top Priorities (from latest priority run) #}
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-sm font-bold text-slate-900">Top Priority Camps</h4>
+          {% if top_prio and 'run_id' in top_prio[0] and top_prio[0]['run_id'] %}
+            <span class="text-xs text-slate-500 font-mono">Run #{{ top_prio[0]['run_id'] }}</span>
+          {% endif %}
+        </div>
+        {% if top_prio %}
+          <div class="overflow-x-auto border border-slate-200 rounded-xl">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <th class="px-4 py-2.5">Rank</th>
+                  <th class="px-4 py-2.5">Camp</th>
+                  <th class="px-4 py-2.5">District</th>
+                  <th class="px-4 py-2.5 text-right">Score</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                {% for pr in top_prio %}
+                  <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-2.5 font-mono font-semibold text-slate-900">#{{ pr['rank'] if 'rank' in pr and pr['rank'] is not none else '—' }}</td>
+                    <td class="px-4 py-2.5">
+                      <div class="font-semibold text-slate-900">{{ pr['camp_name'] if 'camp_name' in pr and pr['camp_name'] else '—' }}</div>
+                      <div class="text-xs text-slate-500">Camp #{{ pr['camp_id'] if 'camp_id' in pr and pr['camp_id'] is not none else '—' }}</div>
+                    </td>
+                    <td class="px-4 py-2.5 text-slate-700">{{ pr['district'] if 'district' in pr and pr['district'] else '—' }}</td>
+                    <td class="px-4 py-2.5 text-right font-mono font-semibold text-sky-700">
+                      {% if 'score' in pr and pr['score'] is not none %}
+                        {{ '%.2f'|format(pr['score']|float) }}
+                      {% else %}
+                        —
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center text-sm text-slate-600">
+            No priority ranking data available yet for the current filter.
+          </div>
+        {% endif %}
+      </div>
+
+      {# Shortages Summary (top unmet items) #}
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-sm font-bold text-slate-900">Top Unmet Item Shortages</h4>
+          <span class="text-xs text-slate-500">
+            {{ short_sum['open_lines'] if 'open_lines' in short_sum and short_sum['open_lines'] is not none else 0 }} open line(s)
+            &middot; {{ short_sum['unmet_qty_total'] if 'unmet_qty_total' in short_sum and short_sum['unmet_qty_total'] is not none else 0 }} unmet unit(s)
+          </span>
+        </div>
+        {% if short_items %}
+          <div class="overflow-x-auto border border-slate-200 rounded-xl">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <th class="px-4 py-2.5">Item</th>
+                  <th class="px-4 py-2.5 text-right">Unmet Qty</th>
+                  <th class="px-4 py-2.5 text-right">Camps Affected</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                {% for si in short_items %}
+                  <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-2.5">
+                      <div class="font-semibold text-slate-900">{{ si['item_name'] if 'item_name' in si and si['item_name'] else '—' }}</div>
+                      <div class="text-xs text-slate-500">Item #{{ si['item_id'] if 'item_id' in si and si['item_id'] is not none else '—' }}</div>
+                    </td>
+                    <td class="px-4 py-2.5 text-right font-mono font-semibold text-rose-700">{{ si['unmet_qty'] if 'unmet_qty' in si and si['unmet_qty'] is not none else 0 }}</td>
+                    <td class="px-4 py-2.5 text-right font-mono text-slate-700">{{ si['camps_affected'] if 'camps_affected' in si and si['camps_affected'] is not none else 0 }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% else %}
+          <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center text-sm text-slate-600">
+            No unmet item shortages for the current filter.
+          </div>
+        {% endif %}
       </div>
 
       {% set open_camp_feats = [] %}
@@ -308,60 +426,66 @@
       {% endfor %}
 
       {% if open_camp_feats %}
-        <div class="overflow-x-auto border border-slate-200 rounded-xl">
-          <table class="w-full text-left border-collapse text-sm">
-            <thead>
-              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
-                <th class="px-4 py-2.5">Camp</th>
-                <th class="px-4 py-2.5">District</th>
-                <th class="px-4 py-2.5">Occupancy / Cap</th>
-                <th class="px-4 py-2.5">SAW Score</th>
-                <th class="px-4 py-2.5">Assigned Hub</th>
-                <th class="px-4 py-2.5">Flags</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-200">
-              {% for cp in open_camp_feats[:20] %}
-                <tr class="hover:bg-slate-50/70">
-                  <td class="px-4 py-2.5">
-                    <div class="font-semibold text-slate-900">{{ cp.get('name') or '—' }}</div>
-                    <div class="text-xs text-slate-500">Camp #{{ cp.get('camp_id') }}</div>
-                  </td>
-                  <td class="px-4 py-2.5 text-slate-700">{{ cp.get('district') or '—' }}</td>
-                  <td class="px-4 py-2.5 text-slate-700">
-                    {{ cp.get('occupancy', 0) or 0 }} /
-                    {% if cp.get('capacity') is not none and cp.get('capacity')|int > 0 %}
-                      {{ cp.get('capacity') }}
-                    {% else %}
-                      —
-                    {% endif %}
-                  </td>
-                  <td class="px-4 py-2.5 font-mono text-slate-800">
-                    {% if cp.get('saw_score') is not none %}
-                      {{ '%.2f'|format(cp.get('saw_score')|float) }}
-                    {% else %}
-                      —
-                    {% endif %}
-                  </td>
-                  <td class="px-4 py-2.5 text-slate-700">{{ cp.get('assigned_hub_name') or 'Unassigned' }}</td>
-                  <td class="px-4 py-2.5">
-                    {% if cp.get('emergency') %}
-                      <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800">Emergency</span>
-                    {% else %}
-                      <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Open</span>
-                    {% endif %}
-                  </td>
+        <div class="space-y-2 pt-2 border-t border-slate-100">
+          <div>
+            <h4 class="text-sm font-bold text-slate-900">Open Camps (Map Payload)</h4>
+            <p class="text-xs text-slate-500">Ordered by camp ID (not ranked by priority score).</p>
+          </div>
+          <div class="overflow-x-auto border border-slate-200 rounded-xl">
+            <table class="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <th class="px-4 py-2.5">Camp</th>
+                  <th class="px-4 py-2.5">District</th>
+                  <th class="px-4 py-2.5">Occupancy / Cap</th>
+                  <th class="px-4 py-2.5">SAW Score</th>
+                  <th class="px-4 py-2.5">Assigned Hub</th>
+                  <th class="px-4 py-2.5">Flags</th>
                 </tr>
-              {% endfor %}
-            </tbody>
-          </table>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                {% for cp in open_camp_feats[:20] %}
+                  <tr class="hover:bg-slate-50/70">
+                    <td class="px-4 py-2.5">
+                      <div class="font-semibold text-slate-900">{{ cp.get('name') or '—' }}</div>
+                      <div class="text-xs text-slate-500">Camp #{{ cp.get('camp_id') }}</div>
+                    </td>
+                    <td class="px-4 py-2.5 text-slate-700">{{ cp.get('district') or '—' }}</td>
+                    <td class="px-4 py-2.5 text-slate-700">
+                      {{ cp.get('occupancy', 0) or 0 }} /
+                      {% if cp.get('capacity') is not none and cp.get('capacity')|int > 0 %}
+                        {{ cp.get('capacity') }}
+                      {% else %}
+                        —
+                      {% endif %}
+                    </td>
+                    <td class="px-4 py-2.5 font-mono text-slate-800">
+                      {% if cp.get('saw_score') is not none %}
+                        {{ '%.2f'|format(cp.get('saw_score')|float) }}
+                      {% else %}
+                        —
+                      {% endif %}
+                    </td>
+                    <td class="px-4 py-2.5 text-slate-700">{{ cp.get('assigned_hub_name') or 'Unassigned' }}</td>
+                    <td class="px-4 py-2.5">
+                      {% if cp.get('emergency') %}
+                        <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800">Emergency</span>
+                      {% else %}
+                        <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800">Open</span>
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% if open_camp_feats|length > 20 %}
+            <p class="text-xs text-slate-500">Showing first 20 of {{ open_camp_feats|length }} open camps on the map.</p>
+          {% endif %}
         </div>
-        {% if open_camp_feats|length > 20 %}
-          <p class="text-xs text-slate-500">Showing first 20 of {{ open_camp_feats|length }} open camps on the map.</p>
-        {% endif %}
       {% else %}
-        <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-600">
-          No open camp priority data available for the current filter.
+        <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center text-sm text-slate-600">
+          No open camps on the map for the current filter.
         </div>
       {% endif %}
     </div>
@@ -373,21 +497,76 @@
         <div>
           <h3 class="text-base font-bold text-slate-900">Hub Stock &amp; Expiry</h3>
           <p class="text-xs text-slate-600 mt-0.5">
-            Active hubs from the current dashboard payload. Per-hub inventory levels and &lt;48h perishable batch alerts are viewed in the Hub Cockpit.
+            Active hubs with stock lines, total units, batches expiring within 48 hours, expired batches, and active transfers in/out. Open a hub cockpit to inspect individual FEFO batches.
           </p>
         </div>
         <a href="/stock" class="inline-flex items-center min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">Open Hub Cockpit</a>
       </div>
 
       {% set active_hub_feats = [] %}
+      {% set hub_meta = {} %}
       {% for feat in geo_features %}
         {% set p = feat.get('properties', {}) %}
         {% if p.get('kind') == 'hub' and not p.get('standby') %}
           {% set _ = active_hub_feats.append(p) %}
+          {% set _ = hub_meta.update({p.get('hub_id'): p}) %}
         {% endif %}
       {% endfor %}
 
-      {% if active_hub_feats %}
+      {% if hub_stock %}
+        <div class="overflow-x-auto border border-slate-200 rounded-xl">
+          <table class="w-full text-left border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                <th class="px-4 py-2.5">Hub</th>
+                <th class="px-4 py-2.5">District</th>
+                <th class="px-4 py-2.5 text-right">Stock Lines</th>
+                <th class="px-4 py-2.5 text-right">Stock Units</th>
+                <th class="px-4 py-2.5 text-right">Expiring &le; 48h</th>
+                <th class="px-4 py-2.5 text-right">Expired</th>
+                <th class="px-4 py-2.5 text-right">Transfers In</th>
+                <th class="px-4 py-2.5 text-right">Transfers Out</th>
+                <th class="px-4 py-2.5 text-right">Cockpit</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-200">
+              {% for hs in hub_stock %}
+                {% set hid = hs['hub_id'] if 'hub_id' in hs else none %}
+                {% set meta = hub_meta.get(hid, {}) %}
+                {% set exp48 = hs['batches_expiring_48h'] if 'batches_expiring_48h' in hs and hs['batches_expiring_48h'] is not none else 0 %}
+                {% set expd = hs['batches_expired'] if 'batches_expired' in hs and hs['batches_expired'] is not none else 0 %}
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-2.5">
+                    <div class="font-semibold text-slate-900">{{ hs['hub_name'] if 'hub_name' in hs and hs['hub_name'] else (meta.get('name') or '—') }}</div>
+                    <div class="text-xs text-slate-500">Hub #{{ hid if hid is not none else '—' }}</div>
+                  </td>
+                  <td class="px-4 py-2.5 text-slate-700">{{ meta.get('district') or '—' }}</td>
+                  <td class="px-4 py-2.5 text-right font-mono text-slate-800">{{ hs['stock_lines'] if 'stock_lines' in hs and hs['stock_lines'] is not none else 0 }}</td>
+                  <td class="px-4 py-2.5 text-right font-mono font-semibold text-slate-900">{{ hs['stock_units'] if 'stock_units' in hs and hs['stock_units'] is not none else 0 }}</td>
+                  <td class="px-4 py-2.5 text-right font-mono">
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold {% if exp48 > 0 %}bg-amber-100 text-amber-900{% else %}bg-slate-100 text-slate-600{% endif %}">
+                      {{ exp48 }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-2.5 text-right font-mono">
+                    <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold {% if expd > 0 %}bg-red-100 text-red-800{% else %}bg-slate-100 text-slate-600{% endif %}">
+                      {{ expd }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-2.5 text-right font-mono text-sky-700">{{ hs['active_transfers_in'] if 'active_transfers_in' in hs and hs['active_transfers_in'] is not none else 0 }}</td>
+                  <td class="px-4 py-2.5 text-right font-mono text-indigo-700">{{ hs['active_transfers_out'] if 'active_transfers_out' in hs and hs['active_transfers_out'] is not none else 0 }}</td>
+                  <td class="px-4 py-2.5 text-right">
+                    <a href="/stock?hub_id={{ hid }}"
+                       class="inline-flex items-center min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+                      View Stock
+                    </a>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% elif active_hub_feats %}
         <div class="overflow-x-auto border border-slate-200 rounded-xl">
           <table class="w-full text-left border-collapse text-sm">
             <thead>
@@ -423,7 +602,7 @@
           </table>
         </div>
         <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs text-slate-600">
-          Per-hub stock quantities, <span class="font-mono">hub_req</span>, and perishable batch expiry counts are not included in the <span class="font-mono">GET /dashboard</span> summary payload. Open a hub cockpit above to inspect live stock and FEFO batches.
+          No stock, batch expiry, or transfer summary rows available for these hubs yet.
         </div>
       {% else %}
         <div class="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-sm text-slate-600">
