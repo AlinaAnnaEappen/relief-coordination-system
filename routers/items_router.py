@@ -6,7 +6,6 @@ When the database exists, only get_items() needs to change.
 """
 
 import csv
-import os
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
