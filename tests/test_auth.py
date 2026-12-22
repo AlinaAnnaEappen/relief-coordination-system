@@ -69,10 +69,20 @@ class TestSeedUsers(unittest.TestCase):
         mock_cur = MagicMock()
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
-        # For each of 2 runs: donor district lookup + 4 user RETURNING user_id rows
+        # updated for officer2 (A, Dec 2026): 8 fetchone() calls per run x 2 runs = 16 values
         mock_cur.fetchone.side_effect = [
-            (10,), (1,), (2,), (3,), (4,),
-            (10,), (1,), (2,), (3,), (4,),
+            # Run 1: admin1, officer1, officer2 user_ids
+            (1,), (2,), (3,),
+            # Run 1: officer1 active camp_id, officer2 alternate open camp_id
+            (1,), (2,),
+            # Run 1: hub1 user_id, donor1 district_id, donor1 user_id
+            (4,), (10,), (5,),
+            # Run 2: admin1, officer1, officer2 user_ids
+            (1,), (2,), (3,),
+            # Run 2: officer1 active camp_id, officer2 alternate open camp_id
+            (1,), (2,),
+            # Run 2: hub1 user_id, donor1 district_id, donor1 user_id
+            (4,), (10,), (5,),
         ]
 
         first_count = seed_users(mock_conn)
