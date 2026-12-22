@@ -1,8 +1,10 @@
 """
 test_seed_officer2.py (Owner: Member A)
 =======================================
-Mocked unit test verifying that seed_users() idempotently seeds officer2
-and assigns officer2 to a different open camp than officer1 under disaster_id=1.
+Mocked unit tests verifying that seed_users() idempotently seeds officer2
+as role camp_officer and assigns officer2 deterministically to the lowest
+open camp in disaster_camps different from officer1's active camp.
+Does not touch the real database.
 """
 
 import os
@@ -17,83 +19,186 @@ if PROJECT_ROOT not in sys.path:
 from seed.seed_users import DEMO_USERS, seed_users, verify_password
 
 
-class TestSeedOfficer2(unittest.TestCase):
-    """Tests for seeding officer2 with a distinct camp assignment."""
+class _FakeSeedCursor:
+    """In-memory fake cursor mimicking users, disaster_camps, and active assignments."""
 
-    def test_demo_users_defines_officer2_on_different_camp(self):
+    def __init__(self, open_camps):
+        self.open_camps = sorted(open_camps)
+        self.users = {}  # username -> {user_id, full_name, password_hash, role, district_id, active}
+        self.assignments = []  # list of {disaster_id, user_id, camp_id, assigned_to}
+        self.districts = {"alappuzha": 10}
+        self._next_uid = 1
+        self._last_result = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql, params=None):
+        sql_norm = " ".join(sql.split())
+        params = params or ()
+        self._last_result = None
+
+        if "SELECT district_id FROM districts" in sql_norm:
+            key = str(params[0]).lower()
+            if key in self.districts:
+                self._last_result = (self.districts[key],)
+            return
+
+        if "INSERT INTO users" in sql_norm:
+            username, full_name, password_hash, role, district_id = params
+            if username in self.users:
+                uid = self.users[username]["user_id"]
+                self.users[username].update(
+                    {
+                        "full_name": full_name,
+                        "password_hash": password_hash,
+                        "role": role,
+                        "district_id": district_id,
+                        "active": True,
+                    }
+                )
+            else:
+                uid = self._next_uid
+                self._next_uid += 1
+                self.users[username] = {
+                    "user_id": uid,
+                    "full_name": full_name,
+                    "password_hash": password_hash,
+                    "role": role,
+                    "district_id": district_id,
+                    "active": True,
+                }
+            self._last_result = (uid,)
+            return
+
+        if "SELECT camp_id FROM camp_officer_assignments" in sql_norm:
+            disaster_id, user_id = params
+            for row in self.assignments:
+                if (
+                    row["disaster_id"] == disaster_id
+                    and row["user_id"] == user_id
+                    and row["assigned_to"] is None
+                ):
+                    self._last_result = (row["camp_id"],)
+                    return
+            return
+
+        if "FROM disaster_camps dc" in sql_norm and "dc.camp_id <> %s" in sql_norm:
+            _disaster_id, excluded_camp_id = params
+            candidates = [cid for cid in self.open_camps if cid != excluded_camp_id]
+            if candidates:
+                self._last_result = (candidates[0],)
+            return
+
+        if "INSERT INTO camp_officer_assignments" in sql_norm:
+            disaster_id, user_id, camp_id = params
+            exists_active = any(
+                r["disaster_id"] == disaster_id
+                and r["user_id"] == user_id
+                and r["assigned_to"] is None
+                for r in self.assignments
+            )
+            if not exists_active:
+                self.assignments.append(
+                    {
+                        "disaster_id": disaster_id,
+                        "user_id": user_id,
+                        "camp_id": camp_id,
+                        "assigned_to": None,
+                    }
+                )
+            return
+
+    def fetchone(self):
+        return self._last_result
+
+
+class TestSeedOfficer2(unittest.TestCase):
+    """Tests for dynamic, idempotent seeding of officer2."""
+
+    def _run_with_fake_db(self, open_camps, seed_runs=2):
+        cur = _FakeSeedCursor(open_camps)
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        counts = [seed_users(conn) for _ in range(seed_runs)]
+        return conn, cur, counts
+
+    def test_demo_users_does_not_hardcode_officer2_camp_id(self):
         by_username = {row[0]: row for row in DEMO_USERS}
         self.assertIn("officer1", by_username)
         self.assertIn("officer2", by_username)
+        _, full_name, role, camp_id, hub_id, district = by_username["officer2"]
+        self.assertEqual(full_name, "Second Camp Officer")
+        self.assertEqual(role, "camp_officer")
+        self.assertIsNone(camp_id)
+        self.assertIsNone(hub_id)
+        self.assertIsNone(district)
 
-        _, name2, role2, camp2, hub2, district2 = by_username["officer2"]
-        _, _, _, camp1, _, _ = by_username["officer1"]
+    def test_officer2_gets_lowest_open_camp_different_from_officer1_and_is_idempotent(self):
+        conn, cur, counts = self._run_with_fake_db(open_camps=[1, 4, 2, 7], seed_runs=2)
 
-        self.assertEqual(name2, "Second Camp Officer")
-        self.assertEqual(role2, "camp_officer")
-        self.assertIsNotNone(camp2)
-        self.assertNotEqual(camp2, camp1)
-        self.assertIsNone(hub2)
-        self.assertIsNone(district2)
+        self.assertEqual(counts, [5, 5])
+        conn.commit.assert_not_called()
 
-    def test_seed_users_creates_officer2_once_per_run_and_is_idempotent(self):
-        mock_conn = MagicMock()
-        mock_cur = MagicMock()
-        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        # Exactly one officer2 user row with camp_officer role and valid demo password hash
+        officer2_rows = [u for name, u in cur.users.items() if name == "officer2"]
+        self.assertEqual(len(officer2_rows), 1)
+        officer2 = officer2_rows[0]
+        self.assertEqual(officer2["role"], "camp_officer")
+        self.assertTrue(officer2["active"])
+        self.assertTrue(verify_password("test1234", officer2["password_hash"]))
 
-        # Per run: admin1(uid), officer1(uid), officer2(uid), hub1(uid), donor1(district_id, uid)
-        mock_cur.fetchone.side_effect = [
-            (1,), (2,), (3,), (4,), (10,), (5,),
-            (1,), (2,), (3,), (4,), (10,), (5,),
-        ]
+        # Exactly one active assignment each for officer1 and officer2, on different camps
+        o1_uid = cur.users["officer1"]["user_id"]
+        o2_uid = officer2["user_id"]
+        o1_assigns = [a for a in cur.assignments if a["user_id"] == o1_uid and a["assigned_to"] is None]
+        o2_assigns = [a for a in cur.assignments if a["user_id"] == o2_uid and a["assigned_to"] is None]
+        self.assertEqual(len(o1_assigns), 1)
+        self.assertEqual(len(o2_assigns), 1)
+        self.assertEqual(o1_assigns[0]["camp_id"], 1)
+        self.assertEqual(o2_assigns[0]["camp_id"], 2)
+        self.assertNotEqual(o1_assigns[0]["camp_id"], o2_assigns[0]["camp_id"])
 
-        first_count = seed_users(mock_conn)
-        second_count = seed_users(mock_conn)
+    def test_officer2_picks_next_available_open_camp_when_camp2_missing(self):
+        _conn, cur, counts = self._run_with_fake_db(open_camps=[1, 5, 9], seed_runs=2)
+        self.assertEqual(counts, [5, 5])
+        o2_uid = cur.users["officer2"]["user_id"]
+        o2_assigns = [a for a in cur.assignments if a["user_id"] == o2_uid]
+        self.assertEqual(len(o2_assigns), 1)
+        self.assertEqual(o2_assigns[0]["camp_id"], 5)
 
-        self.assertEqual(first_count, 5)
-        self.assertEqual(second_count, 5)
-        mock_conn.commit.assert_not_called()
-
-        user_inserts = [
-            c for c in mock_cur.execute.call_args_list
-            if "INSERT INTO users" in c[0][0]
-        ]
-        officer2_inserts = [
-            c for c in user_inserts
-            if c[0][1][0] == "officer2"
-        ]
-        self.assertEqual(len(officer2_inserts), 2)  # once per seed_users() call
-        for call in officer2_inserts:
-            sql, params = call[0]
-            self.assertIn("ON CONFLICT (username) DO UPDATE", sql)
-            self.assertEqual(params[0], "officer2")
-            self.assertEqual(params[1], "Second Camp Officer")
-            self.assertTrue(verify_password("test1234", params[2]))
-            self.assertEqual(params[3], "camp_officer")
-
-        officer_assignments = [
-            c for c in mock_cur.execute.call_args_list
-            if "INSERT INTO camp_officer_assignments" in c[0][0]
-        ]
-        self.assertEqual(len(officer_assignments), 4)  # officer1 + officer2 per run
-
-        # Check camp assignments for officer1 (user_id=2) and officer2 (user_id=3)
-        officer1_camps = {
-            c[0][1][2] for c in officer_assignments if c[0][1][1] == 2
+    def test_officer2_avoids_officer1_reassigned_camp_and_preserves_history(self):
+        cur = _FakeSeedCursor(open_camps=[1, 2, 3])
+        # Pre-seed officer1 rotated from camp 1 (closed history) to camp 2 (active)
+        cur.users["officer1"] = {
+            "user_id": 20,
+            "full_name": "Kaithottukonam Camp Officer",
+            "password_hash": "old",
+            "role": "camp_officer",
+            "district_id": None,
+            "active": True,
         }
-        officer2_camps = {
-            c[0][1][2] for c in officer_assignments if c[0][1][1] == 3
-        }
-        for call in officer_assignments:
-            sql, params = call[0]
-            self.assertIn(
-                "ON CONFLICT (disaster_id, user_id) WHERE assigned_to IS NULL DO NOTHING",
-                sql,
-            )
-            self.assertEqual(params[0], 1)  # disaster_id = 1
+        cur.assignments.extend(
+            [
+                {"disaster_id": 1, "user_id": 20, "camp_id": 1, "assigned_to": "2026-12-10T00:00:00Z"},
+                {"disaster_id": 1, "user_id": 20, "camp_id": 2, "assigned_to": None},
+            ]
+        )
+        conn = MagicMock()
+        conn.cursor.return_value = cur
 
-        self.assertEqual(len(officer1_camps), 1)
-        self.assertEqual(len(officer2_camps), 1)
-        self.assertNotEqual(officer1_camps, officer2_camps)
+        seed_users(conn)
+        seed_users(conn)
+
+        o1_history = [a for a in cur.assignments if a["user_id"] == 20]
+        self.assertEqual(len(o1_history), 2)  # history preserved, no duplicate active row
+        o2_uid = cur.users["officer2"]["user_id"]
+        o2_active = [a for a in cur.assignments if a["user_id"] == o2_uid and a["assigned_to"] is None]
+        self.assertEqual(len(o2_active), 1)
+        self.assertEqual(o2_active[0]["camp_id"], 1)  # lowest open camp != officer1's active camp (2)
 
 
 if __name__ == "__main__":
