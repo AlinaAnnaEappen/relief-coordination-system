@@ -69,17 +69,28 @@ class TestSeedUsers(unittest.TestCase):
         mock_cur = MagicMock()
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
-        # For each of 2 runs: donor district lookup + 4 user RETURNING user_id rows
+        # updated for officer2 (A, Dec 2026): 8 fetchone() calls per run x 2 runs = 16 values
         mock_cur.fetchone.side_effect = [
-            (10,), (1,), (2,), (3,), (4,),
-            (10,), (1,), (2,), (3,), (4,),
+            # Run 1: admin1, officer1, officer2 user_ids
+            (1,), (2,), (3,),
+            # Run 1: officer1 active camp_id, officer2 alternate open camp_id
+            (1,), (2,),
+            # Run 1: hub1 user_id, donor1 district_id, donor1 user_id
+            (4,), (10,), (5,),
+            # Run 2: admin1, officer1, officer2 user_ids
+            (1,), (2,), (3,),
+            # Run 2: officer1 active camp_id, officer2 alternate open camp_id
+            (1,), (2,),
+            # Run 2: hub1 user_id, donor1 district_id, donor1 user_id
+            (4,), (10,), (5,),
         ]
 
         first_count = seed_users(mock_conn)
         second_count = seed_users(mock_conn)
 
-        self.assertEqual(first_count, 4)
-        self.assertEqual(second_count, 4)
+        # officer2 added to DEMO_USERS (A, Dec 2026)
+        self.assertEqual(first_count, 5)
+        self.assertEqual(second_count, 5)
         mock_conn.commit.assert_not_called()
 
         queries = [c[0][0] for c in mock_cur.execute.call_args_list]
@@ -332,8 +343,9 @@ class TestDay1LiveDBIntegration(unittest.TestCase):
         try:
             c1 = seed_users(conn)
             c2 = seed_users(conn)
-            self.assertEqual(c1, 4)
-            self.assertEqual(c2, 4)
+            # officer2 added to DEMO_USERS (A, Dec 2026)
+            self.assertEqual(c1, 5)
+            self.assertEqual(c2, 5)
             with conn.cursor() as cur:
                 cur.execute("SELECT username, password_hash, role FROM users WHERE username IN ('admin1', 'officer1', 'hub1', 'donor1') ORDER BY username;")
                 rows = cur.fetchall()
