@@ -2439,20 +2439,54 @@ class TestDay10LiveDashboardGroundTruth(unittest.TestCase):
             ):
                 client = TestClient(self._main_app)
                 self.assertEqual(client.post("/priority/run", headers={"Accept": "application/json"}).status_code, 200)
-                self.assertEqual(client.post("/allocation/run", headers={"Accept": "application/json"}).status_code, 200)
+                r_alloc = client.post("/allocation/run", headers={"Accept": "application/json"})
+                self.assertEqual(r_alloc.status_code, 200, msg=r_alloc.text)
+                alloc_body = r_alloc.json()
                 self._assert_dashboard_matches_sql(client, cur, disaster_id, "explicit_pair_modes")
                 pair_counts = self._assert_per_pair_stock_and_batches(cur, disaster_id, before_max_alloc_run_id, before_pairs)
                 self.assertGreaterEqual(pair_counts["fully_batched"], 1)
                 self.assertGreaterEqual(pair_counts["no_batches"], 1)
                 self.assertGreaterEqual(pair_counts["partly_batched"], 1)
                 after_pairs = self._snapshot_hub_item_batches(cur)
+
+                # Item 0: fully batched (30 stock, 30 batches, 12 req) -> stock 18, batches 18
                 self.assertEqual(after_pairs[(fx_hub_id, items[0])]["stock"], 18)
                 self.assertEqual(after_pairs[(fx_hub_id, items[0])]["all_batches"], 18)
-                self.assertEqual(after_pairs[(fx_hub_id, items[1])]["stock"], 18)
+                # Item 1: no batches (30 stock, 0 batches, 12 req) -> allocates nothing; stock stays 30, batches 0
+                self.assertEqual(after_pairs[(fx_hub_id, items[1])]["stock"], 30)
                 self.assertEqual(after_pairs[(fx_hub_id, items[1])]["all_batches"], 0)
-                self.assertEqual(after_pairs[(fx_hub_id, items[2])]["stock"], 18)
+                # Item 2: partly batched (30 stock, 10 batches, 12 req) -> allocates only 10; stock 20, batches 0
+                self.assertEqual(after_pairs[(fx_hub_id, items[2])]["stock"], 20)
                 self.assertEqual(after_pairs[(fx_hub_id, items[2])]["all_batches"], 0)
-                print(f"[DAY11 CHECK] explicit_pair_modes counts={pair_counts} OK")
+
+                # Verify allocations & allocation_batches sums match stock/batch deltas (12 + 10 = 22)
+                cur.execute(
+                    """
+                    SELECT a.allocation_id, a.item_id, a.qty, COALESCE(SUM(ab.qty), 0)
+                    FROM allocations a
+                    JOIN allocation_runs ar ON a.run_id = ar.run_id
+                    LEFT JOIN allocation_batches ab ON ab.allocation_id = a.allocation_id
+                    WHERE ar.disaster_id = %s AND ar.run_id > %s
+                    GROUP BY a.allocation_id, a.item_id, a.qty
+                    ORDER BY a.item_id ASC;
+                    """,
+                    (disaster_id, before_max_alloc_run_id),
+                )
+                alloc_rows = cur.fetchall()
+                self.assertEqual(len(alloc_rows), 2)
+                self.assertEqual(sum(int(r[2]) for r in alloc_rows), 22)
+                self.assertEqual(sum(int(r[3]) for r in alloc_rows), 22)
+                for _, _, a_qty, ab_qty in alloc_rows:
+                    self.assertEqual(int(a_qty), int(ab_qty))
+
+                # Skipped units from loose/partly-batched persistence capping are NOT added to run_allocation shortages
+                fx_shortages = [s for s in alloc_body["shortages"] if int(s["camp_id"]) == fx_camp_id]
+                self.assertEqual(fx_shortages, [])
+                print(
+                    f"[DAY11 CHECK] explicit_pair_modes counts={pair_counts} "
+                    f"alloc_sum={sum(int(r[2]) for r in alloc_rows)} "
+                    f"ab_sum={sum(int(r[3]) for r in alloc_rows)} fx_shortages={fx_shortages} OK"
+                )
         finally:
             conn.rollback()
             conn.close()
