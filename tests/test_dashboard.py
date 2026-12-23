@@ -1408,6 +1408,57 @@ class TestDay9MapGroundTruth(unittest.TestCase):
         self.assertIn('id="map-empty-banner"', r.text)
         self.assertIn("map-geojson-data", r.text)
 
+    def test_severe_damage_camp_without_escalated_request_is_emergency(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                d_row = cur.fetchone()
+                if not d_row:
+                    self.skipTest("No disaster row in database")
+                disaster_id = int(d_row[0])
+
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id ASC LIMIT 1;")
+                dist_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('SevereDmg Camp', %s, 9.51, 76.35, 100) RETURNING camp_id;",
+                    (dist_id,),
+                )
+                severe_cid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 50, 4);",
+                    (disaster_id, severe_cid),
+                )
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('ModerateDmg Camp', %s, 9.52, 76.36, 100) RETURNING camp_id;",
+                    (dist_id,),
+                )
+                mod_cid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 50, 3);",
+                    (disaster_id, mod_cid),
+                )
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                r = TestClient(self.app).get("/dashboard?format=json")
+            self.assertEqual(r.status_code, 200)
+            camps_by_id = {
+                f["properties"]["camp_id"]: f["properties"]
+                for f in r.json()["map_geojson"]["features"]
+                if f["properties"]["kind"] == "camp"
+            }
+            self.assertIs(camps_by_id[severe_cid]["emergency"], True)
+            self.assertIs(camps_by_id[mod_cid]["emergency"], False)
+        finally:
+            conn.rollback()
+            conn.close()
+
 
 class _RolledBackDay10ConnProxy:
     """Single-transaction proxy: commit/rollback/close are no-ops; outer test controls rollback."""

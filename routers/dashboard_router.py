@@ -807,7 +807,7 @@ def get_dashboard(
                 )
             camp_geo_rows = cur.fetchall()
 
-            # 7b. Set-based emergency camp flags (open non-draft escalated or override-approved requests)
+            # 7b. Set-based emergency camp flags (open escalated/override requests, combined with damage_level >= 4 below)
             emergency_rows = _safe_preview_query(
                 cur,
                 "dash_camp_emergency",
@@ -955,6 +955,7 @@ def get_dashboard(
             hub_name_raw = _get_val(crow, "assigned_hub_name", 11, None)
             saw_raw = _get_val(crow, "saw_score", 12, None)
             is_sb = bool(_get_val(crow, "is_standby", 8, False))
+            dmg_val = int(_get_val(crow, "damage_level", 6, 1) or 1)
             props: Dict[str, Any] = {
                 "kind": "camp",
                 "id": camp_id_val,
@@ -963,12 +964,12 @@ def get_dashboard(
                 "district": str(_get_val(crow, "district", 2, "")),
                 "occupancy": int(_get_val(crow, "occupancy", 5, 0) or 0),
                 "capacity": int(cap_raw) if cap_raw is not None else None,
-                "damage_level": int(_get_val(crow, "damage_level", 6, 1) or 1),
+                "damage_level": dmg_val,
                 "status": str(_get_val(crow, "status", 7, "open")),
                 "saw_score": float(saw_raw) if saw_raw is not None else None,
                 "assigned_hub_id": int(hub_id_raw) if hub_id_raw is not None else None,
                 "assigned_hub_name": str(hub_name_raw) if hub_name_raw is not None else None,
-                "emergency": camp_id_val in emergency_camp_ids,
+                "emergency": (camp_id_val in emergency_camp_ids) or (dmg_val >= 4),
             }
             if include_standby or is_sb:
                 props["standby"] = is_sb
