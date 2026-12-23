@@ -604,6 +604,13 @@ class TestCampSetupAssessmentRoutes(unittest.TestCase):
     def setUp(self):
         self.orig_bypass = config.DEV_BYPASS_LOGIN
         config.DEV_BYPASS_LOGIN = False
+        self.users = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": None},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Officer 1", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None, "district": "Alappuzha"},
+        }
+        resolve_patcher = patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid))
+        resolve_patcher.start()
+        self.addCleanup(resolve_patcher.stop)
         self.officer_cookie = serializer.dumps(
             make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
         )
@@ -833,6 +840,13 @@ class TestCampsPaginationAndFilters(unittest.TestCase):
     def setUp(self):
         self.orig_bypass = config.DEV_BYPASS_LOGIN
         config.DEV_BYPASS_LOGIN = False
+        self.users = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": None},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Officer 1", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None, "district": "Alappuzha"},
+        }
+        resolve_patcher = patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: self.users.get(uid))
+        resolve_patcher.start()
+        self.addCleanup(resolve_patcher.stop)
         self.officer_cookie = serializer.dumps(
             make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer", "camp_id": 1, "disaster_id": 1})
         )
