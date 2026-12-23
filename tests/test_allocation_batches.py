@@ -6,20 +6,22 @@ by batched total (preventing loose stock allocation), and idempotency/schema par
 for migrations/006_allocation_batches.sql and schema.sql.
 """
 
+import io
 import os
 import re
 import sys
 import unittest
+from contextlib import redirect_stdout
 from datetime import date
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from engines.allocation_engine import run_allocation
-from seed.backfill_legacy_batches import backfill_legacy_batches
+from seed.backfill_legacy_batches import backfill_legacy_batches, main as backfill_main
 
 
 class TestAllocationBatches(unittest.TestCase):
@@ -336,6 +338,51 @@ class TestAllocationBatches(unittest.TestCase):
             if "INSERT INTO stock_movements" in c.args[0]
         ]
         self.assertEqual(movement_inserts, [(2, 11, 30)])
+
+    def test_backfill_legacy_batches_dry_run_rolls_back_never_commits(self):
+        def _make_conn():
+            conn = MagicMock()
+            cur = MagicMock()
+            conn.cursor.return_value.__enter__.return_value = cur
+            cur.fetchone.side_effect = [
+                (222, 0, 0),
+                (222, 2, 2),
+            ]
+            cur.fetchall.side_effect = [
+                [(1, 10, 50), (2, 11, 25)],
+                [(1, 10, 50, 0, 50), (2, 11, 25, 0, 25)],
+                [],
+            ]
+            return conn
+
+        normal_conn = _make_conn()
+        with redirect_stdout(io.StringIO()):
+            normal_summary = backfill_legacy_batches(normal_conn, dry_run=False)
+        normal_conn.commit.assert_called_once()
+        normal_conn.rollback.assert_not_called()
+
+        dry_conn = _make_conn()
+        dry_stdout = io.StringIO()
+        with redirect_stdout(dry_stdout):
+            dry_summary = backfill_legacy_batches(dry_conn, dry_run=True)
+        dry_conn.rollback.assert_called_once()
+        dry_conn.commit.assert_not_called()
+        self.assertEqual(dry_summary, normal_summary)
+        dry_output = dry_stdout.getvalue()
+        self.assertIn("Before counts:", dry_output)
+        self.assertIn("After counts:", dry_output)
+        self.assertIn("negative_gaps:", dry_output)
+        self.assertIn("remaining_divergence:", dry_output)
+        self.assertIn("DRY RUN: rolled back", dry_output)
+
+        cli_conn = _make_conn()
+        cli_stdout = io.StringIO()
+        with patch("seed.backfill_legacy_batches.get_conn", return_value=cli_conn), redirect_stdout(cli_stdout):
+            backfill_main(["--dry-run"])
+        cli_conn.rollback.assert_called_once()
+        cli_conn.commit.assert_not_called()
+        cli_conn.close.assert_called_once()
+        self.assertIn("DRY RUN: rolled back", cli_stdout.getvalue())
 
 
 if __name__ == "__main__":

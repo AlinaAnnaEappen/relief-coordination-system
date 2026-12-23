@@ -10,9 +10,10 @@ batch divergence (SUM(stock_batches.qty_remaining) != stock.qty_available where
 batches already exist) is reported without modifying existing rows.
 """
 
+import argparse
 import os
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -38,10 +39,24 @@ def _fetch_table_counts(cur) -> Dict[str, int]:
     }
 
 
-def backfill_legacy_batches(conn) -> Dict[str, Any]:
+def _print_summary(summary: Dict[str, Any], dry_run: bool = False) -> None:
+    print("Before counts:", summary["before_counts"])
+    print("After counts: ", summary["after_counts"])
+    print(
+        f"Inserted: stock_batches={summary['batches_inserted']}, "
+        f"stock_movements={summary['movements_inserted']}"
+    )
+    print("negative_gaps:", summary["negative_gaps"])
+    print("remaining_divergence:", summary["remaining_divergence"])
+    if dry_run:
+        print("DRY RUN: rolled back")
+
+
+def backfill_legacy_batches(conn, dry_run: bool = False) -> Dict[str, Any]:
     """
     Backfill unbatched positive stock rows and positive ledger opening gaps in one
     ACID transaction, returning counts plus negative_gaps and remaining_divergence.
+    When ``dry_run`` is True, prints counts/lists and rolls back instead of committing.
     """
     try:
         with conn.cursor() as cur:
@@ -150,36 +165,41 @@ def backfill_legacy_batches(conn) -> Dict[str, Any]:
 
             after_counts = _fetch_table_counts(cur)
 
-        conn.commit()
+        summary = {
+            "before_counts": before_counts,
+            "after_counts": after_counts,
+            "batches_inserted": batches_inserted,
+            "movements_inserted": movements_inserted,
+            "negative_gaps": negative_gaps,
+            "remaining_divergence": remaining_divergence,
+        }
+        if dry_run:
+            _print_summary(summary, dry_run=True)
+            conn.rollback()
+        else:
+            _print_summary(summary, dry_run=False)
+            conn.commit()
     except Exception:
         conn.rollback()
         raise
 
-    return {
-        "before_counts": before_counts,
-        "after_counts": after_counts,
-        "batches_inserted": batches_inserted,
-        "movements_inserted": movements_inserted,
-        "negative_gaps": negative_gaps,
-        "remaining_divergence": remaining_divergence,
-    }
+    return summary
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Backfill legacy stock batches and positive opening ledger gaps.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run all inserts inside a transaction, print counts and divergence lists, then roll back.",
+    )
+    args = parser.parse_args(argv)
+
     conn = get_conn()
     try:
-        summary = backfill_legacy_batches(conn)
+        backfill_legacy_batches(conn, dry_run=args.dry_run)
     finally:
         conn.close()
-
-    print("Before counts:", summary["before_counts"])
-    print("After counts: ", summary["after_counts"])
-    print(
-        f"Inserted: stock_batches={summary['batches_inserted']}, "
-        f"stock_movements={summary['movements_inserted']}"
-    )
-    print("negative_gaps:", summary["negative_gaps"])
-    print("remaining_divergence:", summary["remaining_divergence"])
 
 
 if __name__ == "__main__":
