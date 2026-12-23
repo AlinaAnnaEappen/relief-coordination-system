@@ -350,6 +350,66 @@ class TestAllocationEngine(unittest.TestCase):
             [{"camp_id": 2, "item_id": 5, "unmet_qty": 20, "reason": "exhausted_by_priority"}],
         )
 
+    def test_run_allocation_excludes_expired_batch_and_writes_no_allocation_batches(self):
+        # 1) Normal run where expired batch (< CURRENT_DATE) is subtracted from hub_stock
+        conn1 = MagicMock()
+        cur1 = MagicMock()
+        conn1.cursor.return_value.__enter__.return_value = cur1
+        cur1.fetchone.side_effect = [
+            {"disaster_id": 1},
+            {"run_id": 78},
+        ]
+        cur1.fetchall.side_effect = [
+            [{"camp_id": 1, "rank": 1, "score": 80.0}],
+            [{"camp_id": 1, "item_id": 5, "still_needed": 25, "has_emergency": False, "has_override": False}],
+            [],
+            [{"camp_id": 1, "hub_id": 1}],
+            [],
+            [{"camp_id": 1, "hub_id": 1, "metres": 100.0}],
+        ]
+
+        summary1 = run_allocation(conn1, priority_run_id=10, user_id=1, disaster_id=1)
+        conn1.commit.assert_called_once()
+        self.assertEqual(summary1["allocations_count"], 0)
+        self.assertEqual(summary1["allocations"], [])
+        self.assertEqual(
+            summary1["shortages"],
+            [{"camp_id": 1, "item_id": 5, "unmet_qty": 25, "reason": "no_stock"}],
+        )
+        sqls1 = "\n".join(c.args[0] for c in cur1.execute.call_args_list)
+        self.assertIn("expiry_date < CURRENT_DATE", sqls1)
+        self.assertNotIn("INSERT INTO allocation_batches", sqls1)
+
+        # 2) Even if hub_stock reports stock, candidate_batches excludes expiry_date < CURRENT_DATE
+        # so effective_qty becomes 0 and no allocations or allocation_batches rows are written.
+        conn2 = MagicMock()
+        cur2 = MagicMock()
+        conn2.cursor.return_value.__enter__.return_value = cur2
+        cur2.fetchone.side_effect = [
+            {"disaster_id": 1},
+            {"qty_available": 25},
+            {"run_id": 79},
+        ]
+        cur2.fetchall.side_effect = [
+            [{"camp_id": 1, "rank": 1, "score": 80.0}],
+            [{"camp_id": 1, "item_id": 5, "still_needed": 25, "has_emergency": False, "has_override": False}],
+            [{"hub_id": 1, "item_id": 5, "qty_usable": 25}],
+            [{"camp_id": 1, "hub_id": 1}],
+            [],
+            [{"camp_id": 1, "hub_id": 1, "metres": 100.0}],
+            [],  # candidate_batches excludes expired batch (< CURRENT_DATE)
+            [{"request_id": 50, "request_item_id": 500, "qty_requested": 25, "qty_allocated": 0}],
+        ]
+
+        summary2 = run_allocation(conn2, priority_run_id=10, user_id=1, disaster_id=1)
+        conn2.commit.assert_called_once()
+        self.assertEqual(summary2["allocations_count"], 0)
+        self.assertEqual(summary2["allocations"], [])
+        sqls2 = "\n".join(c.args[0] for c in cur2.execute.call_args_list)
+        self.assertIn("expiry_date >= CURRENT_DATE", sqls2)
+        self.assertNotIn("INSERT INTO allocations", sqls2)
+        self.assertNotIn("INSERT INTO allocation_batches", sqls2)
+
 
 class TestMemberDRouterPermissions(unittest.TestCase):
     """Verifies RBAC and endpoint routing for Member D endpoints."""

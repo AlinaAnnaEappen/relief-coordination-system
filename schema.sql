@@ -373,6 +373,17 @@ CREATE TABLE allocations (
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE allocation_batches (
+  allocation_batch_id SERIAL PRIMARY KEY,
+  allocation_id       INT NOT NULL REFERENCES allocations(allocation_id) ON DELETE CASCADE,
+  batch_id            INT NOT NULL REFERENCES stock_batches(batch_id),
+  donation_id         INT REFERENCES donations(donation_id),
+  expiry_date         DATE,
+  qty                 INT NOT NULL CHECK (qty > 0),
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (allocation_id, batch_id)
+);
+
 CREATE TABLE stock_movements (
   movement_id    SERIAL PRIMARY KEY,
   hub_id         INT NOT NULL REFERENCES disaster_hubs(hub_id),
@@ -412,3 +423,4 @@ CREATE INDEX idx_donations_disaster_status       ON donations(disaster_id, statu
 CREATE INDEX idx_allocations_run_camp            ON allocations(run_id, camp_id);
 CREATE INDEX idx_hub_transfers_disaster_status   ON hub_transfers(disaster_id, status);
 CREATE INDEX idx_hub_transfer_batches_transfer_id ON hub_transfer_batches(transfer_id);
+CREATE INDEX idx_allocation_batches_allocation_id ON allocation_batches(allocation_id);

@@ -642,7 +642,7 @@ def run_allocation(
                 # Lock FEFO batches and open requests before any stock or batch deduction
                 cur.execute(
                     """
-                    SELECT batch_id, qty_remaining
+                    SELECT batch_id, donation_id, expiry_date, qty_remaining
                     FROM stock_batches
                     WHERE hub_id = %s
                       AND item_id = %s
@@ -679,7 +679,11 @@ def run_allocation(
                     max(0, int(req_item["qty_requested"]) - int(req_item["qty_allocated"]))
                     for req_item in open_req_items
                 )
-                effective_qty = min(int(alloc_qty), total_open_here)
+                total_batched_here = sum(
+                    max(0, int(batch_row["qty_remaining"]))
+                    for batch_row in candidate_batches
+                )
+                effective_qty = min(int(alloc_qty), total_open_here, total_batched_here)
                 if effective_qty <= 0:
                     continue
 
@@ -693,20 +697,12 @@ def run_allocation(
                     (effective_qty, hid, iid),
                 )
 
-                # FEFO batch deduction if batches exist
-                batch_rem = effective_qty
-                for b in candidate_batches:
-                    if batch_rem <= 0:
-                        break
-                    take_b = min(batch_rem, int(b["qty_remaining"]))
-                    cur.execute(
-                        "UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s;",
-                        (take_b, b["batch_id"]),
-                    )
-                    batch_rem -= take_b
-
                 qty_left_to_assign = effective_qty
                 persisted_entry_qty = 0
+                batch_cursor = 0
+                current_batch_avail = int(candidate_batches[0]["qty_remaining"]) if candidate_batches else 0
+                total_batch_taken_here = 0
+
                 for req_item in open_req_items:
                     req_id = req_item["request_id"]
                     ri_id = req_item["request_item_id"]
@@ -741,12 +737,54 @@ def run_allocation(
                             (hid, iid, -assign_here, alloc_id, user_id),
                         )
 
+                        take_rem = assign_here
+                        while take_rem > 0 and batch_cursor < len(candidate_batches):
+                            if current_batch_avail <= 0:
+                                batch_cursor += 1
+                                if batch_cursor < len(candidate_batches):
+                                    current_batch_avail = int(candidate_batches[batch_cursor]["qty_remaining"])
+                                continue
+                            batch_row = candidate_batches[batch_cursor]
+                            take_b = min(take_rem, current_batch_avail)
+                            cur.execute(
+                                "UPDATE stock_batches SET qty_remaining = qty_remaining - %s WHERE batch_id = %s;",
+                                (take_b, batch_row["batch_id"]),
+                            )
+                            cur.execute(
+                                """
+                                INSERT INTO allocation_batches (
+                                    allocation_id, batch_id, donation_id, expiry_date, qty
+                                )
+                                VALUES (%s, %s, %s, %s, %s);
+                                """,
+                                (
+                                    alloc_id,
+                                    batch_row["batch_id"],
+                                    batch_row.get("donation_id"),
+                                    batch_row.get("expiry_date"),
+                                    take_b,
+                                ),
+                            )
+                            current_batch_avail -= take_b
+                            take_rem -= take_b
+                            total_batch_taken_here += take_b
+                            if current_batch_avail == 0:
+                                batch_cursor += 1
+                                if batch_cursor < len(candidate_batches):
+                                    current_batch_avail = int(candidate_batches[batch_cursor]["qty_remaining"])
+
                         affected_request_ids.add(req_id)
                         qty_left_to_assign -= assign_here
                         persisted_entry_qty += assign_here
 
                     if qty_left_to_assign <= 0:
                         break
+
+                if total_batch_taken_here != effective_qty or persisted_entry_qty != effective_qty:
+                    raise ValueError(
+                        f"Allocation batch reconciliation failed at Hub #{hid} Item #{iid}: "
+                        f"batch takes ({total_batch_taken_here}) != effective_qty ({effective_qty})."
+                    )
 
                 if persisted_entry_qty > 0:
                     persisted_allocations.append(
