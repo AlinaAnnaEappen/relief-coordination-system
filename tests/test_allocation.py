@@ -410,6 +410,46 @@ class TestAllocationEngine(unittest.TestCase):
         self.assertNotIn("INSERT INTO allocations", sqls2)
         self.assertNotIn("INSERT INTO allocation_batches", sqls2)
 
+    def test_run_allocation_blocked_assigned_and_inactive_hub_falls_back_to_active_hub(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+        cur.fetchone.side_effect = [
+            {"disaster_id": 1},
+            {"qty_available": 30},
+            {"run_id": 80},
+            {"allocation_id": 950},
+        ]
+        cur.fetchall.side_effect = [
+            [{"camp_id": 1, "rank": 1, "score": 80.0}],
+            [{"camp_id": 1, "item_id": 5, "still_needed": 30, "has_emergency": False, "has_override": False}],
+            # Hub 2 is closer than Hub 3, but excluded by dh.status = 'active'
+            [{"hub_id": 1, "item_id": 5, "qty_usable": 30}, {"hub_id": 3, "item_id": 5, "qty_usable": 30}],
+            [{"camp_id": 1, "hub_id": 1}],
+            [{"camp_id": 1, "hub_id": 1}],  # assigned Hub 1 blocked for Camp 1
+            [{"camp_id": 1, "hub_id": 1, "metres": 100.0}, {"camp_id": 1, "hub_id": 3, "metres": 800.0}],
+            [{"batch_id": 31, "donation_id": 1, "expiry_date": None, "qty_remaining": 30}],
+            [{"request_id": 50, "request_item_id": 500, "qty_requested": 30, "qty_allocated": 0}],
+            [{"qty_requested": 30, "qty_allocated": 30, "approval_status": "approved"}],
+        ]
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=1)
+        conn.commit.assert_called_once()
+        self.assertEqual(summary["allocations"], [{"camp_id": 1, "hub_id": 3, "item_id": 5, "qty": 30}])
+        self.assertFalse(any(a["hub_id"] in (1, 2) for a in summary["allocations"]))
+
+        sqls = [c.args[0] for c in cur.execute.call_args_list]
+        hub_stock_sql = next(s for s in sqls if "FROM stock s" in s and "JOIN disaster_hubs dh" in s)
+        self.assertIn("dh.status = 'active'", hub_stock_sql)
+
+        alloc_insert_params = [
+            c.args[1] for c in cur.execute.call_args_list if "INSERT INTO allocations" in c.args[0]
+        ]
+        self.assertEqual(len(alloc_insert_params), 1)
+        # params = (alloc_run_id, cid, hid, iid, ri_id, assign_here)
+        self.assertEqual(alloc_insert_params[0][2], 3)
+        self.assertNotIn(alloc_insert_params[0][2], (1, 2))
+
 
 class TestMemberDRouterPermissions(unittest.TestCase):
     """Verifies RBAC and endpoint routing for Member D endpoints."""
