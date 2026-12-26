@@ -11,10 +11,12 @@ import builtins
 from contextlib import contextmanager
 import csv
 import datetime
+import json
 import math
 import os
 import random
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -1287,6 +1289,319 @@ class TestDay8QrfDeterminism(unittest.TestCase):
         self.assertEqual(res1, res2)
         self.assertLessEqual(res1["low"], res1["median"])
         self.assertLessEqual(res1["median"], res1["high"])
+
+
+class TestDay14RetrainAndConcurrency(unittest.TestCase):
+
+    def setUp(self):
+        self.original_has_qrf = forecast_engine.HAS_QRF
+        _reset_qrf_probe()
+        clear_model_cache()
+
+    def tearDown(self):
+        forecast_engine.HAS_QRF = self.original_has_qrf
+        _reset_qrf_probe()
+        clear_model_cache()
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_id_collision_offset_in_copy_before_evaluating(self):
+        synth = generate_synthetic_history(seed=42, n_days=4, n_camps=50)
+        # Real camp IDs deliberately collide with synthetic IDs 1, 2, 15, 50
+        colliding_real = []
+        for cid in (1, 2, 15, 50):
+            for day in range(4):
+                colliding_real.append(
+                    {
+                        "camp_id": cid,
+                        "day_index": day,
+                        "item_code": "FW01",
+                        "item_group": "FW",
+                        "occupancy": 120 + cid,
+                        "vulnerable_share": 0.25,
+                        "damage_level": 3,
+                        "access_difficulty": 2,
+                        "demand_qty": 360 + cid,
+                        "is_synthetic": False,
+                    }
+                )
+        blended = synth + colliding_real
+        orig_real_ids = [r["camp_id"] for r in colliding_real]
+
+        copied = forecast_engine._offset_real_camp_ids_for_eval(blended)
+        # Input rows must remain unmutated
+        self.assertEqual([r["camp_id"] for r in colliding_real], orig_real_ids)
+
+        copied_synth_ids = {r["camp_id"] for r in copied if r["is_synthetic"]}
+        copied_real_ids = {r["camp_id"] for r in copied if not r["is_synthetic"]}
+        self.assertTrue(copied_synth_ids.isdisjoint(copied_real_ids))
+        self.assertEqual(len(copied_synth_ids), 50)
+        self.assertEqual(len(copied_real_ids), 4)
+
+        metrics = evaluate_models(rows=blended, seed=42)
+        # 50 synthetic + 4 colliding real camps must evaluate as 54 distinct camps
+        self.assertEqual(metrics["train_camps"] + metrics["holdout_camps"], 54)
+        self.assertTrue(set(metrics["train_camp_ids"]).isdisjoint(set(metrics["holdout_camp_ids"])))
+        self.assertTrue(math.isfinite(metrics["qrf_mae"]))
+        self.assertTrue(math.isfinite(metrics["baseline_mae"]))
+        self.assertTrue(math.isfinite(metrics["interval_coverage_80"]))
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_retrain_with_zero_real_rows_and_subsequent_daily_update_auto_retrain(self):
+        counts = {"updates": 0, "pilot": []}
+        conn = _FakeConn(
+            [
+                ("n_updates_total", lambda _s, _p: [(counts["updates"],)]),
+                ("WITH daily_req AS", lambda _s, _p: list(counts["pilot"])),
+            ]
+        )
+        v0 = forecast_engine._MODEL_CACHE_VERSION
+        res = forecast_engine.retrain_forecast_model(conn=conn, disaster_id=1)
+        json.dumps(res, allow_nan=False)
+
+        self.assertEqual(res["status"], "retrained")
+        self.assertTrue(res["qrf_usable"])
+        self.assertGreater(res["model_version"], v0)
+        self.assertGreater(res["training_rows"]["synthetic"], 0)
+        self.assertEqual(res["training_rows"]["real"], 0)
+        self.assertIsNone(res["real_data_error"])
+        self.assertIsNotNone(res["metrics"])
+        self.assertTrue(math.isfinite(res["metrics"]["qrf_mae"]))
+        self.assertTrue(math.isfinite(res["metrics"]["baseline_mae"]))
+        self.assertTrue(math.isfinite(res["metrics"]["interval_coverage_80"]))
+        self.assertTrue(res["metrics"]["is_synthetic"])
+
+        # Subsequent forecast with same count_sig reuses cached model
+        with patch.object(forecast_engine, "train_qrf", wraps=forecast_engine.train_qrf) as spy_train:
+            b1 = get_blended_model(conn=conn, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 0)
+
+            # A new camp_daily_updates row still triggers an automatic retrain
+            counts["updates"] = 1
+            counts["pilot"] = [
+                (12, 0, "FW01", "FW", 140, 20, 10, 2, 3, 2, 2, 400, datetime.date(2026, 12, 2)),
+            ]
+            b2 = get_blended_model(conn=conn, disaster_id=1)
+            self.assertEqual(spy_train.call_count, 1)
+            self.assertIsNot(b1, b2)
+            self.assertEqual(b2["n_real"], 1)
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_failed_retrain_keeps_old_model_and_version(self):
+        old_bundle = get_blended_model(conn=None, disaster_id=1)
+        old_version = forecast_engine._MODEL_CACHE_VERSION
+
+        with patch.object(
+            forecast_engine, "train_qrf", side_effect=RuntimeError("simulated retrain failure")
+        ):
+            with self.assertRaises(RuntimeError):
+                forecast_engine.retrain_forecast_model(conn=None, disaster_id=1)
+
+        self.assertEqual(forecast_engine._MODEL_CACHE_VERSION, old_version)
+        served_after = get_blended_model(conn=None, disaster_id=1)
+        self.assertIs(served_after, old_bundle)
+
+        camp_conn = TestPilotBlendingAndCampForecast()._make_camp_item_conn(
+            camp_exists=True, item_code="FW01", n_updates=5, occupancy=200
+        )
+        fc = forecast_camp_item(camp_conn, disaster_id=1, camp_id=1, item_id=1)
+        self.assertEqual(fc["source"], "qrf")
+        self.assertEqual(set(fc.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_forecasts_not_blocked_during_retrain(self):
+        camp_conn = TestPilotBlendingAndCampForecast()._make_camp_item_conn(
+            camp_exists=True, item_code="FW01", n_updates=5, occupancy=200
+        )
+        old_bundle = get_blended_model(conn=camp_conn, disaster_id=1)
+        old_version = forecast_engine._MODEL_CACHE_VERSION
+
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        real_train = forecast_engine.train_qrf
+        train_calls = {"n": 0}
+        retrain_out = {}
+
+        def _blocking_train(*args, **kwargs):
+            train_calls["n"] += 1
+            if train_calls["n"] == 1:
+                started_evt.set()
+                release_evt.wait(timeout=10.0)
+            return real_train(*args, **kwargs)
+
+        def _worker():
+            retrain_out["res"] = forecast_engine.retrain_forecast_model(conn=camp_conn, disaster_id=1)
+
+        with patch.object(forecast_engine, "train_qrf", side_effect=_blocking_train):
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            self.assertTrue(started_evt.wait(timeout=5.0))
+
+            # While retrain is mid-flight, forecast_camp_item must return promptly via old model
+            t0 = time.perf_counter()
+            fc = forecast_camp_item(camp_conn, disaster_id=1, camp_id=1, item_id=1)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(fc["source"], "qrf")
+            self.assertEqual(set(fc.keys()), set(FORECAST_CAMP_ITEM_CONTRACT_KEYS))
+            self.assertEqual(forecast_engine._MODEL_CACHE_VERSION, old_version)
+            self.assertIs(get_blended_model(conn=camp_conn, disaster_id=1), old_bundle)
+
+            release_evt.set()
+            t.join(timeout=15.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual(retrain_out["res"]["status"], "retrained")
+        self.assertGreater(forecast_engine._MODEL_CACHE_VERSION, old_version)
+        self.assertIsNot(get_blended_model(conn=camp_conn, disaster_id=1), old_bundle)
+
+    def test_retrain_when_qrf_unusable_returns_baseline_and_null_metrics(self):
+        forecast_engine.HAS_QRF = False
+        _reset_qrf_probe()
+        res = forecast_engine.retrain_forecast_model(conn=None, disaster_id=1)
+        json.dumps(res, allow_nan=False)
+        self.assertEqual(res["status"], "baseline_fallback")
+        self.assertFalse(res["qrf_usable"])
+        self.assertIsNone(res["metrics"])
+        self.assertGreater(res["training_rows"]["synthetic"], 0)
+        self.assertEqual(res["training_rows"]["real"], 0)
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_retrain_forecast_model_with_real_rows_gt_zero(self):
+        pilot_rows = [
+            (1, 0, "FW01", "FW", 160, 20, 10, 2, 3, 2, 2, 440, datetime.date(2026, 12, 1)),
+            (2, 1, "FW01", "FW", 210, 25, 15, 3, 2, 3, 2, 590, datetime.date(2026, 12, 2)),
+            (105, 2, "FW02", "FW", 180, 15, 10, 1, 2, 2, 1, 72, datetime.date(2026, 12, 3)),
+        ]
+        conn = _FakeConn(
+            [
+                ("n_updates_total", lambda _s, _p: [(3,)]),
+                ("WITH daily_req AS", lambda _s, _p: list(pilot_rows)),
+            ]
+        )
+        res = forecast_engine.retrain_forecast_model(conn=conn, disaster_id=1)
+        json.dumps(res, allow_nan=False)
+        self.assertEqual(res["status"], "retrained")
+        self.assertTrue(res["qrf_usable"])
+        self.assertGreater(res["training_rows"]["real"], 0)
+        self.assertEqual(res["training_rows"]["real"], 3)
+        self.assertGreater(res["training_rows"]["synthetic"], 0)
+        self.assertIsNotNone(res["metrics"])
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_five_threads_cold_start_single_flight_trains_once_outside_lock(self):
+        barrier = threading.Barrier(5)
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        real_train = forecast_engine.train_qrf
+        lock_free_checks = []
+        results = [None] * 5
+
+        def _controlled_train(*args, **kwargs):
+            acquired = forecast_engine._MODEL_TRAIN_LOCK.acquire(blocking=False)
+            if acquired:
+                forecast_engine._MODEL_TRAIN_LOCK.release()
+            lock_free_checks.append(acquired)
+            started_evt.set()
+            release_evt.wait(timeout=10.0)
+            return real_train(*args, **kwargs)
+
+        def _worker(idx):
+            barrier.wait(timeout=5.0)
+            results[idx] = get_blended_model(conn=None, disaster_id=1)
+
+        with patch.object(forecast_engine, "train_qrf", side_effect=_controlled_train) as spy_train:
+            threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(5)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started_evt.wait(timeout=5.0))
+            release_evt.set()
+            for t in threads:
+                t.join(timeout=15.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(spy_train.call_count, 1)
+        self.assertEqual(lock_free_checks, [True])
+        self.assertEqual(len({id(b) for b in results}), 1)
+        self.assertIsNotNone(results[0])
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_five_threads_after_daily_update_trains_once_others_get_old_model_immediately(self):
+        counts = {"updates": 0, "pilot": []}
+
+        def _sig(_s, _p):
+            return [(counts["updates"],)]
+
+        def _pilot(_s, _p):
+            return list(counts["pilot"])
+
+        conn = _FakeConn(
+            [
+                ("n_updates_total", _sig),
+                ("WITH daily_req AS", _pilot),
+            ]
+        )
+        old_bundle = get_blended_model(conn=conn, disaster_id=1)
+        self.assertEqual(old_bundle["n_real"], 0)
+
+        # Simulate a new camp_daily_updates row arriving
+        counts["updates"] = 1
+        counts["pilot"] = [
+            (10, 0, "FW01", "FW", 150, 20, 10, 2, 3, 2, 2, 410, datetime.date(2026, 12, 1)),
+        ]
+
+        barrier = threading.Barrier(5)
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        four_done_evt = threading.Event()
+        results_lock = threading.Lock()
+        early_results = []
+        all_results = {}
+        lock_free_checks = []
+        real_train = forecast_engine.train_qrf
+
+        def _controlled_train(*args, **kwargs):
+            acquired = forecast_engine._MODEL_TRAIN_LOCK.acquire(blocking=False)
+            if acquired:
+                forecast_engine._MODEL_TRAIN_LOCK.release()
+            lock_free_checks.append(acquired)
+            started_evt.set()
+            release_evt.wait(timeout=10.0)
+            return real_train(*args, **kwargs)
+
+        def _worker(idx):
+            barrier.wait(timeout=5.0)
+            res = get_blended_model(conn=conn, disaster_id=1)
+            with results_lock:
+                all_results[idx] = res
+                if not release_evt.is_set():
+                    early_results.append((idx, res))
+                    if len(early_results) == 4:
+                        four_done_evt.set()
+
+        with patch.object(forecast_engine, "train_qrf", side_effect=_controlled_train) as spy_train:
+            threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(5)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started_evt.wait(timeout=5.0))
+            # All 4 non-training callers must return the old model BEFORE training is released
+            self.assertTrue(four_done_evt.wait(timeout=5.0))
+            self.assertEqual(len(early_results), 4)
+            for _idx, b in early_results:
+                self.assertIs(b, old_bundle)
+
+            release_evt.set()
+            for t in threads:
+                t.join(timeout=15.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(spy_train.call_count, 1)
+        self.assertEqual(lock_free_checks, [True])
+        leader_results = [res for idx, res in all_results.items() if idx not in {i for i, _ in early_results}]
+        self.assertEqual(len(leader_results), 1)
+        new_bundle = leader_results[0]
+        self.assertIsNot(new_bundle, old_bundle)
+        self.assertEqual(new_bundle["n_real"], 1)
+        self.assertIs(get_blended_model(conn=conn, disaster_id=1), new_bundle)
 
 
 if __name__ == "__main__":

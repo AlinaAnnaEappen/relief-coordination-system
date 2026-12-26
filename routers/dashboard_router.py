@@ -17,17 +17,21 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from fastapi.templating import Jinja2Templates
 import psycopg2.extras
 
 from database import get_conn
-from deps import require_role
-from engines.forecast_engine import get_forecast_vs_actual
+from deps import get_active_disaster_id, require_role
+from engines.forecast_engine import (
+    COLD_START_MIN_UPDATES,
+    get_forecast_vs_actual,
+    retrain_forecast_model,
+)
 
-router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+router = APIRouter(tags=["dashboard"])
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _TEMPLATE_DIR = _PROJECT_ROOT / "templates"
@@ -175,7 +179,7 @@ def _safe_preview_query(cur, sp_name: str, sql: str, params: tuple[Any, ...]) ->
         return []
 
 
-@router.get("")
+@router.get("/dashboard")
 def get_dashboard(
     request: Request,
     disaster_id: Optional[int] = Query(None),
@@ -1054,3 +1058,79 @@ def _render_dashboard_response(
             "current_user": user,
         },
     )
+
+
+@router.post("/admin/forecast/retrain")
+def retrain_forecast_endpoint(
+    user: Dict[str, Any] = Depends(require_role("admin")),
+):
+    """
+    Admin-only endpoint to force-retrain the blended QRF model and report holdout
+    metrics plus open-camp forecast coverage. Read-only on the database.
+    """
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            active_did = int(get_active_disaster_id(cur))
+            cur.execute(
+                """
+                WITH update_counts AS (
+                    SELECT camp_id, COUNT(*) AS n_updates
+                    FROM camp_daily_updates
+                    WHERE disaster_id = %s
+                    GROUP BY camp_id
+                )
+                SELECT
+                    COUNT(*) AS open_camps,
+                    COUNT(*) FILTER (WHERE COALESCE(uc.n_updates, 0) >= %s) AS qrf_eligible_camps
+                FROM disaster_camps dc
+                LEFT JOIN update_counts uc ON uc.camp_id = dc.camp_id
+                WHERE dc.disaster_id = %s
+                  AND dc.status = 'open';
+                """,
+                (active_did, COLD_START_MIN_UPDATES, active_did),
+            )
+            camp_cnt_row = cur.fetchone()
+
+        open_camps = max(0, int(_get_val(camp_cnt_row, "open_camps", 0, 0) or 0))
+        qrf_eligible = min(
+            open_camps,
+            max(0, int(_get_val(camp_cnt_row, "qrf_eligible_camps", 1, 0) or 0)),
+        )
+
+        retrain_result = retrain_forecast_model(conn=conn, disaster_id=active_did)
+        if retrain_result["qrf_usable"]:
+            camps_by_source = {
+                "qrf_synthetic_pilot": qrf_eligible,
+                "sphere_baseline": max(0, open_camps - qrf_eligible),
+            }
+        else:
+            camps_by_source = {
+                "qrf_synthetic_pilot": 0,
+                "sphere_baseline": open_camps,
+            }
+
+        payload = {
+            "status": retrain_result["status"],
+            "disaster_id": active_did,
+            "model_version": retrain_result["model_version"],
+            "qrf_usable": retrain_result["qrf_usable"],
+            "training_rows": retrain_result["training_rows"],
+            "camps_by_source": camps_by_source,
+            "metrics": retrain_result["metrics"],
+            "real_data_error": retrain_result["real_data_error"],
+        }
+        return JSONResponse(status_code=status.HTTP_200_OK, content=jsonable_encoder(payload))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Forecast retrain failed: {exc}",
+        )
+    finally:
+        conn.close()

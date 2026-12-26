@@ -9,9 +9,12 @@ Unit, contract, scale, auth, and live read-only smoke tests for
 import builtins
 from contextlib import contextmanager
 from datetime import date, datetime
+import json
 import math
 import os
+import re
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -3268,6 +3271,290 @@ class TestDay10cDashboardExtraKeys(unittest.TestCase):
                 limit_ms = _bench_limit(1000.0, 5000.0)
                 self.assertLess(json_warm_median, limit_ms)
                 self.assertLess(html_warm_median, limit_ms)
+        finally:
+            conn.rollback()
+            conn.close()
+
+
+class TestDay14AdminForecastRetrainEndpoint(unittest.TestCase):
+
+    def setUp(self):
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.original_has_qrf = forecast_engine.HAS_QRF if hasattr(self, "original_has_qrf") else None
+        from engines import forecast_engine as _fe
+        self.original_has_qrf = _fe.HAS_QRF
+        _reset_qrf_probe()
+        clear_model_cache()
+        from main import app as main_app
+        self.main_app = main_app
+        self.main_app.dependency_overrides.clear()
+
+    def tearDown(self):
+        from engines import forecast_engine as _fe
+        self.main_app.dependency_overrides.clear()
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        _fe.HAS_QRF = self.original_has_qrf
+        _reset_qrf_probe()
+        clear_model_cache()
+
+    @staticmethod
+    def _make_auth_client(app_obj, role: str, *, user_id: int = 1, username: str = "tester"):
+        client = TestClient(app_obj)
+        token = serializer.dumps(make_session_payload({"user_id": user_id, "username": username, "role": role}))
+        client.cookies.set("session_user", token)
+        return client
+
+    @staticmethod
+    def _make_retrain_conn(*, disaster_id=1, open_camps=6, qrf_eligible=2, real_rows=None, real_err=None):
+        rows = list(real_rows or [])
+        n_upd = qrf_eligible
+
+        def _pilot(_sql, _params):
+            if real_err is not None:
+                raise real_err
+            return rows
+
+        conn = _FakeDashConn(
+            [
+                ("WITH daily_req AS", _pilot),
+                ("n_updates_total", lambda _s, _p: [(n_upd,)]),
+                ("AS qrf_eligible_camps", lambda _s, _p: [(open_camps, qrf_eligible)]),
+                ("ORDER BY (status = 'active')", lambda _s, _p: [(disaster_id,)]),
+            ]
+        )
+        return conn
+
+    def test_auth_admin_200_non_admin_403_unauth_401_and_get_dashboard_unchanged(self):
+        config.DEV_BYPASS_LOGIN = False
+        # Unauthenticated -> 401
+        r_unauth = TestClient(self.main_app).post("/admin/forecast/retrain")
+        self.assertEqual(r_unauth.status_code, 401)
+
+        for role in ("camp_officer", "hub_coordinator", "donor"):
+            with patch.object(
+                deps,
+                "_resolve_user_from_db",
+                return_value={
+                    "user_id": 10,
+                    "username": f"u_{role}",
+                    "role": role,
+                    "disaster_id": 1,
+                    "camp_id": 1,
+                    "hub_id": 1,
+                    "district": "Alappuzha",
+                },
+            ):
+                r_forbid = self._make_auth_client(self.main_app, role).post("/admin/forecast/retrain")
+                self.assertEqual(r_forbid.status_code, 403, msg=f"role={role}")
+
+        conn = self._make_retrain_conn(disaster_id=3, open_camps=6, qrf_eligible=2, real_rows=[])
+        dash_conn = TestDashboardRouterAndGeoJSON()._make_empty_disaster_conn(with_disaster=True)
+        empty_fva = {
+            "disaster_id": 1,
+            "target_date": date.today().isoformat(),
+            "items": [],
+            "totals": {"forecast_low": 0.0, "forecast_median": 0.0, "forecast_high": 0.0, "actual_requested": 0, "n_open_camps": 0},
+            "model": {"is_synthetic_trained": False, "training_rows": {"synthetic": 0, "real": 0}, "has_real_data": False},
+        }
+        with (
+            patch.object(
+                deps,
+                "_resolve_user_from_db",
+                return_value={
+                    "user_id": 1,
+                    "username": "admin1",
+                    "role": "admin",
+                    "disaster_id": 3,
+                    "camp_id": None,
+                    "hub_id": None,
+                    "district": None,
+                },
+            ),
+            patch.object(dashboard_router, "get_conn", return_value=conn),
+        ):
+            client = self._make_auth_client(self.main_app, "admin")
+            r_ok = client.post("/admin/forecast/retrain")
+            self.assertEqual(r_ok.status_code, 200, msg=r_ok.text)
+            body = r_ok.json()
+            json.dumps(body, allow_nan=False)
+            for key in (
+                "status",
+                "disaster_id",
+                "model_version",
+                "qrf_usable",
+                "training_rows",
+                "camps_by_source",
+                "metrics",
+                "real_data_error",
+            ):
+                self.assertIn(key, body)
+            self.assertEqual(body["disaster_id"], 3)
+            self.assertFalse(conn.rolled_back)
+
+            # Confirm SQL executed is strictly read-only
+            all_sqls = [sql for c in conn.cursors for (sql, _) in c.execute_calls]
+            for sql in all_sqls:
+                upper = sql.upper()
+                self.assertIsNone(
+                    re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE)\b", upper),
+                    msg=f"Unexpected write SQL: {sql}",
+                )
+
+        # Verify GET /dashboard?format=json still works unchanged via main.app
+        with (
+            patch.object(
+                deps,
+                "_resolve_user_from_db",
+                return_value={
+                    "user_id": 1,
+                    "username": "admin1",
+                    "role": "admin",
+                    "disaster_id": 1,
+                    "camp_id": None,
+                    "hub_id": None,
+                    "district": None,
+                },
+            ),
+            patch.object(dashboard_router, "get_conn", return_value=dash_conn),
+            patch.object(dashboard_router, "get_forecast_vs_actual", return_value=empty_fva),
+        ):
+            r_dash = self._make_auth_client(self.main_app, "admin").get("/dashboard?format=json")
+            self.assertEqual(r_dash.status_code, 200)
+            dash_body = r_dash.json()
+            for key in ("disaster", "kpis", "forecast_vs_actual", "map_geojson"):
+                self.assertIn(key, dash_body)
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_retrain_0_real_rows_and_id_collision_returns_valid_json(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn_zero = self._make_retrain_conn(disaster_id=7, open_camps=5, qrf_eligible=2, real_rows=[])
+        with patch.object(dashboard_router, "get_conn", return_value=conn_zero):
+            r_zero = TestClient(self.main_app).post("/admin/forecast/retrain")
+        self.assertEqual(r_zero.status_code, 200, msg=r_zero.text)
+        b_zero = r_zero.json()
+        json.dumps(b_zero, allow_nan=False)
+        self.assertEqual(b_zero["status"], "retrained")
+        self.assertTrue(b_zero["qrf_usable"])
+        self.assertEqual(b_zero["disaster_id"], 7)
+        self.assertEqual(b_zero["camps_by_source"], {"qrf_synthetic_pilot": 2, "sphere_baseline": 3})
+        self.assertEqual(b_zero["training_rows"]["real"], 0)
+        self.assertGreater(b_zero["training_rows"]["synthetic"], 0)
+        self.assertIsNone(b_zero["real_data_error"])
+        self.assertIsNotNone(b_zero["metrics"])
+        self.assertTrue(math.isfinite(b_zero["metrics"]["qrf_mae"]))
+        self.assertTrue(math.isfinite(b_zero["metrics"]["baseline_mae"]))
+        self.assertTrue(math.isfinite(b_zero["metrics"]["interval_coverage_80"]))
+
+        # Now blend colliding real camp IDs (1 and 2) alongside synthetic IDs 1..50
+        colliding_rows = [
+            (1, 0, "FW01", "FW", 150, 20, 10, 2, 3, 2, 2, 430, date(2026, 12, 1)),
+            (2, 1, "FW01", "FW", 180, 25, 15, 3, 2, 3, 2, 510, date(2026, 12, 2)),
+        ]
+        conn_col = self._make_retrain_conn(disaster_id=7, open_camps=5, qrf_eligible=2, real_rows=colliding_rows)
+        with patch.object(dashboard_router, "get_conn", return_value=conn_col):
+            r_col = TestClient(self.main_app).post("/admin/forecast/retrain")
+        self.assertEqual(r_col.status_code, 200, msg=r_col.text)
+        b_col = r_col.json()
+        json.dumps(b_col, allow_nan=False)
+        self.assertEqual(b_col["training_rows"]["real"], 2)
+        self.assertGreater(b_col["model_version"], b_zero["model_version"])
+        self.assertIsNotNone(b_col["metrics"])
+
+    def test_retrain_when_qrf_unusable_returns_200_metrics_null_all_camps_baseline(self):
+        from engines import forecast_engine as _fe
+
+        config.DEV_BYPASS_LOGIN = True
+        _fe.HAS_QRF = False
+        _reset_qrf_probe()
+
+        conn = self._make_retrain_conn(disaster_id=4, open_camps=5, qrf_eligible=3, real_rows=[])
+        with patch.object(dashboard_router, "get_conn", return_value=conn):
+            r = TestClient(self.main_app).post("/admin/forecast/retrain")
+        self.assertEqual(r.status_code, 200, msg=r.text)
+        body = r.json()
+        json.dumps(body, allow_nan=False)
+        self.assertEqual(body["status"], "baseline_fallback")
+        self.assertFalse(body["qrf_usable"])
+        self.assertIsNone(body["metrics"])
+        self.assertEqual(body["camps_by_source"], {"qrf_synthetic_pilot": 0, "sphere_baseline": 5})
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_failed_retrain_keeps_old_model_and_concurrent_forecast_unblocked(self):
+        from engines import forecast_engine as _fe
+
+        config.DEV_BYPASS_LOGIN = True
+        old_bundle = get_blended_model(conn=None, disaster_id=1)
+        old_ver = _fe._MODEL_CACHE_VERSION
+
+        # 1) Failed retrain returns 500 and preserves old cached model
+        conn_fail = self._make_retrain_conn(disaster_id=1, open_camps=4, qrf_eligible=1, real_rows=[])
+        with (
+            patch.object(dashboard_router, "get_conn", return_value=conn_fail),
+            patch.object(_fe, "train_qrf", side_effect=RuntimeError("boom")),
+        ):
+            r_fail = TestClient(self.main_app).post("/admin/forecast/retrain")
+        self.assertEqual(r_fail.status_code, 500)
+        self.assertEqual(_fe._MODEL_CACHE_VERSION, old_ver)
+        self.assertIs(get_blended_model(conn=None, disaster_id=1), old_bundle)
+
+        # 2) Concurrent forecast is not blocked while retrain runs outside _MODEL_TRAIN_LOCK
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        real_train = _fe.train_qrf
+        calls = {"n": 0}
+        retrain_resp = {}
+
+        def _slow_train(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started_evt.set()
+                release_evt.wait(timeout=10.0)
+            return real_train(*args, **kwargs)
+
+        conn_retrain = self._make_retrain_conn(disaster_id=1, open_camps=4, qrf_eligible=1, real_rows=[])
+        conn_dash = TestDashboardRouterAndGeoJSON()._make_populated_conn()
+        # Ensure cached old_bundle uses the populated conn's count signature (and stays warmed)
+        old_bundle = get_blended_model(conn=conn_dash, force=True, disaster_id=1)
+        old_ver = _fe._MODEL_CACHE_VERSION
+
+        def _do_retrain():
+            with patch.object(dashboard_router, "get_conn", return_value=conn_retrain):
+                retrain_resp["r"] = TestClient(self.main_app).post("/admin/forecast/retrain")
+
+        with patch.object(_fe, "train_qrf", side_effect=_slow_train):
+            worker = threading.Thread(target=_do_retrain, daemon=True)
+            worker.start()
+            self.assertTrue(started_evt.wait(timeout=5.0))
+
+            t0 = time.perf_counter()
+            with patch.object(dashboard_router, "get_conn", return_value=conn_dash):
+                r_conc = TestClient(self.main_app).get("/dashboard?format=json")
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(r_conc.status_code, 200)
+            self.assertLess(elapsed, 2.0)
+            self.assertIs(get_blended_model(conn=conn_dash, disaster_id=1), old_bundle)
+
+            release_evt.set()
+            worker.join(timeout=15.0)
+            self.assertFalse(worker.is_alive())
+
+        self.assertEqual(retrain_resp["r"].status_code, 200)
+        self.assertGreater(_fe._MODEL_CACHE_VERSION, old_ver)
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_live_read_only_retrain_on_relief_phase2(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            proxy = _RolledBackDay10ConnProxy(conn)
+            t0 = time.perf_counter()
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                r = TestClient(self.main_app).post("/admin/forecast/retrain")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(r.status_code, 200, msg=r.text)
+            body = r.json()
+            json.dumps(body, allow_nan=False)
+            print(f"[DAY14 RETRAIN] elapsed={elapsed_ms:.2f} ms response={json.dumps(body)}")
         finally:
             conn.rollback()
             conn.close()
