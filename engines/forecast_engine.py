@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import math
 import random
 import threading
 import time
@@ -70,8 +71,10 @@ DEFAULT_QRF_PARAMS: Dict[str, Any] = {
 
 _DEFAULT_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _BLENDED_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_IN_FLIGHT_BLENDED_TRAINS: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _MODEL_CACHE_VERSION: int = 0
 _MODEL_TRAIN_LOCK = threading.RLock()
+_RETRAIN_ROWS_TLS = threading.local()
 _WARMUP_STATE_LOCK = threading.Lock()
 _WARMUP_THREAD: Optional[threading.Thread] = None
 
@@ -1131,6 +1134,37 @@ def _mean_pinball_loss(y_true, y_pred, quantile: float) -> float:
     return float(np.mean(loss))
 
 
+def _finite_float_or_none(val: Any, *, digits: int = 4) -> Optional[float]:
+    """Convert numeric metric to a finite rounded float, or None (never NaN/Inf)."""
+    if val is None:
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        return None
+    return round(f, digits)
+
+
+def _offset_real_camp_ids_for_eval(
+    rows: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return a non-mutating copy of ``rows`` with real ``camp_id``s offset past synthetic IDs."""
+    synth_ids = [int(r["camp_id"]) for r in rows if bool(r.get("is_synthetic", False))]
+    real_rows = [r for r in rows if not bool(r.get("is_synthetic", False))]
+    if not synth_ids or not real_rows:
+        return [dict(r) for r in rows]
+
+    real_ids = [int(r["camp_id"]) for r in real_rows]
+    offset = max(0, max(synth_ids) - min(real_ids)) + 1_000_000
+
+    copied: List[Dict[str, Any]] = []
+    for row in rows:
+        row_copy = dict(row)
+        if not bool(row_copy.get("is_synthetic", False)):
+            row_copy["camp_id"] = int(row_copy["camp_id"]) + offset
+        copied.append(row_copy)
+    return copied
+
+
 def evaluate_models(
     seed: int = 42,
     rows: Optional[List[Dict[str, Any]]] = None,
@@ -1154,6 +1188,12 @@ def evaluate_models(
     dataset = generate_synthetic_history(seed=seed) if rows is None else list(rows)
     if not dataset:
         raise ValueError("Cannot evaluate on an empty dataset.")
+
+    # Prevent camp_id collisions (synthetic 1..50 vs real DB camp_ids) when splitting.
+    synth_ids = {int(r["camp_id"]) for r in dataset if bool(r.get("is_synthetic", False))}
+    real_ids = {int(r["camp_id"]) for r in dataset if not bool(r.get("is_synthetic", False))}
+    if synth_ids & real_ids:
+        dataset = _offset_real_camp_ids_for_eval(dataset)
 
     all_camps = sorted({int(r["camp_id"]) for r in dataset})
     if len(all_camps) < 2:
@@ -1498,40 +1538,104 @@ def get_blended_model(
     """
     Return a cached QRF model bundle trained on blended synthetic + pilot rows.
 
-    Uses single-flight locking (``_MODEL_TRAIN_LOCK``) and keys the cache by
-    ``(_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)`` so new
-    ``request_items`` rows never invalidate the cache. Call
-    ``invalidate_model_cache()`` (or pass ``force=True``) to retrain.
+    Uses a per-key single-flight guard (``_IN_FLIGHT_BLENDED_TRAINS``) while
+    running ``load_training_data`` and ``train_qrf`` outside ``_MODEL_TRAIN_LOCK``:
+    - When no model is cached yet, concurrent callers coalesce onto the single
+      leader training and wait for that one training to finish.
+    - When an older cached model exists and a retrain or new ``camp_daily_updates``
+      row triggers retraining, one leader trains while other concurrent callers
+      immediately receive the existing cached model without blocking.
+    - Failed retrains preserve the existing cached model.
     """
+    global _MODEL_CACHE_VERSION
+
     count_sig = _get_real_data_count_signature(conn, disaster_id)
-    with _MODEL_TRAIN_LOCK:
-        cache_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
-        if not force and cache_key in _BLENDED_MODEL_CACHE:
-            cached = _BLENDED_MODEL_CACHE[cache_key]
-            if cached.get("count_signature") == count_sig:
+    base_key = (disaster_id, seed, n_days, n_camps)
+
+    while True:
+        wait_flight: Optional[Dict[str, Any]] = None
+        my_flight: Optional[Dict[str, Any]] = None
+        is_leader = False
+
+        with _MODEL_TRAIN_LOCK:
+            start_version = _MODEL_CACHE_VERSION
+            cache_key = (start_version, disaster_id, seed, n_days, n_camps)
+            cached = _BLENDED_MODEL_CACHE.get(cache_key)
+            if not force and cached is not None and cached.get("count_signature") == count_sig:
                 return cached
 
-        data = load_training_data(
-            conn=conn,
-            disaster_id=disaster_id,
-            seed=seed,
-            n_days=n_days,
-            n_camps=n_camps,
-        )
-        bundle = train_qrf(rows=data["rows"], seed=seed, use_cache=False)
-        bundle["n_synthetic"] = data["n_synthetic"]
-        bundle["n_real"] = data["n_real"]
-        bundle["n_real_camps"] = data["n_real_camps"]
-        bundle["has_real_data"] = data["has_real_data"]
-        bundle["real_data_error"] = data["real_data_error"]
-        bundle["is_synthetic_trained"] = data["n_synthetic"] > 0
-        bundle["count_signature"] = count_sig
-        bundle["model_version"] = _MODEL_CACHE_VERSION
+            existing_flight = _IN_FLIGHT_BLENDED_TRAINS.get(base_key)
+            if existing_flight is not None:
+                if not force and cached is not None:
+                    return cached
+                wait_flight = existing_flight
+            else:
+                my_flight = {
+                    "event": threading.Event(),
+                    "bundle": None,
+                    "error": None,
+                    "is_force": bool(force),
+                }
+                _IN_FLIGHT_BLENDED_TRAINS[base_key] = my_flight
+                is_leader = True
 
-        # Re-read current version key inside lock so bundle stays indexed consistently.
-        store_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
-        _BLENDED_MODEL_CACHE[store_key] = bundle
-        return bundle
+        if not is_leader:
+            assert wait_flight is not None
+            wait_flight["event"].wait()
+            if wait_flight["error"] is not None:
+                raise wait_flight["error"]
+            if force and not wait_flight["is_force"]:
+                continue
+            return wait_flight["bundle"]
+
+        assert my_flight is not None
+        try:
+            data = load_training_data(
+                conn=conn,
+                disaster_id=disaster_id,
+                seed=seed,
+                n_days=n_days,
+                n_camps=n_camps,
+            )
+            bundle = train_qrf(rows=data["rows"], seed=seed, use_cache=False)
+            bundle["n_synthetic"] = data["n_synthetic"]
+            bundle["n_real"] = data["n_real"]
+            bundle["n_real_camps"] = data["n_real_camps"]
+            bundle["has_real_data"] = data["has_real_data"]
+            bundle["real_data_error"] = data["real_data_error"]
+            bundle["is_synthetic_trained"] = data["n_synthetic"] > 0
+            bundle["count_signature"] = count_sig
+            _RETRAIN_ROWS_TLS.rows = data["rows"]
+
+            with _MODEL_TRAIN_LOCK:
+                if force:
+                    _MODEL_CACHE_VERSION += 1
+                    _DEFAULT_MODEL_CACHE.clear()
+                    _BLENDED_MODEL_CACHE.clear()
+                    bundle["model_version"] = _MODEL_CACHE_VERSION
+                    store_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
+                    _BLENDED_MODEL_CACHE[store_key] = bundle
+                elif _MODEL_CACHE_VERSION == start_version:
+                    bundle["model_version"] = _MODEL_CACHE_VERSION
+                    store_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
+                    _BLENDED_MODEL_CACHE[store_key] = bundle
+                else:
+                    cur_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
+                    if cur_key in _BLENDED_MODEL_CACHE:
+                        bundle = _BLENDED_MODEL_CACHE[cur_key]
+                    else:
+                        bundle["model_version"] = _MODEL_CACHE_VERSION
+
+                my_flight["bundle"] = bundle
+                return bundle
+        except BaseException as exc:
+            my_flight["error"] = exc
+            raise
+        finally:
+            with _MODEL_TRAIN_LOCK:
+                if _IN_FLIGHT_BLENDED_TRAINS.get(base_key) is my_flight:
+                    _IN_FLIGHT_BLENDED_TRAINS.pop(base_key, None)
+            my_flight["event"].set()
 
 
 def warmup_model_async(
@@ -2291,3 +2395,90 @@ def interval_coverage(
         1 for t, lo, hi in zip(y_true, low, high) if float(lo) <= float(t) <= float(hi)
     )
     return float(covered / n)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Day 14: Non-Blocking Blended Model Retrain + Holdout Evaluation
+# ---------------------------------------------------------------------------
+
+
+def retrain_forecast_model(
+    conn: Any = None,
+    disaster_id: Optional[int] = None,
+    *,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+) -> Dict[str, Any]:
+    """
+    Force-retrain the blended QRF model (synthetic + real pilot rows) and compute
+    leak-free holdout evaluation metrics (with real camp IDs offset in a copy).
+
+    When ``qrf_usable()`` is False, skips training, leaves cached versions untouched,
+    and returns ``status="baseline_fallback"`` with ``metrics=None`` while still
+    reporting ``training_rows`` and ``real_data_error``. Read-only on ``conn``.
+    """
+    usable = qrf_usable()
+    if not usable:
+        data = load_training_data(
+            conn=conn,
+            disaster_id=disaster_id,
+            seed=seed,
+            n_days=n_days,
+            n_camps=n_camps,
+        )
+        with _MODEL_TRAIN_LOCK:
+            current_version = _MODEL_CACHE_VERSION
+        return {
+            "status": "baseline_fallback",
+            "disaster_id": int(disaster_id) if disaster_id is not None else 0,
+            "model_version": int(current_version),
+            "qrf_usable": False,
+            "training_rows": {
+                "synthetic": int(data["n_synthetic"]),
+                "real": int(data["n_real"]),
+            },
+            "metrics": None,
+            "real_data_error": data.get("real_data_error"),
+        }
+
+    _RETRAIN_ROWS_TLS.rows = None
+    bundle = get_blended_model(
+        conn=conn,
+        force=True,
+        disaster_id=disaster_id,
+        seed=seed,
+        n_days=n_days,
+        n_camps=n_camps,
+    )
+    raw_rows = getattr(_RETRAIN_ROWS_TLS, "rows", None)
+    _RETRAIN_ROWS_TLS.rows = None
+    if raw_rows is None:
+        raw_rows = load_training_data(
+            conn=conn,
+            disaster_id=disaster_id,
+            seed=seed,
+            n_days=n_days,
+            n_camps=n_camps,
+        )["rows"]
+
+    eval_rows = _offset_real_camp_ids_for_eval(raw_rows)
+    eval_res = evaluate_models(rows=eval_rows, seed=seed)
+
+    return {
+        "status": "retrained",
+        "disaster_id": int(disaster_id) if disaster_id is not None else 0,
+        "model_version": int(bundle.get("model_version", _MODEL_CACHE_VERSION)),
+        "qrf_usable": True,
+        "training_rows": {
+            "synthetic": int(bundle.get("n_synthetic", 0)),
+            "real": int(bundle.get("n_real", 0)),
+        },
+        "metrics": {
+            "qrf_mae": _finite_float_or_none(eval_res.get("qrf_mae")),
+            "baseline_mae": _finite_float_or_none(eval_res.get("baseline_mae")),
+            "interval_coverage_80": _finite_float_or_none(eval_res.get("interval_coverage_80")),
+            "is_synthetic": bool(eval_res.get("is_synthetic", True)),
+        },
+        "real_data_error": bundle.get("real_data_error"),
+    }
