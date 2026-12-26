@@ -249,7 +249,6 @@ def plan_allocation(
                     bidders = hub_bidders[hid]
                     # Regular vs emergency-override allowance at hid
                     raw_avail = stock_avail[hid].get(iid, 0)
-                    surplus_only = max(0, raw_avail - own_reserved.get(hid, 0))
                     override_bidders = {c: q for c, q in bidders.items() if c in override_set or assigned_map.get(c) == hid}
                     regular_bidders = {c: q for c, q in bidders.items() if c not in override_bidders}
 
