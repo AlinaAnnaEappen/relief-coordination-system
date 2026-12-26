@@ -270,12 +270,25 @@
         </table>
       </div>
     </div>
-  {% else %}
+  {% elif p_total_count == 0 %}
     <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center shadow-sm">
       <div class="text-base font-semibold text-slate-900">No government offices registered yet</div>
       <p class="text-sm text-slate-600 mt-1">
         Add permanent government offices so they can be activated as relief distribution hubs during a disaster.
       </p>
+    </div>
+  {% else %}
+    <div class="bg-white border border-slate-200 rounded-2xl p-8 text-center shadow-sm space-y-3">
+      <div class="text-base font-semibold text-slate-900">No offices on this page</div>
+      <p class="text-sm text-slate-600">
+        There are {{ p_total_count }} registered office{{ '' if p_total_count == 1 else 's' }} in total.
+      </p>
+      <div>
+        <a href="/offices?page=1&amp;per_page={{ p_per_page }}"
+           class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700">
+          Go to page 1
+        </a>
+      </div>
     </div>
   {% endif %}
 

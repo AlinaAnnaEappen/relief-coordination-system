@@ -268,6 +268,38 @@ class TestOfficesAndHubsRoutesMocked(unittest.TestCase):
         self.assertEqual(self.client.get("/offices").status_code, 403)
         self.assertEqual(self.client.get("/hubs").status_code, 403)
 
+    def test_offices_empty_page_vs_zero_total_count_template(self):
+        tpl = hubs_router.templates.env.get_template("office_list.html")
+        admin_user = {"user_id": 1, "username": "admin1", "role": "admin"}
+
+        out_of_range_html = tpl.render(
+            offices=[],
+            user=admin_user,
+            current_user=admin_user,
+            is_admin=True,
+            total_count=75,
+            total_pages=2,
+            page=99,
+            per_page=50,
+        )
+        self.assertNotIn("No government offices registered yet", out_of_range_html)
+        self.assertIn('href="/offices?page=1&amp;per_page=50"', out_of_range_html)
+        self.assertIn("Page <span class=\"font-semibold text-slate-900\">99</span> of", out_of_range_html)
+        self.assertIn("(75 total offices, 50/page)", out_of_range_html)
+
+        zero_total_html = tpl.render(
+            offices=[],
+            user=admin_user,
+            current_user=admin_user,
+            is_admin=True,
+            total_count=0,
+            total_pages=1,
+            page=1,
+            per_page=50,
+        )
+        self.assertIn("No government offices registered yet", zero_total_html)
+        self.assertNotIn("No offices on this page", zero_total_html)
+
 
 if __name__ == "__main__":
     unittest.main()
