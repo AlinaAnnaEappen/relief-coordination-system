@@ -477,6 +477,16 @@ class TestTransferLifecycleMocked(unittest.TestCase):
             approve_transfer(conn_role, transfer_id=10, user_id=3, actor_role="hub_coordinator")
         self.assertEqual(ctx_role.exception.code, 403)
 
+    def test_approve_transfer_rejects_inactive_hub(self):
+        for field in ("from_hub_status", "to_hub_status"):
+            conn, _ = self._mock_conn(
+                fetchone_seq=[self._sample_transfer(status="suggested", **{field: "closed"})]
+            )
+            with self.assertRaises(TransferError) as ctx:
+                approve_transfer(conn, transfer_id=10, user_id=1, actor_role="admin")
+            self.assertEqual(ctx.exception.code, 400)
+            conn.rollback.assert_called_once()
+
     def test_cancel_transfer_from_suggested_sets_cancelled_no_stock_change(self):
         cancelled_row = self._sample_transfer(status="cancelled")
         conn, cur = self._mock_conn(
