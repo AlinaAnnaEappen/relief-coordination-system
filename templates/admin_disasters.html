@@ -15,7 +15,7 @@
     {% if active_disaster %}
       <span class="inline-flex items-center gap-2 self-start px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm font-semibold text-emerald-900">
         <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
-        Active: #{{ active_disaster.disaster_id }} {{ active_disaster.name }}
+        Active: #{{ active_disaster.disaster_id }} {{ active_disaster.name or 'Unnamed Disaster' }}
       </span>
     {% else %}
       <span class="inline-flex items-center self-start px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm font-semibold text-amber-900">
@@ -45,51 +45,56 @@
   </div>
 
   {% if tab == 'disasters' %}
+    {% set is_admin = (user and user.role == 'admin') %}
+    {% set has_other_active = (active_disaster is not none) %}
     {# ── Tab 1: Create & Manage Disasters ────────────────────────────────── #}
-    <form id="create-disaster-form" class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
-      <h2 class="text-base font-bold text-slate-900">Create New Disaster</h2>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div>
-          <label for="disaster-name" class="block text-xs font-semibold text-slate-700 mb-1">Disaster Name</label>
-          <input type="text" id="disaster-name" name="name" required placeholder="e.g. Wayanad Floods 2026"
-                 class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+    {% if is_admin %}
+      <form id="create-disaster-form" class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+        <h2 class="text-base font-bold text-slate-900">Create New Disaster</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label for="disaster-name" class="block text-xs font-semibold text-slate-700 mb-1">Disaster Name</label>
+            <input type="text" id="disaster-name" name="name" required placeholder="e.g. Wayanad Floods 2026"
+                   class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+          </div>
+          <div>
+            <label for="disaster-type" class="block text-xs font-semibold text-slate-700 mb-1">Type</label>
+            <select id="disaster-type" name="disaster_type"
+                    class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+              <option value="flood">Flood</option>
+              <option value="landslide">Landslide</option>
+              <option value="cyclone">Cyclone</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div>
+            <label for="disaster-status" class="block text-xs font-semibold text-slate-700 mb-1">Initial Status</label>
+            <select id="disaster-status" name="status"
+                    class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
+              <option value="closed">Closed (Standby — Safe when another is active)</option>
+              <option value="active">Active (Only if no other disaster is active)</option>
+            </select>
+          </div>
         </div>
-        <div>
-          <label for="disaster-type" class="block text-xs font-semibold text-slate-700 mb-1">Type</label>
-          <select id="disaster-type" name="disaster_type"
-                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
-            <option value="flood">Flood</option>
-            <option value="landslide">Landslide</option>
-            <option value="cyclone">Cyclone</option>
-            <option value="other">Other</option>
-          </select>
+        <div class="flex justify-end">
+          <button type="submit"
+                  class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
+            Create Disaster
+          </button>
         </div>
-        <div>
-          <label for="disaster-status" class="block text-xs font-semibold text-slate-700 mb-1">Initial Status</label>
-          <select id="disaster-status" name="status"
-                  class="w-full min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500">
-            <option value="closed">Closed (Standby — Safe when another is active)</option>
-            <option value="active">Active (Only if no other disaster is active)</option>
-          </select>
-        </div>
-      </div>
-      <div class="flex justify-end">
-        <button type="submit"
-                class="w-full sm:w-auto min-h-[44px] px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-sm font-semibold transition">
-          Create Disaster
-        </button>
-      </div>
-    </form>
+      </form>
+    {% endif %}
 
-    {% if disasters %}
+    {% set disaster_rows = disasters | default([]) %}
+    {% if disaster_rows %}
       {# Mobile cards #}
       <div class="space-y-3 md:hidden">
-        {% for d in disasters %}
+        {% for d in disaster_rows %}
           <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
             <div class="flex items-start justify-between gap-2">
               <div>
-                <div class="text-xs text-slate-500">Disaster #{{ d.disaster_id }} &middot; {{ d.disaster_type | capitalize }}</div>
-                <h3 class="text-base font-bold text-slate-900">{{ d.name }}</h3>
+                <div class="text-xs text-slate-500">Disaster #{{ d.disaster_id }} &middot; {{ (d.disaster_type or 'other') | capitalize }}</div>
+                <h3 class="text-base font-bold text-slate-900">{{ d.name or 'Unnamed Disaster' }}</h3>
               </div>
               <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0
                 {% if d.status == 'active' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
@@ -100,19 +105,25 @@
               <div>Started: {{ d.started_at.strftime('%Y-%m-%d %H:%M') if d.started_at else '—' }}</div>
               <div>Ended: {{ d.ended_at.strftime('%Y-%m-%d %H:%M') if d.ended_at else '—' }}</div>
             </div>
-            <div>
-              {% if d.status == 'active' %}
-                <button type="button" data-action="close" data-disaster-id="{{ d.disaster_id }}"
-                        class="disaster-action-btn w-full min-h-[44px] px-4 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-sm font-semibold transition">
-                  Close Disaster
-                </button>
-              {% else %}
-                <button type="button" data-action="activate" data-disaster-id="{{ d.disaster_id }}"
-                        class="disaster-action-btn w-full min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition">
-                  Activate Disaster
-                </button>
-              {% endif %}
-            </div>
+            {% if is_admin %}
+              <div class="space-y-1.5">
+                {% if d.status == 'active' %}
+                  <button type="button" data-action="close" data-disaster-id="{{ d.disaster_id }}" data-disaster-name="{{ d.name or '' }}"
+                          class="disaster-action-btn w-full min-h-[44px] px-4 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-sm font-semibold transition">
+                    Close Disaster
+                  </button>
+                {% else %}
+                  <button type="button" data-action="activate" data-disaster-id="{{ d.disaster_id }}" data-disaster-name="{{ d.name or '' }}"
+                          {% if has_other_active %}disabled aria-disabled="true" title="Close the active disaster first"{% endif %}
+                          class="disaster-action-btn w-full min-h-[44px] px-4 rounded-xl text-sm font-semibold transition {% if has_other_active %}bg-slate-200 text-slate-500 cursor-not-allowed opacity-70{% else %}bg-emerald-600 hover:bg-emerald-700 text-white{% endif %}">
+                    Activate Disaster
+                  </button>
+                  {% if has_other_active %}
+                    <p class="text-xs text-amber-700">Close the active disaster first</p>
+                  {% endif %}
+                {% endif %}
+              </div>
+            {% endif %}
           </div>
         {% endfor %}
       </div>
@@ -133,11 +144,11 @@
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-200">
-              {% for d in disasters %}
+              {% for d in disaster_rows %}
                 <tr class="hover:bg-slate-50/70">
                   <td class="px-4 py-3 font-bold text-slate-900">#{{ d.disaster_id }}</td>
-                  <td class="px-4 py-3 font-semibold text-slate-900">{{ d.name }}</td>
-                  <td class="px-4 py-3 text-slate-700">{{ d.disaster_type | capitalize }}</td>
+                  <td class="px-4 py-3 font-semibold text-slate-900">{{ d.name or 'Unnamed Disaster' }}</td>
+                  <td class="px-4 py-3 text-slate-700">{{ (d.disaster_type or 'other') | capitalize }}</td>
                   <td class="px-4 py-3">
                     <span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold
                       {% if d.status == 'active' %}bg-emerald-100 text-emerald-800{% else %}bg-slate-200 text-slate-700{% endif %}">
@@ -147,16 +158,26 @@
                   <td class="px-4 py-3 text-xs text-slate-600">{{ d.started_at.strftime('%Y-%m-%d %H:%M') if d.started_at else '—' }}</td>
                   <td class="px-4 py-3 text-xs text-slate-600">{{ d.ended_at.strftime('%Y-%m-%d %H:%M') if d.ended_at else '—' }}</td>
                   <td class="px-4 py-3 text-right whitespace-nowrap">
-                    {% if d.status == 'active' %}
-                      <button type="button" data-action="close" data-disaster-id="{{ d.disaster_id }}"
-                              class="disaster-action-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold transition">
-                        Close Disaster
-                      </button>
+                    {% if is_admin %}
+                      {% if d.status == 'active' %}
+                        <button type="button" data-action="close" data-disaster-id="{{ d.disaster_id }}" data-disaster-name="{{ d.name or '' }}"
+                                class="disaster-action-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-800 text-xs font-semibold transition">
+                          Close Disaster
+                        </button>
+                      {% else %}
+                        <div class="inline-flex flex-col items-end gap-1">
+                          <button type="button" data-action="activate" data-disaster-id="{{ d.disaster_id }}" data-disaster-name="{{ d.name or '' }}"
+                                  {% if has_other_active %}disabled aria-disabled="true" title="Close the active disaster first"{% endif %}
+                                  class="disaster-action-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl text-xs font-semibold transition {% if has_other_active %}bg-slate-200 text-slate-500 cursor-not-allowed opacity-70{% else %}bg-emerald-600 hover:bg-emerald-700 text-white{% endif %}">
+                            Activate
+                          </button>
+                          {% if has_other_active %}
+                            <span class="text-[11px] text-amber-700">Close the active disaster first</span>
+                          {% endif %}
+                        </div>
+                      {% endif %}
                     {% else %}
-                      <button type="button" data-action="activate" data-disaster-id="{{ d.disaster_id }}"
-                              class="disaster-action-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">
-                        Activate
-                      </button>
+                      <span class="text-xs text-slate-400">Admin only</span>
                     {% endif %}
                   </td>
                 </tr>
@@ -399,7 +420,18 @@
   (function () {
     const feedback = document.getElementById("disaster-feedback");
 
+    function extractErrorMessage(data, fallback) {
+      if (!data || typeof data !== "object") return fallback;
+      if (typeof data.detail === "string" && data.detail.trim()) return data.detail;
+      if (Array.isArray(data.detail) && data.detail.length) {
+        return data.detail.map((item) => (item && item.msg ? item.msg : String(item))).join(" ");
+      }
+      if (typeof data.message === "string" && data.message.trim()) return data.message;
+      return fallback;
+    }
+
     function showFeedback(msg, isError) {
+      if (!feedback) return;
       feedback.textContent = msg;
       feedback.className = isError
         ? "rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
@@ -429,7 +461,7 @@
             window.location.assign("/admin/disasters?tab=disasters&saved=1");
             return;
           }
-          showFeedback(data.detail || "Could not create disaster.", true);
+          showFeedback(extractErrorMessage(data, "Could not create disaster."), true);
         } catch (_err) {
           showFeedback("Network error while creating disaster.", true);
         }
@@ -438,8 +470,17 @@
 
     document.querySelectorAll(".disaster-action-btn").forEach((btn) => {
       btn.addEventListener("click", async function () {
+        if (btn.disabled) return;
         const id = btn.getAttribute("data-disaster-id");
+        const name = (btn.getAttribute("data-disaster-name") || "").trim();
         const action = btn.getAttribute("data-action");
+        if (action === "close") {
+          const label = name ? `#${id} ${name}` : `#${id}`;
+          const confirmed = window.confirm(
+            `Close ${label}?\n\nRecords of this disaster are kept as history; the dashboard and lists will have no active disaster until you activate another; only one disaster can be active at a time.`
+          );
+          if (!confirmed) return;
+        }
         btn.disabled = true;
         try {
           const resp = await fetch(`/admin/disasters/${id}/${action}`, {
@@ -452,7 +493,7 @@
             window.location.assign("/admin/disasters?tab=disasters&saved=1");
             return;
           }
-          showFeedback(data.detail || "Action failed.", true);
+          showFeedback(extractErrorMessage(data, "Action failed."), true);
         } catch (_err) {
           showFeedback("Network error while updating disaster.", true);
         } finally {
@@ -482,7 +523,7 @@
             window.location.assign(`/admin/disasters?tab=${tabKey}&saved=1`);
             return;
           }
-          showFeedback(data.detail || "Could not save assignment.", true);
+          showFeedback(extractErrorMessage(data, "Could not save assignment."), true);
         } catch (_err) {
           showFeedback("Network error while saving assignment.", true);
         }
