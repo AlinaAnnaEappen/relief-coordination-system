@@ -69,28 +69,32 @@ class TestSeedUsers(unittest.TestCase):
         mock_cur = MagicMock()
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
-        # updated for officer2 (A, Dec 2026): 8 fetchone() calls per run x 2 runs = 16 values
+        # hub2 added (A, Dec 2026)
         mock_cur.fetchone.side_effect = [
             # Run 1: admin1, officer1, officer2 user_ids
             (1,), (2,), (3,),
             # Run 1: officer1 active camp_id, officer2 alternate open camp_id
             (1,), (2,),
-            # Run 1: hub1 user_id, donor1 district_id, donor1 user_id
-            (4,), (10,), (5,),
+            # Run 1: hub1 user_id, hub2 user_id, hub1 active hub_id, hub2 alternate active hub_id
+            (4,), (5,), (1,), (2,),
+            # Run 1: donor1 district_id, donor1 user_id
+            (10,), (6,),
             # Run 2: admin1, officer1, officer2 user_ids
             (1,), (2,), (3,),
             # Run 2: officer1 active camp_id, officer2 alternate open camp_id
             (1,), (2,),
-            # Run 2: hub1 user_id, donor1 district_id, donor1 user_id
-            (4,), (10,), (5,),
+            # Run 2: hub1 user_id, hub2 user_id, hub1 active hub_id, hub2 alternate active hub_id
+            (4,), (5,), (1,), (2,),
+            # Run 2: donor1 district_id, donor1 user_id
+            (10,), (6,),
         ]
 
         first_count = seed_users(mock_conn)
         second_count = seed_users(mock_conn)
 
-        # officer2 added to DEMO_USERS (A, Dec 2026)
-        self.assertEqual(first_count, 5)
-        self.assertEqual(second_count, 5)
+        # hub2 added (A, Dec 2026)
+        self.assertEqual(first_count, 6)
+        self.assertEqual(second_count, 6)
         mock_conn.commit.assert_not_called()
 
         queries = [c[0][0] for c in mock_cur.execute.call_args_list]
@@ -343,13 +347,14 @@ class TestDay1LiveDBIntegration(unittest.TestCase):
         try:
             c1 = seed_users(conn)
             c2 = seed_users(conn)
-            # officer2 added to DEMO_USERS (A, Dec 2026)
-            self.assertEqual(c1, 5)
-            self.assertEqual(c2, 5)
+            # hub2 added (A, Dec 2026)
+            self.assertEqual(c1, 6)
+            self.assertEqual(c2, 6)
             with conn.cursor() as cur:
-                cur.execute("SELECT username, password_hash, role FROM users WHERE username IN ('admin1', 'officer1', 'hub1', 'donor1') ORDER BY username;")
+                # hub2 added (A, Dec 2026)
+                cur.execute("SELECT username, password_hash, role FROM users WHERE username IN ('admin1', 'officer1', 'hub1', 'hub2', 'donor1') ORDER BY username;")
                 rows = cur.fetchall()
-                self.assertEqual(len(rows), 4)
+                self.assertEqual(len(rows), 5)
                 for username, pw_hash, _ in rows:
                     self.assertTrue(verify_password("test1234", pw_hash), f"Bad bcrypt hash for {username}")
 

@@ -140,7 +140,7 @@ class TestSeedOfficer2(unittest.TestCase):
     def test_officer2_gets_lowest_open_camp_different_from_officer1_and_is_idempotent(self):
         conn, cur, counts = self._run_with_fake_db(open_camps=[1, 4, 2, 7], seed_runs=2)
 
-        self.assertEqual(counts, [5, 5])
+        self.assertEqual(counts, [6, 6])
         conn.commit.assert_not_called()
 
         # Exactly one officer2 user row with camp_officer role and valid demo password hash
@@ -164,7 +164,7 @@ class TestSeedOfficer2(unittest.TestCase):
 
     def test_officer2_picks_next_available_open_camp_when_camp2_missing(self):
         _conn, cur, counts = self._run_with_fake_db(open_camps=[1, 5, 9], seed_runs=2)
-        self.assertEqual(counts, [5, 5])
+        self.assertEqual(counts, [6, 6])
         o2_uid = cur.users["officer2"]["user_id"]
         o2_assigns = [a for a in cur.assignments if a["user_id"] == o2_uid]
         self.assertEqual(len(o2_assigns), 1)
