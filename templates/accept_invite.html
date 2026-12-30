@@ -54,9 +54,13 @@
                autocomplete="one-time-code"
                placeholder="123456"
                class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base tracking-widest font-mono focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
-        <p class="text-xs text-slate-500 mt-1">
-          The code expires after {{ otp_expiry_minutes | default(15) }} minutes.
-        </p>
+        <div id="invite-otp-expiry-box"
+             class="mt-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700 flex items-center justify-between gap-2"
+             role="status"
+             aria-live="polite">
+          <span id="invite-otp-expiry-label">Expires in about {{ otp_expiry_minutes | default(15) }} minutes</span>
+          <span id="invite-otp-countdown" class="font-mono font-bold text-slate-900 tabular-nums shrink-0">{{ '%02d:00' % (otp_expiry_minutes | default(15) | int) }}</span>
+        </div>
       </div>
 
       <div>
@@ -148,6 +152,36 @@
       return detail || "Could not activate your account. Please check your details and try again.";
     }
 
+    const DEFAULT_OTP_MINUTES = {{ otp_expiry_minutes | default(15) | int }};
+    const expiryBox = document.getElementById("invite-otp-expiry-box");
+    const expiryLabel = document.getElementById("invite-otp-expiry-label");
+    const countdownEl = document.getElementById("invite-otp-countdown");
+
+    const inviteDeadline = Date.now() + DEFAULT_OTP_MINUTES * 60 * 1000;
+    let inviteTimerId = null;
+
+    function stopInviteCountdown() {
+      if (inviteTimerId !== null) {
+        clearInterval(inviteTimerId);
+        inviteTimerId = null;
+      }
+    }
+
+    function renderInviteTick() {
+      const remainingSec = Math.max(0, Math.floor((inviteDeadline - Date.now()) / 1000));
+      const m = Math.floor(remainingSec / 60);
+      const s = remainingSec % 60;
+      countdownEl.textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+      if (remainingSec <= 0) {
+        stopInviteCountdown();
+        expiryBox.className = "mt-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-900 flex items-center justify-between gap-2";
+        expiryLabel.textContent = "This code has expired. Ask your administrator to send a new invite.";
+      }
+    }
+
+    renderInviteTick();
+    inviteTimerId = setInterval(renderInviteTick, 1000);
+
     const form = document.getElementById("accept-invite-form");
     const errBox = document.getElementById("invite-error");
     const successBox = document.getElementById("invite-success");
@@ -228,6 +262,7 @@
           return;
         }
 
+        stopInviteCountdown();
         form.classList.add("hidden");
         const uname = (data.user && data.user.username) ? data.user.username : identifier;
         successText.textContent = "Account activated for " + uname + ". You can now sign in with your new password.";

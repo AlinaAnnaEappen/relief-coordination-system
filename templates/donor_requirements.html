@@ -97,6 +97,10 @@
 
   {% if tab == 'camps' %}
     {# ── Tab 1: Ranked Camps in Need ─────────────────────────────────────── #}
+    <div id="pledge-window-banner" class="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-900">
+      <strong>{{ pledge_expiry_hours | default(24) }}-Hour Pledge Window:</strong>
+      Unreceived pledges automatically expire after {{ pledge_expiry_hours | default(24) }} hours so unmet camp needs are released to other donors.
+    </div>
     {% if camp_requirements %}
       {# Mobile stacked cards (375px safe) #}
       <div class="space-y-3 md:hidden">
@@ -189,7 +193,7 @@
                   <td class="px-4 py-3 text-right whitespace-nowrap">
                     {% if nav_role == 'donor' and r.unmet_qty > 0 %}
                       <a href="/donations?destination_type=camp&amp;camp_id={{ r.camp_id }}&amp;item_id={{ r.item_id }}&amp;request_item_id={{ r.request_item_id }}&amp;qty={{ r.unmet_qty }}"
-                         class="inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition">
+                         class="inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition">
                         Pledge to This Camp
                       </a>
                     {% elif r.unmet_qty <= 0 %}
@@ -221,9 +225,9 @@
         {% for h in active_hubs %}
           <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3">
             <div class="flex items-start justify-between gap-2">
-              <div>
+              <div class="min-w-0">
                 <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 mb-1">Active Hub #{{ h.hub_id }}</span>
-                <h2 class="text-base font-bold text-slate-900">{{ h.hub_name }}</h2>
+                <h2 class="text-base font-bold text-slate-900 break-words">{{ h.hub_name }}</h2>
                 <p class="text-xs text-slate-500">{{ h.district }} &middot; {{ h.office_type }}</p>
               </div>
               <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-100 text-sky-800 shrink-0">Surplus OK</span>
@@ -285,7 +289,7 @@
                   <td class="px-4 py-3 text-right whitespace-nowrap">
                     {% if nav_role == 'donor' %}
                       <a href="/donations?destination_type=hub&amp;hub_id={{ h.hub_id }}"
-                         class="inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition">
+                         class="inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold transition">
                         Donate to This Hub
                       </a>
                     {% else %}

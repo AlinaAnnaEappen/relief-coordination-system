@@ -100,8 +100,8 @@
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <div>
           <h2 class="text-sm font-bold text-slate-900">2. Items &amp; Quantities</h2>
-          <p class="text-xs text-slate-500">
-            Perishable items (Yes/Semi) require an expiry date at least {{ safe_perishable_min_days }} days from today ({{ min_expiry_date }}).
+          <p class="text-xs text-slate-600 leading-relaxed mt-0.5">
+            Perishable items (Yes/Semi) require an expiry date on or after {{ min_expiry_date }} (at least {{ safe_perishable_min_days }} days from today).
           </p>
         </div>
         <button type="button" id="add-item-row"
@@ -284,8 +284,8 @@
           </div>
         </div>
         <div class="expiry-wrapper hidden rounded-xl border border-amber-200 bg-amber-50 p-3">
-          <label class="block text-xs font-semibold text-amber-950 mb-1">
-            Perishable Expiry Date (min ${SAFE_MIN_DAYS} days from today: ${MIN_EXPIRY_DATE})
+          <label class="block text-xs font-semibold text-amber-950 leading-relaxed mb-1">
+            Perishable Expiry Date (on or after ${MIN_EXPIRY_DATE} — min ${SAFE_MIN_DAYS} days)
           </label>
           <input type="date" min="${MIN_EXPIRY_DATE}" class="expiry-input w-full sm:w-64 min-h-[44px] px-3 rounded-xl border border-amber-300 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500">
         </div>
