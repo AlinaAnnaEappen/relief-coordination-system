@@ -2119,6 +2119,272 @@ class TestCampClosePostgres(unittest.TestCase):
         self.assertEqual(alloc_status, "cancelled")
 
 
+@unittest.skipUnless(_live_db_available(), "PostgreSQL Phase 2 tables not available")
+class TestCrossDisasterAndOfficerIsolationPostgres(unittest.TestCase):
+    """Rollback-isolated PostgreSQL tests for Day 14/15 per-disaster camp reset and cross-officer 403 isolation."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def test_per_disaster_isolation_resets_camp_and_preserves_d1_history_postgres(self):
+        """
+        Give a camp occupancy, 8-Q assessment, checklist, and a request in Disaster 1;
+        close Disaster 1, activate Disaster 2, and open the same camp ->
+        occupancy=0, both JSON fields empty, no requests in Disaster 2, Disaster 1 history unchanged.
+        """
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for per-disaster isolation test")
+                district_id = int(dist_row[0])
+
+                cur.execute(
+                    "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(item_type, 'Consumable') <> 'Service' ORDER BY item_id LIMIT 1;"
+                )
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active non-service items seeded for per-disaster isolation test")
+                item_id = int(item_row[0])
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Iso Disaster 1 {uuid.uuid4().hex[:8]}",),
+                )
+                d1_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'landslide', 'closed') RETURNING disaster_id;",
+                    (f"Iso Disaster 2 {uuid.uuid4().hex[:8]}",),
+                )
+                d2_id = int(cur.fetchone()[0])
+
+                admin_username = f"iso_adm_{uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Iso Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (admin_username, district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Per-Disaster Isolation Camp', %s, 9.5100, 76.3500, 300) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp_id = int(cur.fetchone()[0])
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": admin_username, "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            checklist = {"water_available": True, "toilets_functional": True, "power_working": False}
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("routers.auth_router.get_conn", return_value=test_conn),
+                patch("routers.requests_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                # 1. Open camp in Disaster 1 and save occupancy, 8-Q assessment, checklist, and a request
+                self.assertEqual(
+                    client.post(f"/camps/{camp_id}/open", headers={"Accept": "application/json"}).status_code,
+                    200,
+                )
+                r_setup = client.post(
+                    f"/camps/{camp_id}/setup",
+                    json={
+                        "occupancy": 120,
+                        "opening_checklist": checklist,
+                        "q1": 1, "q2": 1, "q3": 2, "q4": 1,
+                        "q5": 1, "q6": 1, "q7": 1, "q8": 1,
+                    },
+                )
+                self.assertEqual(r_setup.status_code, 200, msg=r_setup.text)
+
+                r_req = client.post(
+                    "/requests",
+                    json={"camp_id": camp_id, "items": [{"item_id": item_id, "qty": 15}]},
+                )
+                self.assertEqual(r_req.status_code, 201, msg=r_req.text)
+                d1_request_id = int(r_req.json()["request_id"])
+
+                # Snapshot Disaster 1 state directly before closing Disaster 1
+                with real_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT occupancy, opening_checklist_json, damage_assessment_json FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                        (d1_id, camp_id),
+                    )
+                    d1_occ_before, d1_chk_before, d1_dmg_before = cur.fetchone()
+                self.assertEqual(int(d1_occ_before), 120)
+                self.assertEqual(d1_chk_before, checklist)
+                self.assertIsNotNone(d1_dmg_before)
+
+                # 2. Close Disaster 1, activate Disaster 2, and open the same camp in Disaster 2
+                self.assertEqual(client.post(f"/admin/disasters/{d1_id}/close").status_code, 200)
+                self.assertEqual(client.post(f"/admin/disasters/{d2_id}/activate").status_code, 200)
+                r_open_d2 = client.post(f"/camps/{camp_id}/open", headers={"Accept": "application/json"})
+                self.assertEqual(r_open_d2.status_code, 200)
+                self.assertEqual(r_open_d2.json()["disaster_id"], d2_id)
+
+                # 3. Verify Disaster 2 view of same camp starts clean
+                r_camp_d2 = client.get(f"/camps/{camp_id}?format=json")
+                self.assertEqual(r_camp_d2.status_code, 200)
+                camp_d2 = r_camp_d2.json()
+                self.assertEqual(int(camp_d2["occupancy"]), 0)
+                self.assertFalse(camp_d2["damage_assessment_json"])
+                self.assertFalse(camp_d2["opening_checklist_json"])
+
+                r_reqs_d2 = client.get(f"/requests?format=json&camp_id={camp_id}")
+                self.assertEqual(r_reqs_d2.status_code, 200)
+                self.assertEqual(r_reqs_d2.json()["total_count"], 0)
+                self.assertEqual(r_reqs_d2.json()["requests"], [])
+
+            with real_conn.cursor() as cur:
+                # 4. Verify Disaster 2 DB row is clean and Disaster 1 history is completely unchanged
+                cur.execute(
+                    "SELECT occupancy, opening_checklist_json, damage_assessment_json FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                    (d2_id, camp_id),
+                )
+                d2_occ, d2_chk, d2_dmg = cur.fetchone()
+                self.assertEqual(int(d2_occ), 0)
+                self.assertIsNone(d2_chk)
+                self.assertIsNone(d2_dmg)
+
+                cur.execute("SELECT COUNT(*) FROM requests WHERE disaster_id = %s AND camp_id = %s;", (d2_id, camp_id))
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+
+                cur.execute(
+                    "SELECT occupancy, opening_checklist_json, damage_assessment_json FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                    (d1_id, camp_id),
+                )
+                d1_occ_after, d1_chk_after, d1_dmg_after = cur.fetchone()
+                self.assertEqual(int(d1_occ_after), 120)
+                self.assertEqual(d1_chk_after, checklist)
+                self.assertEqual(d1_dmg_after, d1_dmg_before)
+
+                cur.execute("SELECT status FROM requests WHERE request_id = %s AND disaster_id = %s;", (d1_request_id, d1_id))
+                req_row = cur.fetchone()
+                self.assertIsNotNone(req_row)
+                self.assertEqual(req_row[0], "pending")
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_officer1_gets_403_on_officer2_camp_routes_postgres(self):
+        """officer1 (camp 1) gets 403 for camp 2 on view, update, setup, PUT, allocations, and donation receive."""
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for cross-officer isolation test")
+                district_id = int(dist_row[0])
+
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 1;")
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active items seeded for cross-officer isolation test")
+                item_id = int(item_row[0])
+
+                cur.execute("SELECT camp_id FROM camps WHERE camp_id IN (1, 2) ORDER BY camp_id;")
+                existing_ids = {int(r[0]) for r in cur.fetchall()}
+                for cid, cname in ((1, "Iso Camp 1"), (2, "Iso Camp 2")):
+                    if cid not in existing_ids:
+                        cur.execute(
+                            "INSERT INTO camps (camp_id, name, district_id, latitude, longitude, capacity) VALUES (%s, %s, %s, 9.50, 76.34, 300);",
+                            (cid, cname, district_id),
+                        )
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Officer Iso Disaster {uuid.uuid4().hex[:8]}",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, 1, 'open', 50), (%s, 2, 'open', 60);",
+                    (disaster_id, disaster_id),
+                )
+
+                off1_name = f"iso_off1_{uuid.uuid4().hex[:8]}"
+                off2_name = f"iso_off2_{uuid.uuid4().hex[:8]}"
+                donor_name = f"iso_don_{uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Officer One', 'camp_officer', %s, TRUE) RETURNING user_id;",
+                    (off1_name, district_id),
+                )
+                off1_uid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Officer Two', 'camp_officer', %s, TRUE) RETURNING user_id;",
+                    (off2_name, district_id),
+                )
+                off2_uid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Iso Donor', 'donor', %s, TRUE) RETURNING user_id;",
+                    (donor_name, district_id),
+                )
+                donor_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camp_officer_assignments (disaster_id, user_id, camp_id) VALUES (%s, %s, 1), (%s, %s, 2);",
+                    (disaster_id, off1_uid, disaster_id, off2_uid),
+                )
+
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id) VALUES (%s, %s, 'camp', 'pledged', 2, NULL) RETURNING donation_id;",
+                    (disaster_id, donor_uid),
+                )
+                don_camp2_id = int(cur.fetchone()[0])
+                cur.execute("INSERT INTO donation_items (donation_id, item_id, qty) VALUES (%s, %s, 10);", (don_camp2_id, item_id))
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            off1_cookie = serializer.dumps(
+                make_session_payload({"user_id": off1_uid, "username": off1_name, "role": "camp_officer"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", off1_cookie)
+
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                checks = [
+                    ("view html", client.get("/camps/2", headers={"Accept": "text/html"})),
+                    ("view json", client.get("/camps/2?format=json")),
+                    ("update get", client.get("/camps/2/update", headers={"Accept": "text/html"})),
+                    ("update post", client.post("/camps/2/update", json={"occupancy": 70})),
+                    ("setup post", client.post("/camps/2/setup", json={"occupancy": 70})),
+                    ("put camp", client.put("/camps/2", json={"occupancy": 70})),
+                    ("allocations html", client.get("/camps/2/allocations", headers={"Accept": "text/html"})),
+                    ("allocations json", client.get("/camps/2/allocations?format=json")),
+                    ("donation receive", client.post(f"/camps/2/donations/{don_camp2_id}/receive", headers={"Accept": "application/json"})),
+                ]
+                for label, resp in checks:
+                    with self.subTest(route=label):
+                        self.assertEqual(resp.status_code, 403, f"Expected 403 for {label}, got {resp.status_code}: {resp.text}")
+
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (don_camp2_id,))
+                self.assertEqual(cur.fetchone()[0], "pledged")
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+
 class TestCampQrScanRoute(unittest.TestCase):
     """Route, RBAC, ordering, and regression tests for GET /camps/qr-scan."""
 
