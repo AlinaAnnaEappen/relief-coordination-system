@@ -3560,5 +3560,402 @@ class TestDay14AdminForecastRetrainEndpoint(unittest.TestCase):
             conn.close()
 
 
+class TestDay17DashboardSpeedAndFilters(unittest.TestCase):
+    """
+    Day 17 verification on the live scratch DB inside a rolled-back transaction:
+      - Simulate 500+ open camps across all 6,377 permanent shelters
+      - Measure /priority/run, /priority/latest, /dashboard (JSON + HTML, standby toggle, district filter)
+      - Verify district filters, standby toggle HTML/GeoJSON, and synthetic vs real metrics rendering
+    """
+
+    def setUp(self):
+        from routers import priority_router
+
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.priority_router = priority_router
+        self.app = FastAPI()
+        self.app.include_router(dashboard_router.router)
+        self.app.include_router(priority_router.router)
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+
+    def test_day17_6377_shelters_500_plus_open_camps_speed_filters_standby_and_metrics(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                db_name = str(cur.fetchone()[0])
+                if db_name == "relief_phase2":
+                    self.skipTest("Safety guard: Day 17 scale simulation runs on scratch DB only.")
+
+                cur.execute("SELECT COUNT(*) FROM camps WHERE latitude IS NOT NULL AND longitude IS NOT NULL;")
+                total_shelters_with_coords = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM camps;")
+                total_shelters = int(cur.fetchone()[0])
+                self.assertGreaterEqual(total_shelters, 6377)
+
+                cur.execute("SELECT disaster_id FROM disasters WHERE status = 'active' ORDER BY disaster_id DESC LIMIT 1;")
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "SELECT hub_id FROM disaster_hubs WHERE disaster_id = %s AND status = 'active' ORDER BY hub_id ASC;",
+                    (disaster_id,),
+                )
+                hub_ids = [int(r[0]) for r in cur.fetchall()]
+                if not hub_ids:
+                    self.skipTest("No active hub available for Day 17 scale fixture.")
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id, d.name
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE dc.camp_id IS NULL
+                      AND c.latitude IS NOT NULL
+                      AND c.longitude IS NOT NULL
+                    ORDER BY c.camp_id ASC
+                    LIMIT 550;
+                    """,
+                    (disaster_id,),
+                )
+                extra_camps = [(int(r[0]), str(r[1])) for r in cur.fetchall()]
+                self.assertGreaterEqual(len(extra_camps), 550)
+
+                for idx, (cid, _dname) in enumerate(extra_camps):
+                    occ = 40 + (idx % 160)
+                    dmg = 1 + (idx % 5)
+                    cur.execute(
+                        """
+                        INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, inactive_flagged)
+                        VALUES (%s, %s, 'open', %s, %s, %s);
+                        """,
+                        (disaster_id, cid, occ, dmg, idx < 5),
+                    )
+                    if idx < 100:
+                        cur.execute(
+                            """
+                            INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id)
+                            VALUES (%s, %s, %s);
+                            """,
+                            (disaster_id, cid, hub_ids[idx % len(hub_ids)]),
+                        )
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM disaster_camps WHERE disaster_id = %s AND status = 'open';",
+                    (disaster_id,),
+                )
+                open_camps_total = int(cur.fetchone()[0])
+                self.assertGreaterEqual(open_camps_total, 550)
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM disaster_camps dc
+                    JOIN camps c ON c.camp_id = dc.camp_id
+                    JOIN districts d ON d.district_id = c.district_id
+                    WHERE dc.disaster_id = %s
+                      AND dc.status = 'open'
+                      AND LOWER(d.name) = 'alappuzha';
+                    """,
+                    (disaster_id,),
+                )
+                alap_open_count = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM disaster_hubs WHERE disaster_id = %s AND status = 'active';",
+                    (disaster_id,),
+                )
+                active_hubs_count = int(cur.fetchone()[0])
+
+                cur.execute("SELECT COUNT(*) FROM offices WHERE active = TRUE AND latitude IS NOT NULL AND longitude IS NOT NULL;")
+                total_offices_with_coords = int(cur.fetchone()[0])
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with (
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(self.priority_router, "get_conn", return_value=proxy),
+            ):
+                if qrf_usable():
+                    get_blended_model(conn=proxy, disaster_id=disaster_id)
+
+                client = TestClient(self.app)
+                limit_ms = _bench_limit(1000.0, 5000.0)
+
+                # 1) Measure /priority/run and verify /priority/latest district filter
+                t0 = time.perf_counter()
+                pr_resp = client.post("/priority/run", headers={"Accept": "application/json"})
+                prio_run_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(pr_resp.status_code, 200, pr_resp.text)
+                self.assertEqual(int(pr_resp.json()["camps_ranked"]), open_camps_total)
+                self.assertLess(prio_run_ms, limit_ms)
+
+                pr_html = client.get("/priority/latest?district=Alappuzha", headers={"Accept": "text/html"})
+                self.assertEqual(pr_html.status_code, 200)
+                self.assertIn("Alappuzha", pr_html.text)
+                self.assertIn("TEAM_ASSUMPTION", pr_html.text)
+
+                pr_json = client.get("/priority/latest?district=Alappuzha&format=json")
+                self.assertEqual(pr_json.status_code, 200)
+                self.assertEqual(int(pr_json.json()["total_count"]), alap_open_count)
+
+                # 2) Measure /dashboard JSON and HTML with 550+ open camps
+                t1 = time.perf_counter()
+                dash_json = client.get("/dashboard?format=json")
+                dash_json_ms = (time.perf_counter() - t1) * 1000.0
+                self.assertEqual(dash_json.status_code, 200)
+                dj = dash_json.json()
+                self.assertEqual(int(dj["kpis"]["open_camps"]), open_camps_total)
+                self.assertGreaterEqual(int(dj["triage"]["inactive_camps"]), 5)
+                self.assertEqual(
+                    len(dj["map_geojson"]["features"]),
+                    open_camps_total + active_hubs_count,
+                )
+                self.assertLess(dash_json_ms, limit_ms)
+
+                t2 = time.perf_counter()
+                dash_html = client.get("/dashboard", headers={"Accept": "text/html"})
+                dash_html_ms = (time.perf_counter() - t2) * 1000.0
+                self.assertEqual(dash_html.status_code, 200)
+                self.assertIn("Admin Control Room", dash_html.text)
+                self.assertIn("preferCanvas: true", dash_html.text)
+                self.assertLess(dash_html_ms, limit_ms)
+
+                # 3) District filter on /dashboard (JSON + HTML)
+                t3 = time.perf_counter()
+                dist_json = client.get("/dashboard?district=Alappuzha&format=json")
+                dist_json_ms = (time.perf_counter() - t3) * 1000.0
+                self.assertEqual(dist_json.status_code, 200)
+                dist_j = dist_json.json()
+                self.assertEqual(int(dist_j["kpis"]["open_camps"]), alap_open_count)
+                self.assertEqual(dist_j["district"], "Alappuzha")
+                for feat in dist_j["map_geojson"]["features"]:
+                    self.assertEqual(feat["properties"]["district"], "Alappuzha")
+                self.assertEqual(
+                    int(dist_j["forecast_vs_actual"]["totals"]["n_open_camps"]),
+                    alap_open_count,
+                )
+                self.assertLess(
+                    float(dist_j["forecast_vs_actual"]["totals"]["forecast_median"]),
+                    float(dj["forecast_vs_actual"]["totals"]["forecast_median"]),
+                )
+
+                unk_json = client.get("/dashboard?district=NoSuchDistrict&format=json")
+                self.assertEqual(unk_json.status_code, 200)
+                unk_fva_tot = unk_json.json()["forecast_vs_actual"]["totals"]
+                self.assertEqual(int(unk_fva_tot["n_open_camps"]), 0)
+                self.assertEqual(float(unk_fva_tot["forecast_median"]), 0.0)
+                self.assertEqual(int(unk_fva_tot["actual_requested"]), 0)
+
+                dist_html = client.get("/dashboard?district=Alappuzha", headers={"Accept": "text/html"})
+                self.assertEqual(dist_html.status_code, 200)
+                self.assertIn("Filtered to", dist_html.text)
+                self.assertRegex(dist_html.text, r'<option value="Alappuzha"[^>]*selected')
+
+                # 4) Standby toggle on /dashboard (all 6,377 shelters + active offices)
+                t4 = time.perf_counter()
+                sb_json = client.get("/dashboard?include_standby=true&format=json")
+                sb_json_ms = (time.perf_counter() - t4) * 1000.0
+                self.assertEqual(sb_json.status_code, 200)
+                sb_features = sb_json.json()["map_geojson"]["features"]
+                expected_sb = total_shelters_with_coords + total_offices_with_coords
+                self.assertEqual(len(sb_features), expected_sb)
+                self.assertTrue(any(f["properties"].get("standby") is True for f in sb_features))
+                self.assertLess(sb_json_ms, limit_ms)
+
+                t5 = time.perf_counter()
+                sb_html = client.get("/dashboard?include_standby=true", headers={"Accept": "text/html"})
+                sb_html_ms = (time.perf_counter() - t5) * 1000.0
+                self.assertEqual(sb_html.status_code, 200)
+                self.assertRegex(sb_html.text, r'id="include-standby-toggle"[^>]*checked')
+                self.assertLess(sb_html_ms, limit_ms)
+
+                print(
+                    f"[DAY17 BENCH] db={db_name} shelters={total_shelters} open_camps={open_camps_total} "
+                    f"priority_run={prio_run_ms:.2f}ms dash_json={dash_json_ms:.2f}ms "
+                    f"dash_html={dash_html_ms:.2f}ms dist_json={dist_json_ms:.2f}ms "
+                    f"standby_json={sb_json_ms:.2f}ms ({len(sb_features)} feats) standby_html={sb_html_ms:.2f}ms"
+                )
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_day17_synthetic_vs_real_metrics_display_in_html(self):
+        config.DEV_BYPASS_LOGIN = True
+        client = TestClient(self.app)
+        base_conn = TestDashboardRouterAndGeoJSON()._make_populated_conn()
+
+        fake_fva_syn = {
+            "disaster_id": 1,
+            "target_date": date.today().isoformat(),
+            "items": [],
+            "totals": {"forecast_low": 10.0, "forecast_median": 20.0, "forecast_high": 30.0, "actual_requested": 15, "n_open_camps": 4},
+            "model": {"is_synthetic_trained": True, "has_real_data": False, "training_rows": {"synthetic": 9800, "real": 0}},
+        }
+        fake_fva_real = {
+            "disaster_id": 1,
+            "target_date": date.today().isoformat(),
+            "items": [],
+            "totals": {"forecast_low": 12.0, "forecast_median": 22.0, "forecast_high": 35.0, "actual_requested": 18, "n_open_camps": 4},
+            "model": {"is_synthetic_trained": True, "has_real_data": True, "training_rows": {"synthetic": 9800, "real": 12}},
+        }
+        fake_fva_base = {
+            "disaster_id": 1,
+            "target_date": date.today().isoformat(),
+            "items": [],
+            "totals": {"forecast_low": 8.0, "forecast_median": 16.0, "forecast_high": 24.0, "actual_requested": 10, "n_open_camps": 4},
+            "model": {"is_synthetic_trained": False, "has_real_data": False, "training_rows": {"synthetic": 0, "real": 0}},
+        }
+
+        with (
+            patch.object(dashboard_router, "get_conn", return_value=base_conn),
+            patch.object(dashboard_router, "get_forecast_vs_actual", return_value=fake_fva_syn),
+        ):
+            r_syn = client.get("/dashboard", headers={"Accept": "text/html"})
+            self.assertEqual(r_syn.status_code, 200)
+            self.assertIn("Synthetic rows: 9800 &middot; Real rows: 0", r_syn.text)
+            self.assertIn("QRF Synthetic-Trained", r_syn.text)
+
+        base_conn2 = TestDashboardRouterAndGeoJSON()._make_populated_conn()
+        with (
+            patch.object(dashboard_router, "get_conn", return_value=base_conn2),
+            patch.object(dashboard_router, "get_forecast_vs_actual", return_value=fake_fva_real),
+        ):
+            r_real = client.get("/dashboard", headers={"Accept": "text/html"})
+            self.assertEqual(r_real.status_code, 200)
+            self.assertIn("Synthetic rows: 9800 &middot; Real rows: 12", r_real.text)
+            self.assertIn("bg-emerald-100 text-emerald-800", r_real.text)
+
+        base_conn3 = TestDashboardRouterAndGeoJSON()._make_populated_conn()
+        with (
+            patch.object(dashboard_router, "get_conn", return_value=base_conn3),
+            patch.object(dashboard_router, "get_forecast_vs_actual", return_value=fake_fva_base),
+        ):
+            r_base = client.get("/dashboard", headers={"Accept": "text/html"})
+            self.assertEqual(r_base.status_code, 200)
+            self.assertIn("Synthetic rows: 0 &middot; Real rows: 0", r_base.text)
+            self.assertIn("Sphere Baseline Mode", r_base.text)
+
+    def test_day17_forecast_vs_actual_follows_district_filter_totals_and_actuals(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                if str(cur.fetchone()[0]) == "relief_phase2":
+                    self.skipTest("Safety guard: rolled-back district FVA test runs on scratch DB only.")
+
+                cur.execute("SELECT disaster_id FROM disasters WHERE status = 'active' ORDER BY disaster_id DESC LIMIT 1;")
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE AND item_code = 'FW01' LIMIT 1;")
+                fw01_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id, d.district_id, d.name
+                    FROM camps c
+                    JOIN districts d ON c.district_id = d.district_id
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE LOWER(d.name) IN ('alappuzha', 'kottayam')
+                      AND dc.camp_id IS NULL
+                    ORDER BY d.name ASC, c.camp_id ASC;
+                    """,
+                    (disaster_id,),
+                )
+                rows = cur.fetchall()
+                alap_camp = next((r for r in rows if r[2].lower() == "alappuzha"), None)
+                kot_camp = next((r for r in rows if r[2].lower() == "kottayam"), None)
+                if not alap_camp or not kot_camp:
+                    self.skipTest("Need unused Alappuzha and Kottayam camps for district FVA fixture.")
+
+                alap_cid, alap_did, _ = int(alap_camp[0]), int(alap_camp[1]), str(alap_camp[2])
+                kot_cid, _kot_did, _ = int(kot_camp[0]), int(kot_camp[1]), str(kot_camp[2])
+
+                for cid, occ in ((alap_cid, 120), (kot_cid, 150)):
+                    cur.execute(
+                        """
+                        INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level)
+                        VALUES (%s, %s, 'open', %s, 2);
+                        """,
+                        (disaster_id, cid, occ),
+                    )
+
+                for cid, qty in ((alap_cid, 42), (kot_cid, 99)):
+                    cur.execute(
+                        """
+                        INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, created_at)
+                        VALUES (%s, %s, %s, 'pending', FALSE, now())
+                        RETURNING request_id;
+                        """,
+                        (disaster_id, cid, uid),
+                    )
+                    req_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        """
+                        INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status)
+                        VALUES (%s, %s, %s, 0, 'approved');
+                        """,
+                        (req_id, fw01_id, qty),
+                    )
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with patch.object(dashboard_router, "get_conn", return_value=proxy):
+                if qrf_usable():
+                    get_blended_model(conn=proxy, disaster_id=disaster_id)
+
+                client = TestClient(self.app)
+                r_all = client.get("/dashboard?format=json")
+                r_alap = client.get("/dashboard?district=alappuzha&format=json")
+                r_alap_id = client.get(f"/dashboard?district={alap_did}&format=json")
+                r_kot = client.get("/dashboard?district=Kottayam&format=json")
+                r_none = client.get("/dashboard?district=NoSuchDistrictXYZ&format=json")
+
+                for resp in (r_all, r_alap, r_alap_id, r_kot, r_none):
+                    self.assertEqual(resp.status_code, 200, resp.text)
+
+                j_all = r_all.json()
+                j_alap = r_alap.json()
+                j_alap_id = r_alap_id.json()
+                j_kot = r_kot.json()
+                j_none = r_none.json()
+
+                def _fw01_actual(body):
+                    return next(
+                        int(it["actual_requested"])
+                        for it in body["forecast_vs_actual"]["items"]
+                        if it["item_code"] == "FW01"
+                    )
+
+                self.assertEqual(j_alap["forecast_vs_actual"]["totals"]["n_open_camps"], j_alap["kpis"]["open_camps"])
+                self.assertEqual(j_kot["forecast_vs_actual"]["totals"]["n_open_camps"], j_kot["kpis"]["open_camps"])
+                self.assertEqual(j_alap_id["forecast_vs_actual"]["totals"], j_alap["forecast_vs_actual"]["totals"])
+
+                # Exact isolation of today's actual requested FW01 across districts
+                self.assertLess(_fw01_actual(j_alap), _fw01_actual(j_all))
+                self.assertLess(_fw01_actual(j_kot), _fw01_actual(j_all))
+                self.assertGreaterEqual(_fw01_actual(j_alap), 42)
+                self.assertGreaterEqual(_fw01_actual(j_kot), 99)
+                self.assertGreaterEqual(_fw01_actual(j_all), _fw01_actual(j_alap) + _fw01_actual(j_kot))
+                self.assertEqual(
+                    int(j_all["forecast_vs_actual"]["totals"]["actual_requested"])
+                    - int(j_alap["forecast_vs_actual"]["totals"]["actual_requested"])
+                    - int(j_kot["forecast_vs_actual"]["totals"]["actual_requested"])
+                    >= 0,
+                    True,
+                )
+                self.assertEqual(j_none["forecast_vs_actual"]["totals"]["n_open_camps"], 0)
+                self.assertEqual(j_none["forecast_vs_actual"]["totals"]["actual_requested"], 0)
+                self.assertEqual(float(j_none["forecast_vs_actual"]["totals"]["forecast_median"]), 0.0)
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
