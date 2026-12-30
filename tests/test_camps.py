@@ -269,8 +269,9 @@ class TestCampUpdates(unittest.TestCase):
         mock_get_conn.return_value = mock_conn
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.return_value = {"camp_id": 1, "status": "open"}
-        mock_cur.fetchall.return_value = [
-            {"allocation_id": 7, "hub_id": 1, "item_id": 2, "qty": 25, "request_item_id": 9}
+        mock_cur.fetchall.side_effect = [
+            [{"allocation_id": 7, "hub_id": 1, "item_id": 2, "qty": 25, "request_item_id": 9}],
+            [],
         ]
 
         admin_user = {"role": "admin", "user_id": 1, "disaster_id": 1}
@@ -292,10 +293,13 @@ class TestCampUpdates(unittest.TestCase):
         mock_get_conn.return_value = mock_conn
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
-        # Simulate unsorted fetch order (hub 2, item 10) then (hub 1, item 5)
-        mock_cur.fetchall.return_value = [
-            {"allocation_id": 8, "hub_id": 2, "item_id": 10, "qty": 15, "request_item_id": None},
-            {"allocation_id": 7, "hub_id": 1, "item_id": 5, "qty": 20, "request_item_id": None},
+        # Simulate unsorted fetch order (hub 2, item 10) then (hub 1, item 5), plus empty allocation_batches
+        mock_cur.fetchall.side_effect = [
+            [
+                {"allocation_id": 8, "hub_id": 2, "item_id": 10, "qty": 15, "request_item_id": None},
+                {"allocation_id": 7, "hub_id": 1, "item_id": 5, "qty": 20, "request_item_id": None},
+            ],
+            [],
         ]
         # fetchone sequence:
         # 1) disaster_camps FOR UPDATE
@@ -1686,7 +1690,7 @@ class TestCampClosePostgres(unittest.TestCase):
                 )
                 alloc_partial_id = int(cur.fetchone()[0])
 
-                # Note: stock_batches is not restored on refund (known gap, owner: Member D).
+                # Pre-006 / legacy test allocations without allocation_batches rows; batch restore paths are tested separately below.
 
                 # Donations: pledged camp, received camp, pledged hub
                 cur.execute(
@@ -1917,6 +1921,202 @@ class TestCampClosePostgres(unittest.TestCase):
         finally:
             real_conn.rollback()
             real_conn.close()
+
+    def _run_close_batch_case(
+        self,
+        *,
+        initial_stock: int,
+        alloc_qty: int,
+        batches: list[tuple[int, int]],
+        close_twice: bool = False,
+    ) -> tuple[int, list[int], int, str, int]:
+        """
+        Seed one open camp + hub + stock + planned allocation + stock_batches/allocation_batches
+        inside an uncommitted rollback transaction, close the camp, and return:
+        (stock_after, batch_qtys_after, movement_count, alloc_status_after, second_refunded_count).
+        Each ``batches`` entry is ``(qty_remaining_before, linked_alloc_batch_qty)``.
+        """
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for live close-camp batch test")
+                district_id = int(dist_row[0])
+
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id LIMIT 1;")
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active items seeded for live close-camp batch test")
+                item_id = int(item_row[0])
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Batch Close Disaster {uuid.uuid4().hex[:8]}",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Batch Close Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (f"cls_batch_{uuid.uuid4().hex[:8]}", district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.4981, 76.3388, TRUE) RETURNING office_id;",
+                    (f"Batch Close Office {uuid.uuid4().hex[:8]}", district_id),
+                )
+                office_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, office_id),
+                )
+                hub_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Batch Close Camp', %s, 9.5000, 76.3400, 200) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 100);",
+                    (disaster_id, camp_id),
+                )
+
+                cur.execute(
+                    "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, %s);",
+                    (hub_id, item_id, initial_stock),
+                )
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status) VALUES (%s, %s, %s, 'fulfilled') RETURNING request_id;",
+                    (disaster_id, camp_id, admin_uid),
+                )
+                req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, %s, %s, 'approved') RETURNING request_item_id;",
+                    (req_id, item_id, alloc_qty, alloc_qty),
+                )
+                ri_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocation_runs (disaster_id, run_by, note) VALUES (%s, %s, 'batch close test') RETURNING run_id;",
+                    (disaster_id, admin_uid),
+                )
+                run_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO allocations (run_id, camp_id, hub_id, item_id, request_item_id, qty, status) VALUES (%s, %s, %s, %s, %s, %s, 'planned') RETURNING allocation_id;",
+                    (run_id, camp_id, hub_id, item_id, ri_id, alloc_qty),
+                )
+                alloc_id = int(cur.fetchone()[0])
+
+                batch_ids: list[int] = []
+                for idx, (qty_rem, linked_qty) in enumerate(batches):
+                    cur.execute(
+                        "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, %s, CURRENT_DATE + %s) RETURNING batch_id;",
+                        (hub_id, item_id, qty_rem, 10 + idx),
+                    )
+                    bid = int(cur.fetchone()[0])
+                    batch_ids.append(bid)
+                    if linked_qty > 0:
+                        cur.execute(
+                            "INSERT INTO allocation_batches (allocation_id, batch_id, donation_id, expiry_date, qty) VALUES (%s, %s, NULL, CURRENT_DATE + %s, %s);",
+                            (alloc_id, bid, 10 + idx, linked_qty),
+                        )
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": "cls_batch", "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            second_refunded_count = 0
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                r1 = client.post(f"/camps/{camp_id}/close", headers={"Accept": "application/json"})
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["refunded_allocations"], 1)
+                if close_twice:
+                    r2 = client.post(f"/camps/{camp_id}/close", headers={"Accept": "application/json"})
+                    self.assertEqual(r2.status_code, 200)
+                    second_refunded_count = int(r2.json()["refunded_allocations"])
+
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT qty_available FROM stock WHERE hub_id = %s AND item_id = %s;", (hub_id, item_id))
+                stock_after = int(cur.fetchone()[0])
+                batch_qtys_after: list[int] = []
+                for bid in batch_ids:
+                    cur.execute("SELECT qty_remaining FROM stock_batches WHERE batch_id = %s;", (bid,))
+                    batch_qtys_after.append(int(cur.fetchone()[0]))
+                cur.execute(
+                    "SELECT COUNT(*) FROM stock_movements WHERE allocation_id = %s AND reason = 'allocation_cancel_refund';",
+                    (alloc_id,),
+                )
+                movement_count = int(cur.fetchone()[0])
+                cur.execute("SELECT status FROM allocations WHERE allocation_id = %s;", (alloc_id,))
+                alloc_status_after = str(cur.fetchone()[0])
+                cur.execute("SELECT status FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;", (disaster_id, camp_id))
+                self.assertEqual(cur.fetchone()[0], "closed")
+
+            return stock_after, batch_qtys_after, movement_count, alloc_status_after, second_refunded_count
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_close_camp_fully_batched_allocation_restores_stock_and_batches_postgres(self):
+        """Fully batched planned allocation restores full qty to stock and each batch's exact qty from allocation_batches."""
+        stock_after, batch_qtys_after, mv_count, alloc_status, _ = self._run_close_batch_case(
+            initial_stock=20,
+            alloc_qty=25,
+            batches=[(10, 15), (10, 10)],
+        )
+        self.assertEqual(stock_after, 45)
+        self.assertEqual(batch_qtys_after, [25, 20])
+        self.assertEqual(mv_count, 1)
+        self.assertEqual(alloc_status, "cancelled")
+
+    def test_close_camp_partly_batched_allocation_restores_only_linked_batch_qty_postgres(self):
+        """Partly batched allocation restores full alloc qty to stock, but only linked allocation_batches qty to stock_batches."""
+        stock_after, batch_qtys_after, mv_count, alloc_status, _ = self._run_close_batch_case(
+            initial_stock=5,
+            alloc_qty=20,
+            batches=[(5, 8)],
+        )
+        self.assertEqual(stock_after, 25)
+        self.assertEqual(batch_qtys_after, [13])
+        self.assertEqual(mv_count, 1)
+        self.assertEqual(alloc_status, "cancelled")
+
+    def test_close_camp_no_allocation_batches_still_closes_and_restores_stock_postgres(self):
+        """Allocation with no allocation_batches rows still closes the camp and restores stock without modifying stock_batches."""
+        stock_after, batch_qtys_after, mv_count, alloc_status, _ = self._run_close_batch_case(
+            initial_stock=10,
+            alloc_qty=15,
+            batches=[(10, 0)],
+        )
+        self.assertEqual(stock_after, 25)
+        self.assertEqual(batch_qtys_after, [10])
+        self.assertEqual(mv_count, 1)
+        self.assertEqual(alloc_status, "cancelled")
+
+    def test_close_camp_twice_does_not_double_restore_stock_or_batches_postgres(self):
+        """Closing a camp twice does not double-restore stock, stock_batches, or stock_movements."""
+        stock_after, batch_qtys_after, mv_count, alloc_status, second_refunded = self._run_close_batch_case(
+            initial_stock=30,
+            alloc_qty=20,
+            batches=[(10, 20)],
+            close_twice=True,
+        )
+        self.assertEqual(second_refunded, 0)
+        self.assertEqual(stock_after, 50)
+        self.assertEqual(batch_qtys_after, [30])
+        self.assertEqual(mv_count, 1)
+        self.assertEqual(alloc_status, "cancelled")
 
 
 class TestCampQrScanRoute(unittest.TestCase):
