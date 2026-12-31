@@ -3957,5 +3957,474 @@ class TestDay17DashboardSpeedAndFilters(unittest.TestCase):
             conn.close()
 
 
+class TestDay18MultiDisasterScoping(unittest.TestCase):
+    """
+    Day 18 verification: switching active disasters via Member A's lifecycle routes
+    strictly isolates /dashboard and /priority/latest & /priority/run across
+    Disaster #1 and Disaster #2 (with and without ?district=, including shared shelters,
+    empty priority runs, higher run_ids on another disaster, and QRF/Day 17 FVA).
+    """
+
+    def setUp(self):
+        import main
+        from routers import auth_router, priority_router
+
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        self.app = main.app
+        self.auth_router = auth_router
+        self.priority_router = priority_router
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+
+    def test_day18_multi_disaster_switch_strict_isolation_and_empty_priority_state(self):
+        import database
+        from engines.forecast_engine import clear_model_cache, get_blended_model
+
+        config.DEV_BYPASS_LOGIN = True
+        clear_model_cache()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                if str(cur.fetchone()[0]) == "relief_phase2":
+                    self.skipTest("Safety guard: Day 18 multi-disaster test runs on scratch DB only.")
+
+                cur.execute("SELECT disaster_id FROM disasters WHERE status = 'active' ORDER BY disaster_id DESC LIMIT 1;")
+                d1_id = int(cur.fetchone()[0])
+
+                # Pick 3 distinct camps:
+                #   - shared_cid (Alappuzha, open in BOTH Disaster #1 and #2)
+                #   - d1_only_cid (Kottayam, open ONLY in Disaster #1)
+                #   - d2_only_cid (Ernakulam, open ONLY in Disaster #2)
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM disaster_camps dc
+                    JOIN camps c ON c.camp_id = dc.camp_id
+                    JOIN districts d ON d.district_id = c.district_id
+                    WHERE dc.disaster_id = %s AND dc.status = 'open'
+                      AND LOWER(d.name) = 'alappuzha'
+                      AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                    ORDER BY c.camp_id ASC LIMIT 1;
+                    """,
+                    (d1_id,),
+                )
+                shared_row = cur.fetchone()
+                if not shared_row:
+                    cur.execute(
+                        """
+                        SELECT c.camp_id
+                        FROM camps c
+                        JOIN districts d ON d.district_id = c.district_id
+                        WHERE LOWER(d.name) = 'alappuzha'
+                          AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                        ORDER BY c.camp_id ASC LIMIT 1;
+                        """
+                    )
+                    shared_row = cur.fetchone()
+                shared_cid = int(shared_row[0])
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    JOIN districts d ON d.district_id = c.district_id
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE LOWER(d.name) = 'kottayam'
+                      AND dc.camp_id IS NULL
+                      AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                    ORDER BY c.camp_id ASC LIMIT 1;
+                    """,
+                    (d1_id,),
+                )
+                d1_only_cid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    JOIN districts d ON d.district_id = c.district_id
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE LOWER(d.name) = 'ernakulam'
+                      AND dc.camp_id IS NULL
+                      AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL
+                    ORDER BY c.camp_id ASC LIMIT 1;
+                    """,
+                    (d1_id,),
+                )
+                d2_only_cid = int(cur.fetchone()[0])
+
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+
+                cur.execute("SELECT district_id FROM districts WHERE LOWER(name) = 'ernakulam' LIMIT 1;")
+                ern_did = int(cur.fetchone()[0])
+
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE AND item_code = 'FW01' LIMIT 1;")
+                fw01_id = int(cur.fetchone()[0])
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE AND item_code = 'SH01' LIMIT 1;")
+                sh01_id = int(cur.fetchone()[0])
+
+                # Ensure shared_cid is open in D1 with occupancy=90 & >=3 camp_daily_updates (QRF active)
+                cur.execute(
+                    """
+                    INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, access_difficulty)
+                    VALUES (%s, %s, 'open', 90, 3, 2)
+                    ON CONFLICT (disaster_id, camp_id)
+                    DO UPDATE SET status = 'open', occupancy = 90, damage_level = 3, access_difficulty = 2;
+                    """,
+                    (d1_id, shared_cid),
+                )
+                for offset_d in (2, 1, 0):
+                    cur.execute(
+                        """
+                        INSERT INTO camp_daily_updates (disaster_id, camp_id, update_date, occupancy, damage_level, access_difficulty, updated_by)
+                        VALUES (%s, %s, CURRENT_DATE - %s, 90, 3, 2, %s)
+                        ON CONFLICT (disaster_id, camp_id, update_date)
+                        DO UPDATE SET occupancy = 90, damage_level = 3, access_difficulty = 2;
+                        """,
+                        (d1_id, shared_cid, offset_d, uid),
+                    )
+
+                # Open d1_only_cid in D1 with occupancy=210, inactive_flagged=TRUE, anomaly+unlisted requests & donation
+                cur.execute(
+                    """
+                    INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, inactive_flagged)
+                    VALUES (%s, %s, 'open', 210, 4, TRUE);
+                    """,
+                    (d1_id, d1_only_cid),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, is_anomaly, anomaly_reason, created_at)
+                    VALUES (%s, %s, %s, 'pending', FALSE, TRUE, TRUE, 'D1 surge', now())
+                    RETURNING request_id;
+                    """,
+                    (d1_id, d1_only_cid, uid),
+                )
+                d1_req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 75, 0, 'approved');",
+                    (d1_req_id, fw01_id),
+                )
+                cur.execute(
+                    "INSERT INTO unlisted_item_requests (disaster_id, camp_id, item_name, unit, qty, status, requested_by) VALUES (%s, %s, 'D1 Pump', 'unit', 2, 'pending', %s);",
+                    (d1_id, d1_only_cid, uid),
+                )
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id) VALUES (%s, %s, 'camp', 'pledged', %s);",
+                    (d1_id, uid, d1_only_cid),
+                )
+
+                cur.execute("SELECT COUNT(*) FROM disaster_camps WHERE disaster_id = %s AND status = 'open';", (d1_id,))
+                d1_expected_open = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM disaster_camps dc
+                    JOIN camps c ON c.camp_id = dc.camp_id
+                    JOIN districts d ON d.district_id = c.district_id
+                    WHERE dc.disaster_id = %s AND dc.status = 'open' AND LOWER(d.name) = 'alappuzha';
+                    """,
+                    (d1_id,),
+                )
+                d1_alap_open = int(cur.fetchone()[0])
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with (
+                patch.object(database, "get_conn", return_value=proxy),
+                patch.object(deps, "get_conn", return_value=proxy),
+                patch.object(self.auth_router, "get_conn", return_value=proxy),
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(self.priority_router, "get_conn", return_value=proxy),
+            ):
+                if qrf_usable():
+                    get_blended_model(conn=proxy, disaster_id=d1_id)
+
+                client = TestClient(self.app)
+
+                # Run priority on Disaster #1 so D1 has scores & run_id
+                d1_prio = client.post("/priority/run", headers={"Accept": "application/json"})
+                self.assertEqual(d1_prio.status_code, 200, d1_prio.text)
+                d1_run_id = int(d1_prio.json()["run_id"])
+
+                # Create Disaster #2 (closed initially), close #1, activate #2 using Member A's routes
+                d2_create = client.post(
+                    "/admin/disasters",
+                    json={"name": "Day 18 Isolated Flood #2", "disaster_type": "flood", "status": "closed"},
+                )
+                self.assertEqual(d2_create.status_code, 201, d2_create.text)
+                d2_id = int(d2_create.json()["disaster_id"])
+                self.assertNotEqual(d2_id, d1_id)
+
+                self.assertEqual(client.post(f"/admin/disasters/{d1_id}/close").status_code, 200)
+                self.assertEqual(client.post(f"/admin/disasters/{d2_id}/activate").status_code, 200)
+
+                # Step A: Fresh Disaster #2 with 0 priority runs and 0 camps/hubs -> clean empty states, NO D1 leaks
+                d2_empty_dash = client.get("/dashboard?format=json")
+                self.assertEqual(d2_empty_dash.status_code, 200)
+                d2ej = d2_empty_dash.json()
+                self.assertEqual(int(d2ej["disaster"]["disaster_id"]), d2_id)
+                self.assertEqual(d2ej["kpis"]["open_camps"], 0)
+                self.assertEqual(d2ej["kpis"]["active_hubs"], 0)
+                self.assertEqual(d2ej["kpis"]["requests"]["total"], 0)
+                self.assertEqual(d2ej["kpis"]["donations"]["total"], 0)
+                self.assertEqual(d2ej["top_priorities"], [])
+                self.assertEqual(d2ej["shortages_summary"]["open_lines"], 0)
+                self.assertEqual(d2ej["hub_stock_summary"], [])
+                self.assertEqual(d2ej["triage"], {"anomalies": 0, "inactive_camps": 0, "unlisted_requests": 0})
+                self.assertEqual(d2ej["map_geojson"]["features"], [])
+                self.assertEqual(d2ej["map_links_geojson"]["features"], [])
+                self.assertEqual(d2ej["forecast_vs_actual"]["totals"]["n_open_camps"], 0)
+                self.assertEqual(d2ej["forecast_vs_actual"]["totals"]["actual_requested"], 0)
+
+                d2_empty_prio = client.get("/priority/latest?format=json")
+                self.assertEqual(d2_empty_prio.status_code, 200)
+                d2ep = d2_empty_prio.json()
+                self.assertIsNone(d2ep["run"])
+                self.assertFalse(d2ep["has_run"])
+                self.assertEqual(d2ep["ranking"], [])
+                self.assertEqual(d2ep["total_count"], 0)
+                self.assertEqual(d2ep["empty_message"], "No priority ranking run has been calculated yet.")
+
+                # HTML empty states on /dashboard and /priority/latest also render cleanly with 0 scores
+                self.assertEqual(client.get("/dashboard", headers={"Accept": "text/html"}).status_code, 200)
+                p_empty_html = client.get("/priority/latest", headers={"Accept": "text/html"})
+                self.assertEqual(p_empty_html.status_code, 200)
+                self.assertIn("No priority ranking run has been calculated yet.", p_empty_html.text)
+
+                # Step B: Populate Disaster #2 with:
+                #   - shared_cid open with DIFFERENT occupancy=35 and 0 camp_daily_updates (baseline_fallback!)
+                #   - d2_only_cid open with occupancy=140
+                #   - distinct Ernakulam office/hub with 77 stock units + SH01 request (qty=33)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES ('Day18 D2 Hub Office', 'Depot', %s, 9.9816, 76.2999, TRUE) RETURNING office_id;",
+                        (ern_did,),
+                    )
+                    d2_office_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                        (d2_id, d2_office_id),
+                    )
+                    d2_hub_id = int(cur.fetchone()[0])
+
+                    cur.execute(
+                        "INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 77);",
+                        (d2_hub_id, sh01_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO stock_batches (hub_id, item_id, qty_remaining, expiry_date) VALUES (%s, %s, 77, CURRENT_DATE + 1);",
+                        (d2_hub_id, sh01_id),
+                    )
+
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, access_difficulty) VALUES (%s, %s, 'open', 35, 1, 1);",
+                        (d2_id, shared_cid),
+                    )
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, inactive_flagged) VALUES (%s, %s, 'open', 140, 2, FALSE);",
+                        (d2_id, d2_only_cid),
+                    )
+                    cur.execute(
+                        "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s), (%s, %s, %s);",
+                        (d2_id, shared_cid, d2_hub_id, d2_id, d2_only_cid, d2_hub_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, created_at) VALUES (%s, %s, %s, 'pending', FALSE, now()) RETURNING request_id;",
+                        (d2_id, shared_cid, uid),
+                    )
+                    d2_req_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 33, 0, 'approved');",
+                        (d2_req_id, sh01_id),
+                    )
+
+                if qrf_usable():
+                    get_blended_model(conn=proxy, disaster_id=d2_id)
+
+                # Before running D2 priority: shared_cid & d2_only_cid map saw_score MUST still be None (never D1's score!)
+                d2_pre_prio = client.get("/dashboard?format=json").json()
+                for feat in d2_pre_prio["map_geojson"]["features"]:
+                    if feat["properties"]["kind"] == "camp":
+                        self.assertIsNone(feat["properties"]["saw_score"])
+
+                # Run priority on Disaster #2 -> gets d2_run_id
+                d2_prio_post = client.post("/priority/run", headers={"Accept": "application/json"})
+                self.assertEqual(d2_prio_post.status_code, 200, d2_prio_post.text)
+                d2_run_id = int(d2_prio_post.json()["run_id"])
+                self.assertGreater(d2_run_id, d1_run_id)
+                self.assertEqual(int(d2_prio_post.json()["disaster_id"]), d2_id)
+                self.assertEqual(int(d2_prio_post.json()["camps_ranked"]), 2)
+
+                # Step C: Create an EVEN HIGHER run_id on Disaster #1 (> d2_run_id) to prove newer run_ids on another disaster can't surface!
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO priority_runs (disaster_id, run_at, run_by, weights_json) VALUES (%s, now(), %s, '{}'::jsonb) RETURNING run_id;",
+                        (d1_id, uid),
+                    )
+                    higher_d1_run_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO priority_scores (run_id, camp_id, score, rank, breakdown) VALUES (%s, %s, 99.9, 1, '{}'::jsonb);",
+                        (higher_d1_run_id, d1_only_cid),
+                    )
+                self.assertGreater(higher_d1_run_id, d2_run_id)
+
+                # Verify Disaster #2 endpoints (all-district and ?district=Alappuzha / ?district=Ernakulam)
+                d2_dash = client.get("/dashboard?format=json").json()
+                self.assertEqual(int(d2_dash["disaster"]["disaster_id"]), d2_id)
+                self.assertEqual(int(d2_dash["kpis"]["open_camps"]), 2)
+                self.assertEqual(int(d2_dash["kpis"]["total_occupancy"]), 175)
+                self.assertEqual(int(d2_dash["kpis"]["active_hubs"]), 1)
+                self.assertEqual(int(d2_dash["kpis"]["requests"]["total"]), 1)
+                self.assertEqual(d2_dash["triage"], {"anomalies": 0, "inactive_camps": 0, "unlisted_requests": 0})
+                self.assertEqual(d2_dash["triage_alerts"]["anomalies"]["items"], [])
+                self.assertEqual(int(d2_dash["shortages_summary"]["unmet_qty_total"]), 33)
+                self.assertEqual([h["hub_id"] for h in d2_dash["hub_stock_summary"]], [d2_hub_id])
+                self.assertEqual(int(d2_dash["hub_stock_summary"][0]["stock_units"]), 77)
+                self.assertEqual(int(d2_dash["hub_stock_summary"][0]["batches_expiring_48h"]), 1)
+
+                d2_top_camps = {tp["camp_id"] for tp in d2_dash["top_priorities"]}
+                self.assertEqual(d2_top_camps, {shared_cid, d2_only_cid})
+                self.assertNotIn(d1_only_cid, d2_top_camps)
+                self.assertTrue(all(int(tp["run_id"]) == d2_run_id for tp in d2_dash["top_priorities"]))
+
+                d2_map_camps = {
+                    f["properties"]["camp_id"]: f["properties"]
+                    for f in d2_dash["map_geojson"]["features"]
+                    if f["properties"]["kind"] == "camp"
+                }
+                self.assertEqual(set(d2_map_camps.keys()), {shared_cid, d2_only_cid})
+                self.assertEqual(int(d2_map_camps[shared_cid]["occupancy"]), 35)
+                self.assertEqual(int(d2_map_camps[shared_cid]["assigned_hub_id"]), d2_hub_id)
+                self.assertTrue(
+                    all(
+                        lp["properties"]["hub_id"] == d2_hub_id
+                        and lp["properties"]["camp_id"] in {shared_cid, d2_only_cid}
+                        for lp in d2_dash["map_links_geojson"]["features"]
+                    )
+                )
+
+                d2_prio_get = client.get("/priority/latest?format=json").json()
+                self.assertEqual(int(d2_prio_get["run"]["disaster_id"]), d2_id)
+                self.assertEqual(int(d2_prio_get["run"]["run_id"]), d2_run_id)
+                self.assertEqual({r["camp_id"] for r in d2_prio_get["ranking"]}, {shared_cid, d2_only_cid})
+
+                # District filter on D2 (?district=Alappuzha -> only shared_cid occ=35 & D2 actuals, 0 QRF since 0 updates in D2)
+                d2_alap_dash = client.get("/dashboard?district=Alappuzha&format=json").json()
+                self.assertEqual(int(d2_alap_dash["kpis"]["open_camps"]), 1)
+                self.assertEqual(int(d2_alap_dash["kpis"]["total_occupancy"]), 35)
+                self.assertEqual(int(d2_alap_dash["forecast_vs_actual"]["totals"]["n_open_camps"]), 1)
+                self.assertEqual(int(d2_alap_dash["forecast_vs_actual"]["totals"]["actual_requested"]), 33)
+                # Shared camp has 0 updates in Disaster #2 -> uses Sphere baseline (not D1's QRF!)
+                self.assertEqual(d2_alap_dash["forecast_vs_actual"]["items"][0]["camps_by_source"], {"qrf": 0, "baseline_fallback": 1})
+
+                d2_alap_prio = client.get("/priority/latest?district=Alappuzha&format=json").json()
+                self.assertEqual([r["camp_id"] for r in d2_alap_prio["ranking"]], [shared_cid])
+                self.assertEqual(int(d2_alap_prio["ranking"][0]["occupancy"]), 35)
+
+                # Step D: Switch BACK to Disaster #1 -> Disaster #2 records vanish completely, shared_cid shows D1 occ=90 + QRF!
+                self.assertEqual(client.post(f"/admin/disasters/{d2_id}/close").status_code, 200)
+                self.assertEqual(client.post(f"/admin/disasters/{d1_id}/activate").status_code, 200)
+
+                d1_dash = client.get("/dashboard?format=json").json()
+                self.assertEqual(int(d1_dash["disaster"]["disaster_id"]), d1_id)
+                self.assertEqual(int(d1_dash["kpis"]["open_camps"]), d1_expected_open)
+                self.assertGreaterEqual(int(d1_dash["triage"]["anomalies"]), 1)
+                self.assertGreaterEqual(int(d1_dash["triage"]["unlisted_requests"]), 1)
+                d1_map_camps = {
+                    f["properties"]["camp_id"]: f["properties"]
+                    for f in d1_dash["map_geojson"]["features"]
+                    if f["properties"]["kind"] == "camp"
+                }
+                self.assertIn(shared_cid, d1_map_camps)
+                self.assertIn(d1_only_cid, d1_map_camps)
+                self.assertNotIn(d2_only_cid, d1_map_camps)
+                self.assertEqual(int(d1_map_camps[shared_cid]["occupancy"]), 90)
+                self.assertNotIn(d2_hub_id, [h["hub_id"] for h in d1_dash["hub_stock_summary"]])
+
+                d1_alap_dash = client.get("/dashboard?district=Alappuzha&format=json").json()
+                self.assertEqual(int(d1_alap_dash["kpis"]["open_camps"]), d1_alap_open)
+                self.assertEqual(int(d1_alap_dash["forecast_vs_actual"]["totals"]["n_open_camps"]), d1_alap_open)
+                # Shared camp has 3 updates in D1 -> QRF count >= 1 when QRF is usable
+                if qrf_usable():
+                    self.assertGreaterEqual(
+                        int(d1_alap_dash["forecast_vs_actual"]["items"][0]["camps_by_source"]["qrf"]),
+                        1,
+                    )
+
+                d1_prio_get = client.get("/priority/latest?format=json").json()
+                self.assertEqual(int(d1_prio_get["run"]["disaster_id"]), d1_id)
+                self.assertEqual(int(d1_prio_get["run"]["run_id"]), higher_d1_run_id)
+                self.assertNotIn(d2_only_cid, {r["camp_id"] for r in d1_prio_get["ranking"]})
+        finally:
+            conn.rollback()
+            conn.close()
+            clear_model_cache()
+
+    def test_day18_priority_latest_has_escalation_ignores_drafts(self):
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                if str(cur.fetchone()[0]) == "relief_phase2":
+                    self.skipTest("Safety guard: draft escalation test runs on scratch DB only.")
+
+                cur.execute("SELECT disaster_id FROM disasters WHERE status = 'active' ORDER BY disaster_id DESC LIMIT 1;")
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE dc.camp_id IS NULL
+                    ORDER BY c.camp_id ASC LIMIT 2;
+                    """,
+                    (disaster_id,),
+                )
+                draft_cid, non_draft_cid = [int(r[0]) for r in cur.fetchall()]
+
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+
+                for cid in (draft_cid, non_draft_cid):
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 50, 2);",
+                        (disaster_id, cid),
+                    )
+
+                # Draft escalated request on draft_cid -> must NOT set has_escalation=True
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, created_at) VALUES (%s, %s, %s, 'pending', TRUE, TRUE, now());",
+                    (disaster_id, draft_cid, uid),
+                )
+                # Confirmed (non-draft) escalated request on non_draft_cid -> MUST set has_escalation=True
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, created_at) VALUES (%s, %s, %s, 'pending', FALSE, TRUE, now());",
+                    (disaster_id, non_draft_cid, uid),
+                )
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with patch.object(self.priority_router, "get_conn", return_value=proxy):
+                client = TestClient(self.app)
+                post_resp = client.post("/priority/run", headers={"Accept": "application/json"})
+                self.assertEqual(post_resp.status_code, 200, post_resp.text)
+                post_by_camp = {int(r["camp_id"]): float(r["breakdown"]["escalation"]) > 0.0 for r in post_resp.json()["rankings"]}
+                self.assertFalse(post_by_camp[draft_cid])
+                self.assertTrue(post_by_camp[non_draft_cid])
+
+                latest_resp = client.get("/priority/latest?format=json&per_page=50")
+                self.assertEqual(latest_resp.status_code, 200, latest_resp.text)
+                latest_by_camp = {int(r["camp_id"]): bool(r["has_escalation"]) for r in latest_resp.json()["ranking"]}
+                self.assertFalse(latest_by_camp[draft_cid])
+                self.assertTrue(latest_by_camp[non_draft_cid])
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
