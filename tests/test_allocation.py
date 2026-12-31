@@ -450,6 +450,42 @@ class TestAllocationEngine(unittest.TestCase):
         self.assertEqual(alloc_insert_params[0][2], 3)
         self.assertNotIn(alloc_insert_params[0][2], (1, 2))
 
+    def test_run_allocation_expires_stale_pledges_and_zero_allocates_fully_pledged_need(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+        cur.fetchone.side_effect = [
+            {"disaster_id": 1},  # priority_runs lookup
+            {"run_id": 81},      # INSERT INTO allocation_runs RETURNING run_id
+        ]
+        cur.fetchall.side_effect = [
+            [{"camp_id": 1, "rank": 1, "score": 80.0}],                   # priority_scores
+            [],                                                            # open net needs: 30 unmet - 30 active pledge -> 0
+            [{"hub_id": 1, "item_id": 5, "qty_usable": 30}],              # hub 1 stock 30 for item 5
+            [{"camp_id": 1, "hub_id": 1}],                                 # camp_hub_assignments
+            [],                                                            # camp_hub_blocks
+            [{"camp_id": 1, "hub_id": 1, "metres": 100.0}],               # ST_Distance
+        ]
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=1)
+        conn.commit.assert_called_once()
+
+        sqls = [c.args[0] for c in cur.execute.call_args_list]
+        lock_idx = next(i for i, s in enumerate(sqls) if "pg_advisory_xact_lock" in s)
+        self.assertIn("UPDATE donations", sqls[lock_idx + 1])
+        self.assertIn("SET status = 'expired'", sqls[lock_idx + 1])
+
+        needs_idx = next(i for i, s in enumerate(sqls) if "raw_needs" in s)
+        self.assertLess(lock_idx + 1, needs_idx)
+        self.assertIn("pledged_needs", sqls[needs_idx])
+        self.assertIn("rn.unmet - COALESCE(pn.pledged_qty, 0)", sqls[needs_idx])
+
+        self.assertEqual(summary["allocations"], [])
+        self.assertEqual(summary["allocations_count"], 0)
+        self.assertEqual(summary["shortages"], [])
+        self.assertFalse(any("INSERT INTO allocations" in s for s in sqls))
+        self.assertFalse(any("UPDATE stock" in s for s in sqls))
+
 
 class TestMemberDRouterPermissions(unittest.TestCase):
     """Verifies RBAC and endpoint routing for Member D endpoints."""
