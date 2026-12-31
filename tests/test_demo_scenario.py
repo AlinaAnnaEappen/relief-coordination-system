@@ -296,26 +296,23 @@ class TestDemoScenarioReset(unittest.TestCase):
                         cur.execute("DELETE FROM hub_coordinator_assignments WHERE user_id = (SELECT user_id FROM users WHERE username = 'hub2');")
                         cur.execute("DELETE FROM users WHERE username = 'hub2';")
 
-                # Case 1: hub2 absent -> notice printed, reset succeeds, hub2_assigned=False
-                out_missing = io.StringIO()
-                with contextlib.redirect_stdout(out_missing):
-                    res_missing = demo_scenario.reset_demo_scenario(conn=proxy)
-                self.assertFalse(res_missing["hub2_assigned"])
-                self.assertIn("hub2", out_missing.getvalue().lower())
-
-                # Case 2: hub2 present -> assigned to Hub #2 cleanly
+                # Case 1: hub2 deleted beforehand -> seed_users() intentionally recreates hub2 and assigns it to Hub #2
+                res_recreated = demo_scenario.reset_demo_scenario(conn=proxy)
+                self.assertTrue(res_recreated["hub2_assigned"])
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO users (username, full_name, password_hash, role, district_id, active)
-                        VALUES ('hub2', 'Kottayam Hub Coordinator', 'x', 'hub_coordinator',
-                                (SELECT district_id FROM districts WHERE LOWER(name) = 'kottayam' LIMIT 1), TRUE)
-                        ON CONFLICT (username) DO UPDATE SET role = 'hub_coordinator', active = TRUE;
+                        SELECT u.role, hca.hub_id
+                        FROM users u
+                        JOIN hub_coordinator_assignments hca ON hca.user_id = u.user_id
+                        WHERE hca.disaster_id = 1 AND u.username = 'hub2' AND hca.assigned_to IS NULL;
                         """
                     )
-                out_present = io.StringIO()
-                with contextlib.redirect_stdout(out_present):
-                    res_present = demo_scenario.reset_demo_scenario(conn=proxy)
+                    recreated_rows = cur.fetchall()
+                self.assertEqual(recreated_rows, [("hub_coordinator", 2)])
+
+                # Case 2: hub2 already present -> idempotently retains exact single active Hub #2 assignment
+                res_present = demo_scenario.reset_demo_scenario(conn=proxy)
                 self.assertTrue(res_present["hub2_assigned"])
                 with conn.cursor() as cur:
                     cur.execute(
