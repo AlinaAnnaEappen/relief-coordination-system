@@ -212,6 +212,38 @@ class TestTopNavigationUI(unittest.TestCase):
         self.assertNotIn("otp_code", lowered)
         self.assertNotIn("session_token", lowered)
 
+    def test_mobile_drawer_header_desktop_targets_and_style_css(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        base_src = (root / "templates" / "base.html").read_text(encoding="utf-8")
+        css_src = (root / "static" / "style.css").read_text(encoding="utf-8")
+
+        mobile_match = re.search(r'<div id="mobile-nav" class="([^"]+)"', base_src)
+        self.assertIsNotNone(mobile_match)
+        self.assertIn("overflow-y-auto", mobile_match.group(1))
+        self.assertIn("max-h-", mobile_match.group(1))
+
+        header_row = _extract_section(base_src, '<div class="max-w-7xl', '{# Left:')
+        self.assertNotIn("h-16", header_row)
+        self.assertIn("min-h-[4rem]", header_row)
+
+        html = self._render(self.admin_user, path="/camps")
+        desktop_nav = _extract_section(html, '<nav class="hidden md:flex', "</nav>")
+        top_links = re.findall(r'<a href="[^"]+"[^>]*class="([^"]+)"', desktop_nav)
+        for cls in top_links:
+            self.assertIn("min-h-[44px]", cls)
+        more_btn_match = re.search(r'id="admin-more-btn"[^>]*class="([^"]+)"', desktop_nav)
+        self.assertIsNotNone(more_btn_match)
+        self.assertIn("min-h-[44px]", more_btn_match.group(1))
+
+        media_idx = css_src.index("@media (max-width: 767px)")
+        before_media = css_src[:media_idx]
+        inside_media = css_src[media_idx:]
+        self.assertNotIn("min-height: 44px", before_media)
+        self.assertIn("min-height: 44px", inside_media)
+        self.assertIn("overflow-x: clip;", before_media)
+
 
 if __name__ == "__main__":
     unittest.main()

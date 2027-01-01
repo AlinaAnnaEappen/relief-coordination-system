@@ -212,3 +212,17 @@ html {
     padding: 2rem 1rem;
     text-align: center;
 }
+
+@media (max-width: 767px) {
+    .btn,
+    .btn-sm {
+        min-height: 44px;
+        justify-content: center;
+    }
+
+    .form-group input:not([type="checkbox"]):not([type="radio"]),
+    .form-group select,
+    .form-group textarea {
+        min-height: 44px;
+    }
+}
