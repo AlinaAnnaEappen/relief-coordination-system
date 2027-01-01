@@ -1181,6 +1181,206 @@ class TestAuthUIShellAndErrorPages(unittest.TestCase):
             self.assertNotIn("/requests/new?emergency=1", resp.text)
 
 
+class TestOfficerRotationIsolation(unittest.TestCase):
+    """Day 18 mocked isolation tests for live DB-backed officer rotation across disasters."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+        self.officer_cookie = serializer.dumps(
+            make_session_payload({"user_id": 2, "username": "officer1", "role": "camp_officer"})
+        )
+        self.hub_cookie = serializer.dumps(
+            make_session_payload({"user_id": 3, "username": "hub1", "role": "hub_coordinator"})
+        )
+        self.donor_cookie = serializer.dumps(
+            make_session_payload({"user_id": 4, "username": "donor1", "role": "donor"})
+        )
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    @staticmethod
+    def _mock_conn():
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        return mock_conn, mock_cur
+
+    @staticmethod
+    def _camp_row(camp_id: int, name: str, occupancy: int = 40):
+        return {
+            "camp_id": camp_id,
+            "name": name,
+            "district_id": 1,
+            "district": "Alappuzha",
+            "lsg": None,
+            "village": None,
+            "camp_type": "School",
+            "disabled_friendly": True,
+            "address": "Main Road",
+            "latitude": 9.49,
+            "longitude": 76.33,
+            "capacity": 200,
+            "occupancy": occupancy,
+            "children_count": 5,
+            "elderly_count": 4,
+            "pregnant_count": 1,
+            "disabled_count": 1,
+            "damage_level": 2,
+            "access_difficulty": 1,
+            "damage_override": False,
+            "opening_checklist_json": None,
+            "damage_assessment_json": None,
+            "status": "open",
+            "last_supply_at": None,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-10T00:00:00Z",
+        }
+
+    @patch("routers.camps_router.get_conn")
+    @patch("deps.get_conn")
+    def test_officer_rotation_across_disasters_uses_live_db_and_isolates_immediately(
+        self, mock_deps_get_conn, mock_camps_get_conn
+    ):
+        client = TestClient(app)
+        client.cookies.set("session_user", self.officer_cookie)
+
+        # 1) Officer assigned to Disaster #1 camp (#10) can write to it (200)
+        deps_conn, deps_cur = self._mock_conn()
+        camps_conn, camps_cur = self._mock_conn()
+        mock_deps_get_conn.return_value = deps_conn
+        mock_camps_get_conn.return_value = camps_conn
+
+        deps_cur.fetchone.side_effect = [
+            (2, "officer1", "Officer One", "camp_officer", True, 1, "Alappuzha"),
+            (1,),   # active disaster_id = 1
+            (10,),  # active assignment in Disaster #1 -> camp 10
+        ]
+        camps_cur.fetchone.side_effect = [
+            self._camp_row(10, "Disaster 1 Camp"),
+            self._camp_row(10, "Disaster 1 Camp", occupancy=55),
+        ]
+
+        resp_d1 = client.post(
+            "/camps/10/update",
+            json={"occupancy": 55},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp_d1.status_code, 200)
+        self.assertEqual(resp_d1.json()["occupancy"], 55)
+
+        # Verify deps.py queried camp_officer_assignments for (disaster_id=1, user_id=2)
+        assignment_queries = [
+            c for c in deps_cur.execute.call_args_list
+            if "camp_officer_assignments" in c[0][0]
+        ]
+        self.assertEqual(len(assignment_queries), 1)
+        self.assertEqual(assignment_queries[0][0][1], (1, 2))
+
+        # 2) Same session cookie (no logout, no new cookie) after assignment moves to Disaster #2 camp (#20)
+        #    gets 403 on Disaster #1's camp (#10)
+        deps_conn2, deps_cur2 = self._mock_conn()
+        mock_deps_get_conn.return_value = deps_conn2
+        mock_camps_get_conn.reset_mock()
+
+        deps_cur2.fetchone.side_effect = [
+            (2, "officer1", "Officer One", "camp_officer", True, 1, "Alappuzha"),
+            (2,),   # active disaster_id = 2
+            (20,),  # active assignment in Disaster #2 -> camp 20
+        ]
+
+        resp_old_camp = client.post(
+            "/camps/10/update",
+            json={"occupancy": 60},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp_old_camp.status_code, 403)
+        mock_camps_get_conn.assert_not_called()
+
+        # 3) Same officer session can write to the Disaster #2 camp (#20)
+        deps_conn3, deps_cur3 = self._mock_conn()
+        camps_conn3, camps_cur3 = self._mock_conn()
+        mock_deps_get_conn.return_value = deps_conn3
+        mock_camps_get_conn.return_value = camps_conn3
+
+        deps_cur3.fetchone.side_effect = [
+            (2, "officer1", "Officer One", "camp_officer", True, 1, "Alappuzha"),
+            (2,),   # active disaster_id = 2
+            (20,),  # active assignment in Disaster #2 -> camp 20
+        ]
+        camps_cur3.fetchone.side_effect = [
+            self._camp_row(20, "Disaster 2 Camp"),
+            self._camp_row(20, "Disaster 2 Camp", occupancy=75),
+        ]
+
+        resp_d2 = client.post(
+            "/camps/20/update",
+            json={"occupancy": 75},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp_d2.status_code, 200)
+        self.assertEqual(resp_d2.json()["occupancy"], 75)
+
+        # 5) Ended or inactive assignment (assigned_to IS NOT NULL or camp closed -> fetchone returns None)
+        deps_conn4, deps_cur4 = self._mock_conn()
+        mock_deps_get_conn.return_value = deps_conn4
+        mock_camps_get_conn.reset_mock()
+
+        deps_cur4.fetchone.side_effect = [
+            (2, "officer1", "Officer One", "camp_officer", True, 1, "Alappuzha"),
+            (2,),   # active disaster_id = 2
+            None,   # no active open-camp assignment
+        ]
+
+        resp_ended = client.post(
+            "/camps/20/update",
+            json={"occupancy": 80},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp_ended.status_code, 403)
+        mock_camps_get_conn.assert_not_called()
+
+    @patch("routers.camps_router.get_conn")
+    @patch("deps.get_conn")
+    def test_donor_and_hub_coordinator_receive_403_on_camp_write(
+        self, mock_deps_get_conn, mock_camps_get_conn
+    ):
+        client = TestClient(app)
+
+        # 4a) Donor gets 403
+        deps_conn_d, deps_cur_d = self._mock_conn()
+        mock_deps_get_conn.return_value = deps_conn_d
+        deps_cur_d.fetchone.side_effect = [
+            (4, "donor1", "Donor One", "donor", True, 1, "Alappuzha"),
+            (1,),
+        ]
+        client.cookies.set("session_user", self.donor_cookie)
+        resp_donor = client.post(
+            "/camps/10/update",
+            json={"occupancy": 10},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp_donor.status_code, 403)
+
+        # 4b) Hub coordinator gets 403
+        deps_conn_h, deps_cur_h = self._mock_conn()
+        mock_deps_get_conn.return_value = deps_conn_h
+        deps_cur_h.fetchone.side_effect = [
+            (3, "hub1", "Hub One", "hub_coordinator", True, 1, "Alappuzha"),
+            (1,),
+            (1,),
+        ]
+        client.cookies.set("session_user", self.hub_cookie)
+        resp_hub = client.post(
+            "/camps/10/update",
+            json={"occupancy": 10},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(resp_hub.status_code, 403)
+        mock_camps_get_conn.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
 
