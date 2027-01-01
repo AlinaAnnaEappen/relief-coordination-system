@@ -134,7 +134,7 @@
             Expiring in 2 days ({{ expiring_batches | length }} batch{{ '' if (expiring_batches | length) == 1 else 'es' }})
           </div>
           <button type="button" data-tab-jump="batches"
-                  class="min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition">
+                  class="min-h-[44px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition">
             View Perishable Batches
           </button>
         </div>
@@ -345,7 +345,7 @@
                       <td class="px-4 py-3 text-right whitespace-nowrap">
                         {% if b_expired and b.batch_id is defined and b.batch_id is not none %}
                           <button type="button" data-batch-id="{{ b.batch_id }}"
-                                  class="writeoff-batch-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition">
+                                  class="writeoff-batch-btn inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition">
                             Write Off Expired Batch
                           </button>
                         {% else %}
@@ -406,7 +406,7 @@
                     <td class="px-4 py-3 text-right whitespace-nowrap">
                       {% if b_expired and (b.qty_remaining or 0) > 0 and b.batch_id is defined and b.batch_id is not none %}
                         <button type="button" data-batch-id="{{ b.batch_id }}"
-                                class="writeoff-batch-btn inline-flex items-center justify-center min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition">
+                                class="writeoff-batch-btn inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition">
                           Write Off Expired Batch
                         </button>
                       {% else %}
@@ -480,7 +480,7 @@
                     <td class="px-4 py-3 text-right whitespace-nowrap">
                       <form action="/hub/donations/{{ d.donation_id }}/receive" method="post" class="inline-block">
                         <button type="submit"
-                                class="min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">
+                                class="min-h-[44px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition">
                           Confirm &amp; Receive Stock
                         </button>
                       </form>
@@ -546,7 +546,7 @@
                     <td class="px-4 py-3 text-right whitespace-nowrap">
                       <div class="inline-flex items-center justify-end gap-2">
                         <button type="button"
-                                class="open-qr-slip-btn min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition"
+                                class="open-qr-slip-btn min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition"
                                 data-allocation-id="{{ a.allocation_id }}"
                                 data-camp-name="{{ a.camp_name or ('Camp #' ~ a.camp_id) }}"
                                 data-item="{{ a.item_name }} ({{ a.item_code }})"
@@ -556,7 +556,7 @@
                         </button>
                         <form action="/allocation/{{ a.allocation_id }}/dispatch" method="post" class="inline-block">
                           <button type="submit"
-                                  class="min-h-[40px] px-3.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition">
+                                  class="min-h-[44px] px-3.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition">
                             Mark Dispatched
                           </button>
                         </form>
@@ -584,7 +584,7 @@
                     </td>
                     <td class="px-4 py-3 text-right whitespace-nowrap">
                       <button type="button"
-                              class="open-qr-slip-btn min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition"
+                              class="open-qr-slip-btn min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition"
                               data-allocation-id="{{ a.allocation_id }}"
                               data-camp-name="{{ a.camp_name or ('Camp #' ~ a.camp_id) }}"
                               data-item="{{ a.item_name }} ({{ a.item_code }})"
@@ -670,12 +670,12 @@
 
     {# ── Manual Stock Adjustment Modal ───────────────────────────────── #}
     <div id="adjust-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 items-center justify-center p-4 backdrop-blur-sm">
-      <div class="bg-white max-w-lg w-full rounded-2xl p-5 sm:p-6 shadow-xl space-y-4">
+      <div class="bg-white max-w-lg w-full max-h-[90vh] overflow-y-auto rounded-2xl p-5 sm:p-6 shadow-xl space-y-4">
         <div class="flex items-center justify-between">
           <h3 class="text-lg font-bold text-slate-900">Manual Stock Correction</h3>
           <button type="button"
                   onclick="document.getElementById('adjust-modal').classList.add('hidden'); document.getElementById('adjust-modal').classList.remove('flex');"
-                  class="min-h-[40px] min-w-[40px] rounded-lg text-slate-500 hover:bg-slate-100 text-lg">&times;</button>
+                  class="min-h-[44px] min-w-[44px] rounded-lg text-slate-500 hover:bg-slate-100 text-lg">&times;</button>
         </div>
         <p class="text-xs text-slate-600">
           Changes to stock will immediately write a <code>stock_movements</code> ledger row. Negative results are prohibited.
@@ -720,11 +720,11 @@
 
     {# ── Printable QR Slip Modal ─────────────────────────────────────── #}
     <div id="qr-slip-modal" class="hidden fixed inset-0 z-50 bg-slate-900/60 items-center justify-center p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="qr-slip-title">
-      <div id="qr-slip-print-area" class="bg-white max-w-md w-full rounded-2xl p-6 shadow-xl space-y-4 text-center">
+      <div id="qr-slip-print-area" class="bg-white max-w-md w-full max-h-[90vh] overflow-y-auto rounded-2xl p-6 shadow-xl space-y-4 text-center">
         <div class="flex items-center justify-between no-print">
           <h3 id="qr-slip-title" class="text-lg font-bold text-slate-900">Allocation Delivery QR Slip</h3>
           <button type="button" id="qr-slip-close-btn"
-                  class="min-h-[40px] min-w-[40px] rounded-lg text-slate-500 hover:bg-slate-100 text-lg">&times;</button>
+                  class="min-h-[44px] min-w-[44px] rounded-lg text-slate-500 hover:bg-slate-100 text-lg">&times;</button>
         </div>
         <div class="border border-slate-200 rounded-2xl p-4 space-y-3">
           <div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Kerala Relief Coordination Dispatch Slip</div>
