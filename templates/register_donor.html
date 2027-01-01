@@ -115,8 +115,16 @@
            role="status"></div>
 
       <p id="smtp-otp-note" class="hidden text-sm text-slate-600">
-        We sent a 6-digit verification code to your email. It expires in {{ otp_expiry_minutes | default(15) }} minutes.
+        We sent a 6-digit verification code to your email.
       </p>
+
+      <div id="otp-expiry-box"
+           class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs sm:text-sm text-slate-700 flex items-center justify-between gap-2"
+           role="status"
+           aria-live="polite">
+        <span id="otp-expiry-label">Expires in about {{ otp_expiry_minutes | default(15) }} minutes</span>
+        <span id="otp-countdown" class="font-mono font-bold text-slate-900 tabular-nums shrink-0">{{ '%02d:00' % (otp_expiry_minutes | default(15) | int) }}</span>
+      </div>
 
       <form id="verify-otp-form" method="post" action="/auth/verify-otp" class="space-y-4" novalidate>
         <div>
@@ -139,6 +147,13 @@
                 id="verify-submit"
                 class="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm sm:text-base font-semibold transition">
           Verify &amp; Activate Account
+        </button>
+
+        <button type="button"
+                id="resend-otp-btn"
+                disabled
+                class="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 disabled:cursor-not-allowed text-slate-700 text-sm font-semibold transition">
+          Resend code (60s)
         </button>
       </form>
     </div>
@@ -178,10 +193,10 @@
         return "That username is already registered. Please choose a different username.";
       }
       if (status === 429) {
-        return "Too many wrong code attempts — this verification code is locked. Please register with a new username.";
+        return detail || "Too many wrong code attempts — this verification code is locked. Please register with a new username or use Resend code.";
       }
       if (msg.includes("expired")) {
-        return "This 6-digit code has expired. Please register again with a new username.";
+        return "This 6-digit code has expired. Please register again with a new username or use Resend code.";
       }
       if (msg.includes("invalid otp")) {
         return "That 6-digit code doesn't match. Please check the digits and try again.";
@@ -217,7 +232,79 @@
     const regBtn = document.getElementById("register-submit");
     const verifyBtn = document.getElementById("verify-submit");
 
+    const DEFAULT_OTP_MINUTES = {{ otp_expiry_minutes | default(15) | int }};
+    const expiryBox = document.getElementById("otp-expiry-box");
+    const expiryLabel = document.getElementById("otp-expiry-label");
+    const countdownEl = document.getElementById("otp-countdown");
+    const resendBtn = document.getElementById("resend-otp-btn");
+
     let registeredUsername = "";
+    let otpTimerId = null;
+    let resendTimerId = null;
+
+    function stopOtpCountdown() {
+      if (otpTimerId !== null) {
+        clearInterval(otpTimerId);
+        otpTimerId = null;
+      }
+    }
+
+    function stopResendCooldown() {
+      if (resendTimerId !== null) {
+        clearInterval(resendTimerId);
+        resendTimerId = null;
+      }
+    }
+
+    function startResendCooldown(seconds) {
+      if (!resendBtn) return;
+      stopResendCooldown();
+      let remaining = Math.max(0, Math.ceil(Number(seconds) || 0));
+      if (remaining <= 0) {
+        resendBtn.disabled = false;
+        resendBtn.textContent = "Resend code";
+        return;
+      }
+      resendBtn.disabled = true;
+      resendBtn.textContent = "Resend code (" + remaining + "s)";
+      resendTimerId = setInterval(function () {
+        remaining -= 1;
+        if (remaining <= 0) {
+          stopResendCooldown();
+          resendBtn.disabled = false;
+          resendBtn.textContent = "Resend code";
+          return;
+        }
+        resendBtn.textContent = "Resend code (" + remaining + "s)";
+      }, 1000);
+    }
+
+    function startOtpCountdown(expiresAtRaw, expiresInMinutes) {
+      stopOtpCountdown();
+      const parsedExp = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+      const mins = Number(expiresInMinutes) > 0 ? Number(expiresInMinutes) : DEFAULT_OTP_MINUTES;
+      const deadline = !Number.isNaN(parsedExp) ? parsedExp : (Date.now() + mins * 60 * 1000);
+
+      expiryBox.className = "rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs sm:text-sm text-slate-700 flex items-center justify-between gap-2";
+      expiryLabel.textContent = !Number.isNaN(parsedExp)
+        ? "Code expires in"
+        : ("Expires in about " + mins + " minutes");
+
+      function renderTick() {
+        const remainingSec = Math.max(0, Math.floor((deadline - Date.now()) / 1000));
+        const m = Math.floor(remainingSec / 60);
+        const s = remainingSec % 60;
+        countdownEl.textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+        if (remainingSec <= 0) {
+          stopOtpCountdown();
+          expiryBox.className = "rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs sm:text-sm font-medium text-red-900 flex items-center justify-between gap-2";
+          expiryLabel.textContent = "This code has expired. Please register again with a new username.";
+        }
+      }
+
+      renderTick();
+      otpTimerId = setInterval(renderTick, 1000);
+    }
 
     function showError(text) {
       errBox.textContent = text;
@@ -307,6 +394,8 @@
         verifyStep.classList.remove("hidden");
         stepPill1.className = "px-3 py-2 rounded-xl text-center bg-emerald-50 text-emerald-800 border border-emerald-200";
         stepPill2.className = "px-3 py-2 rounded-xl text-center bg-sky-50 text-sky-800 border border-sky-200";
+        startOtpCountdown(data.expires_at, data.expires_in_minutes);
+        startResendCooldown(60);
         document.getElementById("donor-otp-code").focus();
       } catch (_err) {
         showError("Unable to reach the server. Please check your connection and try again.");
@@ -356,6 +445,8 @@
           return;
         }
 
+        stopOtpCountdown();
+        stopResendCooldown();
         verifyStep.classList.add("hidden");
         stepPill2.className = "px-3 py-2 rounded-xl text-center bg-emerald-50 text-emerald-800 border border-emerald-200";
         successText.textContent = "Your donor account (" + registeredUsername + ") is verified and active. You can now sign in.";
@@ -367,6 +458,57 @@
         verifyBtn.textContent = "Verify & Activate Account";
       }
     });
+
+    if (resendBtn) {
+      resendBtn.addEventListener("click", async function () {
+        if (!registeredUsername || resendBtn.disabled) return;
+        clearError();
+        resendBtn.disabled = true;
+        resendBtn.textContent = "Sending...";
+
+        try {
+          const res = await fetch("/auth/resend-otp", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+            },
+            body: JSON.stringify({ username: registeredUsername }),
+          });
+
+          let data = {};
+          try {
+            data = await res.json();
+          } catch (_err) {
+            data = {};
+          }
+
+          if (!res.ok) {
+            showError(data.detail || "Could not resend verification code. Please try again.");
+            if (res.status === 429 && data.retry_after_seconds) {
+              startResendCooldown(data.retry_after_seconds);
+            } else {
+              resendBtn.disabled = false;
+              resendBtn.textContent = "Resend code";
+            }
+            return;
+          }
+
+          if (data.otp && demoBanner && smtpNote) {
+            demoBanner.textContent = "Demo mode: your code is " + String(data.otp);
+            demoBanner.classList.remove("hidden");
+            smtpNote.classList.add("hidden");
+          }
+          startOtpCountdown(data.expires_at, data.expires_in_minutes);
+          startResendCooldown(60);
+        } catch (_err) {
+          showError("Unable to reach the server. Please check your connection and try again.");
+          resendBtn.disabled = false;
+          resendBtn.textContent = "Resend code";
+        }
+      });
+    }
   })();
 </script>
 {% endblock %}

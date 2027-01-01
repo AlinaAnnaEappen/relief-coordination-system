@@ -37,6 +37,17 @@ from seed.seed_users import seed_users
 
 DEMO_DISASTER_ID: int = 1
 DEMO_DISASTER_NAME: str = "Kerala Flood Relief 2026"
+REQUIRED_DEMO_DB: str = "relief_demo"
+
+
+def _assert_demo_target(database_name: Optional[str]) -> str:
+    """Refuse unless the connected database is exactly ``relief_demo``."""
+    if database_name != REQUIRED_DEMO_DB:
+        raise SystemExit(
+            f"Refusing demo reset: target database is {database_name!r}, "
+            f"expected {REQUIRED_DEMO_DB!r}."
+        )
+    return database_name
 
 # The 8 verified Kerala camps from docs/DEMO_SHELTERS.md, assigned to nearest Hub (1, 2, 3)
 # Fields: camp_id, hub_id, occ_progression (d-2, d-1, d0), children, elderly, pregnant, disabled,
@@ -258,7 +269,7 @@ RESET_DELETE_STATEMENTS: Tuple[Tuple[str, str], ...] = (
 )
 
 
-def reset_demo_scenario(conn: Any = None) -> Dict[str, Any]:
+def reset_demo_scenario(conn: Any = None, confirm_db: Optional[str] = None) -> Dict[str, Any]:
     """
     Non-destructively reset operational rows for ``disaster_id = 1`` and seed
     the verified 8-camp, 3-hub Disaster Demo Mode scenario inside ONE transaction.
@@ -274,6 +285,17 @@ def reset_demo_scenario(conn: Any = None) -> Dict[str, Any]:
 
     try:
         with conn.cursor() as cur:
+            # 0. Guard target database before any DELETE or mutation runs
+            cur.execute("SELECT current_database();")
+            db_row = cur.fetchone()
+            current_db = str(db_row[0]) if db_row and db_row[0] is not None else None
+            _assert_demo_target(current_db)
+            if confirm_db is not None and confirm_db != current_db:
+                raise SystemExit(
+                    f"Refusing demo reset: --confirm-db {confirm_db!r} does not match "
+                    f"current database {current_db!r}."
+                )
+
             # 1. Ensure disaster_id = 1 exists and is active (close any competing active row first)
             cur.execute(
                 "UPDATE disasters SET status = 'closed', ended_at = COALESCE(ended_at, now()) "
@@ -524,7 +546,7 @@ def reset_demo_scenario(conn: Any = None) -> Dict[str, Any]:
 
         if owns_conn:
             conn.commit()
-    except Exception:
+    except BaseException:
         if owns_conn:
             conn.rollback()
         raise
@@ -549,19 +571,30 @@ def reset_demo_scenario(conn: Any = None) -> Dict[str, Any]:
     }
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="DisasterReliefMVP 1-Command Demo Scenario Reset")
     parser.add_argument(
         "--reset",
         action="store_true",
         help="Reset disaster_id=1 operational rows and seed the 8-camp, 3-hub demo state",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--confirm-db",
+        metavar="NAME",
+        default=None,
+        help="Required confirmation database name for --reset (must match current_database() and 'relief_demo')",
+    )
+    args = parser.parse_args(argv)
     if not args.reset:
         parser.print_help()
         return
+    if not args.confirm_db:
+        raise SystemExit(
+            "Refusing --reset without --confirm-db NAME "
+            f"(must equal current_database() and {REQUIRED_DEMO_DB!r})."
+        )
 
-    summary = reset_demo_scenario()
+    summary = reset_demo_scenario(confirm_db=args.confirm_db)
     print(
         f"[OK] Demo scenario reset cleanly in {summary['elapsed_ms']:.2f} ms: "
         f"disaster_id={summary['disaster_id']}, open_camps={summary['open_camps']}, "

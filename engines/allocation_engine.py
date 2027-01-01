@@ -417,27 +417,49 @@ def run_allocation(
             ranked_camp_ids = [row["camp_id"] for row in ranked_camps]
             camp_scores = {row["camp_id"]: float(row["score"]) for row in ranked_camps}
 
-            # Step 2: Open net needs (excluding unconfirmed drafts, unapproved items, and active pledges)
+            # Step 2: Open net needs (excluding unconfirmed drafts, unapproved items,
+            # per-request-item linked pledges, and camp-item unlinked pledges)
             cur.execute(
                 """
-                WITH raw_needs AS (
+                WITH linked_pledges AS (
+                    SELECT di.request_item_id,
+                           SUM(di.qty) AS pledged_qty
+                    FROM donations d
+                    JOIN donation_items di ON d.donation_id = di.donation_id
+                    WHERE d.disaster_id = %s
+                      AND d.destination_type = 'camp'
+                      AND d.status = 'pledged'
+                      AND (d.expires_at IS NULL OR d.expires_at > now())
+                      AND di.request_item_id IS NOT NULL
+                    GROUP BY di.request_item_id
+                ),
+                ri_nets AS (
                     SELECT r.camp_id,
                            ri.item_id,
-                           SUM(ri.qty_requested - ri.qty_allocated) AS unmet,
-                           BOOL_OR(r.escalated) AS has_emergency,
-                           BOOL_OR(r.emergency_override_approved) AS has_override
+                           GREATEST(0, (ri.qty_requested - ri.qty_allocated) - COALESCE(lp.pledged_qty, 0)) AS net_ri,
+                           r.escalated,
+                           r.emergency_override_approved
                     FROM requests r
                     JOIN request_items ri ON r.request_id = ri.request_id
                     JOIN disaster_camps dc ON dc.disaster_id = r.disaster_id AND dc.camp_id = r.camp_id
+                    LEFT JOIN linked_pledges lp ON lp.request_item_id = ri.request_item_id
                     WHERE r.disaster_id = %s
                       AND dc.status = 'open'
                       AND r.is_draft = FALSE
                       AND r.status IN ('pending', 'partially_allocated')
                       AND ri.approval_status = 'approved'
                       AND (ri.qty_requested - ri.qty_allocated) > 0
-                    GROUP BY r.camp_id, ri.item_id
                 ),
-                pledged_needs AS (
+                camp_item_needs AS (
+                    SELECT camp_id,
+                           item_id,
+                           SUM(net_ri) AS net_unmet,
+                           BOOL_OR(escalated) AS has_emergency,
+                           BOOL_OR(emergency_override_approved) AS has_override
+                    FROM ri_nets
+                    GROUP BY camp_id, item_id
+                ),
+                unlinked_pledges AS (
                     SELECT d.assigned_camp_id AS camp_id,
                            di.item_id,
                            SUM(di.qty) AS pledged_qty
@@ -447,18 +469,20 @@ def run_allocation(
                       AND d.destination_type = 'camp'
                       AND d.status = 'pledged'
                       AND (d.expires_at IS NULL OR d.expires_at > now())
+                      AND di.request_item_id IS NULL
                     GROUP BY d.assigned_camp_id, di.item_id
                 )
-                SELECT rn.camp_id,
-                       rn.item_id,
-                       GREATEST(0, rn.unmet - COALESCE(pn.pledged_qty, 0)) AS still_needed,
-                       rn.has_emergency,
-                       rn.has_override
-                FROM raw_needs rn
-                LEFT JOIN pledged_needs pn ON rn.camp_id = pn.camp_id AND rn.item_id = pn.item_id
-                WHERE GREATEST(0, rn.unmet - COALESCE(pn.pledged_qty, 0)) > 0;
+                SELECT cin.camp_id,
+                       cin.item_id,
+                       GREATEST(0, cin.net_unmet - COALESCE(up.pledged_qty, 0)) AS still_needed,
+                       cin.has_emergency,
+                       cin.has_override
+                FROM camp_item_needs cin
+                LEFT JOIN unlinked_pledges up
+                       ON cin.camp_id = up.camp_id AND cin.item_id = up.item_id
+                WHERE GREATEST(0, cin.net_unmet - COALESCE(up.pledged_qty, 0)) > 0;
                 """,
-                (active_disaster_id, active_disaster_id),
+                (active_disaster_id, active_disaster_id, active_disaster_id),
             )
             needs_rows = cur.fetchall()
             open_needs: Dict[int, Dict[int, int]] = {}
@@ -632,6 +656,12 @@ def run_allocation(
 
             affected_request_ids = set()
 
+            def _req_item_net_ri(req_item: Dict[str, Any]) -> int:
+                """Use SQL-computed net_ri when present; fall back for legacy mocks."""
+                if req_item.get("net_ri") is not None:
+                    return max(0, int(req_item["net_ri"]))
+                return max(0, int(req_item["qty_requested"]) - int(req_item["qty_allocated"]))
+
             for item_alloc in planned_allocations:
                 cid = item_alloc["camp_id"]
                 hid = item_alloc["hub_id"]
@@ -657,9 +687,25 @@ def run_allocation(
                 # Apportion across camp's open requests, oldest request first
                 cur.execute(
                     """
-                    SELECT r.request_id, ri.request_item_id, ri.qty_requested, ri.qty_allocated
+                    SELECT r.request_id,
+                           ri.request_item_id,
+                           ri.qty_requested,
+                           ri.qty_allocated,
+                           GREATEST(0, (ri.qty_requested - ri.qty_allocated) - COALESCE(lp.pledged_qty, 0)) AS net_ri
                     FROM requests r
                     JOIN request_items ri ON r.request_id = ri.request_id
+                    LEFT JOIN (
+                        SELECT di.request_item_id,
+                               SUM(di.qty) AS pledged_qty
+                        FROM donations d
+                        JOIN donation_items di ON d.donation_id = di.donation_id
+                        WHERE d.disaster_id = %s
+                          AND d.destination_type = 'camp'
+                          AND d.status = 'pledged'
+                          AND (d.expires_at IS NULL OR d.expires_at > now())
+                          AND di.request_item_id IS NOT NULL
+                        GROUP BY di.request_item_id
+                    ) lp ON lp.request_item_id = ri.request_item_id
                     WHERE r.disaster_id = %s
                       AND r.camp_id = %s
                       AND r.is_draft = FALSE
@@ -670,14 +716,11 @@ def run_allocation(
                     ORDER BY r.escalated DESC, r.created_at ASC, r.request_id ASC
                     FOR UPDATE OF ri;
                     """,
-                    (active_disaster_id, cid, iid),
+                    (active_disaster_id, active_disaster_id, cid, iid),
                 )
                 open_req_items = cur.fetchall()
 
-                total_open_here = sum(
-                    max(0, int(req_item["qty_requested"]) - int(req_item["qty_allocated"]))
-                    for req_item in open_req_items
-                )
+                total_open_here = sum(_req_item_net_ri(req_item) for req_item in open_req_items)
                 total_batched_here = sum(
                     max(0, int(batch_row["qty_remaining"]))
                     for batch_row in candidate_batches
@@ -705,7 +748,7 @@ def run_allocation(
                 for req_item in open_req_items:
                     req_id = req_item["request_id"]
                     ri_id = req_item["request_item_id"]
-                    needed_here = int(req_item["qty_requested"]) - int(req_item["qty_allocated"])
+                    needed_here = _req_item_net_ri(req_item)
 
                     assign_here = min(qty_left_to_assign, needed_here)
                     if assign_here > 0:

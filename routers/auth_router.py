@@ -1639,6 +1639,129 @@ async def verify_otp(request: Request):
     )
 
 
+@router.post("/auth/resend-otp")
+async def resend_otp(request: Request):
+    """
+    Rate-limited public OTP resend for pending donor registrations only.
+
+    Note: 429 responses can reveal that a registration is pending (accepted, as
+    /auth/register-donor already reveals taken usernames), and the 5/hour cap
+    also bounds OTP guessing because each new code resets the attempts counter.
+    """
+    payload = await _read_payload(request)
+    username = _parse_required_text(payload, "username", min_len=3)
+
+    generic_body: Dict[str, Any] = {
+        "status": "ok",
+        "message": "If this registration is pending, a new code has been sent.",
+        "expires_in_minutes": config.OTP_EXPIRY_MINUTES,
+    }
+
+    conn = get_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT user_id, username, role, active
+                FROM users
+                WHERE username = %s
+                FOR UPDATE;
+                """,
+                (username,),
+            )
+            user_row = cur.fetchone()
+            if not user_row or user_row["active"] or user_row["role"] != "donor":
+                conn.rollback()
+                return JSONResponse(content=jsonable_encoder(generic_body))
+
+            uid = int(user_row["user_id"])
+            cur.execute(
+                """
+                SELECT target_email
+                FROM otp_tokens
+                WHERE user_id = %s
+                  AND purpose = 'donor_register'
+                ORDER BY created_at DESC, otp_id DESC
+                LIMIT 1;
+                """,
+                (uid,),
+            )
+            latest_token = cur.fetchone()
+            if not latest_token:
+                conn.rollback()
+                return JSONResponse(content=jsonable_encoder(generic_body))
+
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE created_at >= now() - INTERVAL '1 hour') AS count_1h,
+                    EXTRACT(EPOCH FROM (MAX(created_at) + INTERVAL '60 seconds' - now())) AS cooldown_remaining
+                FROM otp_tokens
+                WHERE user_id = %s
+                  AND purpose = 'donor_register';
+                """,
+                (uid,),
+            )
+            rate_row = cur.fetchone() or {}
+            count_1h = int(rate_row.get("count_1h") or 0)
+            if count_1h >= 5:
+                conn.rollback()
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content=jsonable_encoder(
+                        {"detail": "Too many verification code requests. Please wait an hour and try again."}
+                    ),
+                    headers={"Retry-After": "3600"},
+                )
+
+            cooldown_raw = rate_row.get("cooldown_remaining")
+            if cooldown_raw is not None and float(cooldown_raw) > 0:
+                retry_after = max(1, math.ceil(float(cooldown_raw)))
+                conn.rollback()
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content=jsonable_encoder(
+                        {
+                            "detail": f"Please wait {retry_after} seconds before requesting a new code.",
+                            "retry_after_seconds": retry_after,
+                        }
+                    ),
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            cur.execute(
+                """
+                UPDATE otp_tokens
+                SET consumed_at = now()
+                WHERE user_id = %s
+                  AND purpose = 'donor_register'
+                  AND consumed_at IS NULL;
+                """,
+                (uid,),
+            )
+            demo_otp, _delivery = _issue_otp_token(
+                cur,
+                uid,
+                user_row["username"],
+                "donor_register",
+                latest_token.get("target_email"),
+            )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    body = dict(generic_body)
+    if demo_otp is not None:
+        body["otp"] = demo_otp
+    return JSONResponse(content=jsonable_encoder(body))
+
+
 @router.get("/login", response_class=HTMLResponse)
 def login_page(
     request: Request,

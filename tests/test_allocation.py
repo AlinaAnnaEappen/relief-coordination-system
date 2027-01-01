@@ -450,6 +450,211 @@ class TestAllocationEngine(unittest.TestCase):
         self.assertEqual(alloc_insert_params[0][2], 3)
         self.assertNotIn(alloc_insert_params[0][2], (1, 2))
 
+    @staticmethod
+    def _make_stateful_pledge_conn(req_items, donations, hub_stocks, distances_list):
+        """Mock cursor tracking qty_allocated updates and SQL net_ri calculation across hub entries."""
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+        state = {
+            "next_one": None,
+            "next_all": [],
+            "alloc_seq": 1000,
+            "observed_still_needed": {},
+            "apportion_snapshots": [],
+            "alloc_inserts": [],
+        }
+
+        def _active_pledges():
+            linked = {}
+            unlinked = {}
+            for d in donations:
+                if d["status"] == "pledged" and not d.get("expired", False):
+                    ri_id = d.get("request_item_id")
+                    if ri_id is not None:
+                        linked[ri_id] = linked.get(ri_id, 0) + int(d["qty"])
+                    else:
+                        key = (d["camp_id"], d["item_id"])
+                        unlinked[key] = unlinked.get(key, 0) + int(d["qty"])
+            return linked, unlinked
+
+        def _exec(sql, params=()):
+            if "FROM priority_runs" in sql:
+                state["next_one"] = {"disaster_id": 1}
+            elif "UPDATE donations" in sql and "SET status = 'expired'" in sql:
+                for d in donations:
+                    if d["status"] == "pledged" and d.get("expired", False):
+                        d["status"] = "expired"
+            elif "FROM priority_scores" in sql:
+                state["next_all"] = [{"camp_id": 1, "rank": 1, "score": 80.0}]
+            elif "WITH linked_pledges" in sql and "unlinked_pledges" in sql:
+                linked, unlinked = _active_pledges()
+                grouped = {}
+                for ri in req_items:
+                    rem = ri["qty_requested"] - ri["qty_allocated"]
+                    if rem > 0:
+                        net_ri = max(0, rem - linked.get(ri["request_item_id"], 0))
+                        key = (ri["camp_id"], ri["item_id"])
+                        grouped[key] = grouped.get(key, 0) + net_ri
+                rows = []
+                for (cid, iid), net_unmet in grouped.items():
+                    still = max(0, net_unmet - unlinked.get((cid, iid), 0))
+                    state["observed_still_needed"][(cid, iid)] = still
+                    if still > 0:
+                        rows.append({
+                            "camp_id": cid,
+                            "item_id": iid,
+                            "still_needed": still,
+                            "has_emergency": False,
+                            "has_override": False,
+                        })
+                state["next_all"] = rows
+            elif "WITH expired_per_hub_item" in sql:
+                state["next_all"] = [
+                    {"hub_id": hid, "item_id": iid, "qty_usable": info["qty"]}
+                    for (hid, iid), info in hub_stocks.items()
+                    if info["qty"] > 0
+                ]
+            elif "FROM camp_hub_assignments" in sql:
+                state["next_all"] = [{"camp_id": 1, "hub_id": 1}]
+            elif "FROM camp_hub_blocks" in sql:
+                state["next_all"] = []
+            elif "ST_Distance(" in sql:
+                state["next_all"] = list(distances_list)
+            elif "SELECT qty_available" in sql and "FOR UPDATE" in sql:
+                state["next_one"] = {"qty_available": hub_stocks[(params[0], params[1])]["qty"]}
+            elif "INSERT INTO allocation_runs" in sql:
+                state["next_one"] = {"run_id": 88}
+            elif "FROM stock_batches" in sql:
+                state["next_all"] = [
+                    dict(b) for b in hub_stocks[(params[0], params[1])]["batches"] if b["qty_remaining"] > 0
+                ]
+            elif "AS net_ri" in sql and "FOR UPDATE OF ri" in sql:
+                _, _, cid, iid = params
+                linked, _ = _active_pledges()
+                rows = []
+                for ri in req_items:
+                    if ri["camp_id"] == cid and ri["item_id"] == iid and ri["qty_requested"] > ri["qty_allocated"]:
+                        net_ri = max(0, (ri["qty_requested"] - ri["qty_allocated"]) - linked.get(ri["request_item_id"], 0))
+                        rows.append({
+                            "request_id": ri["request_id"],
+                            "request_item_id": ri["request_item_id"],
+                            "qty_requested": ri["qty_requested"],
+                            "qty_allocated": ri["qty_allocated"],
+                            "net_ri": net_ri,
+                        })
+                state["apportion_snapshots"].append((cid, iid, [dict(r) for r in rows]))
+                state["next_all"] = rows
+            elif "UPDATE stock\n" in sql or ("UPDATE stock" in sql and "UPDATE stock_batches" not in sql):
+                qty, hid, iid = params
+                hub_stocks[(hid, iid)]["qty"] -= int(qty)
+            elif "UPDATE request_items" in sql:
+                assign_here, ri_id = params
+                for ri in req_items:
+                    if ri["request_item_id"] == ri_id:
+                        ri["qty_allocated"] += int(assign_here)
+            elif "INSERT INTO allocations" in sql:
+                state["alloc_seq"] += 1
+                state["alloc_inserts"].append({
+                    "allocation_id": state["alloc_seq"],
+                    "camp_id": params[1],
+                    "hub_id": params[2],
+                    "item_id": params[3],
+                    "request_item_id": params[4],
+                    "qty": params[5],
+                })
+                state["next_one"] = {"allocation_id": state["alloc_seq"]}
+            elif "UPDATE stock_batches" in sql:
+                take_b, batch_id = params
+                for info in hub_stocks.values():
+                    for b in info["batches"]:
+                        if b["batch_id"] == batch_id:
+                            b["qty_remaining"] -= int(take_b)
+            elif "FROM request_items" in sql and "WHERE request_id = %s" in sql:
+                req_id = params[0]
+                state["next_all"] = [
+                    {"qty_requested": ri["qty_requested"], "qty_allocated": ri["qty_allocated"], "approval_status": "approved"}
+                    for ri in req_items
+                    if ri["request_id"] == req_id
+                ]
+
+        cur.execute = MagicMock(side_effect=_exec)
+        cur.fetchone = MagicMock(side_effect=lambda: state["next_one"])
+        cur.fetchall = MagicMock(side_effect=lambda: state["next_all"])
+        return conn, cur, state
+
+    def test_run_allocation_linked_pledge_routes_to_unpledged_request_and_updates_net_ri_across_hubs(self):
+        req_items = [
+            {"request_id": 50, "request_item_id": 500, "camp_id": 1, "item_id": 5, "qty_requested": 30, "qty_allocated": 0},
+            {"request_id": 51, "request_item_id": 501, "camp_id": 1, "item_id": 5, "qty_requested": 30, "qty_allocated": 0},
+        ]
+        donations = [
+            {"donation_id": 1, "camp_id": 1, "item_id": 5, "request_item_id": 500, "qty": 30, "status": "pledged", "expired": False},
+        ]
+        hub_stocks = {
+            (1, 5): {"qty": 10, "batches": [{"batch_id": 11, "donation_id": 10, "expiry_date": None, "qty_remaining": 10}]},
+            (2, 5): {"qty": 20, "batches": [{"batch_id": 12, "donation_id": 11, "expiry_date": None, "qty_remaining": 20}]},
+        }
+        distances = [
+            {"camp_id": 1, "hub_id": 1, "metres": 100.0},
+            {"camp_id": 1, "hub_id": 2, "metres": 300.0},
+        ]
+        conn, _, state = self._make_stateful_pledge_conn(req_items, donations, hub_stocks, distances)
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=1)
+        conn.commit.assert_called_once()
+        self.assertEqual(summary["allocations_count"], 2)
+        self.assertEqual(sum(a["qty"] for a in summary["allocations"]), 30)
+        self.assertEqual(req_items[0]["qty_allocated"], 0)
+        self.assertEqual(req_items[1]["qty_allocated"], 30)
+        self.assertTrue(all(ins["request_item_id"] == 501 for ins in state["alloc_inserts"]))
+        # Second hub entry sees updated net_ri on request B (30 -> 20) after Hub 1 assigned 10
+        self.assertEqual(len(state["apportion_snapshots"]), 2)
+        self.assertEqual(state["apportion_snapshots"][0][2][0]["net_ri"], 0)
+        self.assertEqual(state["apportion_snapshots"][0][2][1]["net_ri"], 30)
+        self.assertEqual(state["apportion_snapshots"][1][2][1]["net_ri"], 20)
+
+    def test_run_allocation_unlinked_pledge_reduces_still_needed_and_caps_total_allocated(self):
+        req_items = [
+            {"request_id": 50, "request_item_id": 500, "camp_id": 1, "item_id": 5, "qty_requested": 30, "qty_allocated": 0},
+            {"request_id": 51, "request_item_id": 501, "camp_id": 1, "item_id": 5, "qty_requested": 30, "qty_allocated": 0},
+        ]
+        donations = [
+            {"donation_id": 2, "camp_id": 1, "item_id": 5, "request_item_id": None, "qty": 30, "status": "pledged", "expired": False},
+        ]
+        hub_stocks = {
+            (1, 5): {"qty": 60, "batches": [{"batch_id": 21, "donation_id": 20, "expiry_date": None, "qty_remaining": 60}]},
+        }
+        distances = [{"camp_id": 1, "hub_id": 1, "metres": 100.0}]
+        conn, _, state = self._make_stateful_pledge_conn(req_items, donations, hub_stocks, distances)
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=1)
+        conn.commit.assert_called_once()
+        self.assertEqual(state["observed_still_needed"][(1, 5)], 30)
+        self.assertEqual(summary["allocations"], [{"camp_id": 1, "hub_id": 1, "item_id": 5, "qty": 30}])
+        self.assertEqual(sum(ri["qty_allocated"] for ri in req_items), 30)
+        self.assertEqual(hub_stocks[(1, 5)]["qty"], 30)
+
+    def test_run_allocation_expired_linked_pledge_does_not_reduce_net_ri(self):
+        req_items = [
+            {"request_id": 50, "request_item_id": 500, "camp_id": 1, "item_id": 5, "qty_requested": 30, "qty_allocated": 0},
+        ]
+        donations = [
+            {"donation_id": 3, "camp_id": 1, "item_id": 5, "request_item_id": 500, "qty": 30, "status": "pledged", "expired": True},
+        ]
+        hub_stocks = {
+            (1, 5): {"qty": 30, "batches": [{"batch_id": 31, "donation_id": 30, "expiry_date": None, "qty_remaining": 30}]},
+        }
+        distances = [{"camp_id": 1, "hub_id": 1, "metres": 100.0}]
+        conn, _, state = self._make_stateful_pledge_conn(req_items, donations, hub_stocks, distances)
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=1)
+        conn.commit.assert_called_once()
+        self.assertEqual(donations[0]["status"], "expired")
+        self.assertEqual(state["apportion_snapshots"][0][2][0]["net_ri"], 30)
+        self.assertEqual(summary["allocations"], [{"camp_id": 1, "hub_id": 1, "item_id": 5, "qty": 30}])
+        self.assertEqual(req_items[0]["qty_allocated"], 30)
+
 
 class TestMemberDRouterPermissions(unittest.TestCase):
     """Verifies RBAC and endpoint routing for Member D endpoints."""

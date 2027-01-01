@@ -179,6 +179,87 @@ def _safe_preview_query(cur, sp_name: str, sql: str, params: tuple[Any, ...]) ->
         return []
 
 
+class _DistrictFvaCursor:
+    """Cursor wrapper injecting district JOIN/filter into get_forecast_vs_actual queries."""
+
+    def __init__(self, real_cur: Any, dist_pred: str, dist_params: tuple[Any, ...]) -> None:
+        self._cur = real_cur
+        self._dist_pred = dist_pred
+        self._dist_params = dist_params
+
+    def __enter__(self):
+        self._cur.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._cur.__exit__(exc_type, exc, tb)
+
+    def execute(self, sql: str, params: Any = None):
+        if (
+            "FROM disaster_camps dc" in sql
+            and "WHERE dc.disaster_id = %s" in sql
+            and "AND dc.status = 'open'" in sql
+        ):
+            sql = sql.replace(
+                "WHERE dc.disaster_id = %s",
+                "JOIN camps AS _fva_c ON _fva_c.camp_id = dc.camp_id\n"
+                "                JOIN districts AS d ON d.district_id = _fva_c.district_id\n"
+                "                WHERE dc.disaster_id = %s",
+                1,
+            ).replace(
+                "AND dc.status = 'open'",
+                f"AND dc.status = 'open'\n                {self._dist_pred}",
+                1,
+            )
+            params = tuple(params or ()) + self._dist_params
+        elif (
+            "FROM requests r" in sql
+            and "WHERE r.disaster_id = %s" in sql
+            and "GROUP BY ri.item_id" in sql
+        ):
+            sql = sql.replace(
+                "WHERE r.disaster_id = %s",
+                "JOIN camps AS _fva_c ON _fva_c.camp_id = r.camp_id\n"
+                "                JOIN districts AS d ON d.district_id = _fva_c.district_id\n"
+                "                WHERE r.disaster_id = %s",
+                1,
+            ).replace(
+                "GROUP BY ri.item_id",
+                f"{self._dist_pred}\n                GROUP BY ri.item_id",
+                1,
+            )
+            params = tuple(params or ()) + self._dist_params
+        return self._cur.execute(sql, params)
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def __getattr__(self, name: str):
+        return getattr(self._cur, name)
+
+
+class _DistrictFvaConnProxy:
+    """Connection wrapper applying district scoping to get_forecast_vs_actual."""
+
+    def __init__(self, real_conn: Any, dist_pred: str, dist_params: tuple[Any, ...]) -> None:
+        self._conn = real_conn
+        self._dist_pred = dist_pred
+        self._dist_params = dist_params
+
+    def cursor(self, *args, **kwargs):
+        return _DistrictFvaCursor(
+            self._conn.cursor(*args, **kwargs),
+            self._dist_pred,
+            self._dist_params,
+        )
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+
 @router.get("/dashboard")
 def get_dashboard(
     request: Request,
@@ -1020,7 +1101,12 @@ def get_dashboard(
         }
 
         # 9. Forecast vs Actual summary (uses vectorized prediction + cached model)
-        fva = get_forecast_vs_actual(conn, active_did, target_date=resolved_date)
+        fva_conn = (
+            _DistrictFvaConnProxy(conn, dist_pred, dist_params)
+            if dist_pred
+            else conn
+        )
+        fva = get_forecast_vs_actual(fva_conn, active_did, target_date=resolved_date)
         payload["forecast_vs_actual"] = fva
         payload["model"] = fva.get("model", payload["model"])
 
