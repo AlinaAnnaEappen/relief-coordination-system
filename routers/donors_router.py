@@ -334,14 +334,11 @@ def _validate_target_camp_or_hub(cur, disaster_id: int, dest_type: str, camp_id:
         )
 
 
-def _validate_items_and_perishables(
+def _validate_catalog_and_perishables(
     cur,
-    disaster_id: int,
-    dest_type: str,
-    camp_id: Optional[int],
     line_items: List[Dict[str, Any]],
-) -> None:
-    """Validate active items, perishable SAFE_PERISHABLE_MIN_DAYS expiry, and optional request_item links."""
+) -> Dict[int, Dict[str, Any]]:
+    """Validate active items and perishable SAFE_PERISHABLE_MIN_DAYS expiry."""
     item_ids = [li["item_id"] for li in line_items]
     cur.execute(
         """
@@ -381,6 +378,123 @@ def _validate_items_and_perishables(
                     ),
                 )
 
+    return catalog
+
+
+def _lock_and_validate_camp_pledge(
+    cur,
+    disaster_id: int,
+    camp_id: int,
+    line_items: List[Dict[str, Any]],
+    catalog: Dict[int, Dict[str, Any]],
+) -> None:
+    """
+    Serialize camp pledges with run_allocation via advisory lock, lock open approved
+    request_items in deterministic order, subtract active pledges, and reject
+    over-allocation with 409.
+    """
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('run_allocation'), %s);", (disaster_id,))
+
+    sorted_items = sorted(line_items, key=lambda li: li["item_id"])
+    item_ids = [li["item_id"] for li in sorted_items]
+
+    cur.execute(
+        """
+        SELECT ri.request_item_id, ri.item_id, ri.qty_requested, ri.qty_allocated,
+               r.escalated, r.created_at
+        FROM request_items ri
+        JOIN requests r ON ri.request_id = r.request_id
+        WHERE r.disaster_id = %s
+          AND r.camp_id = %s
+          AND ri.item_id = ANY(%s)
+          AND r.is_draft = FALSE
+          AND r.status IN ('pending', 'partially_allocated')
+          AND ri.approval_status = 'approved'
+          AND (ri.qty_requested - ri.qty_allocated) > 0
+        ORDER BY ri.request_item_id ASC
+        FOR UPDATE OF ri;
+        """,
+        (disaster_id, camp_id, item_ids),
+    )
+    locked_rows = cur.fetchall() or []
+    locked_by_item: Dict[int, List[Dict[str, Any]]] = {}
+    for row in locked_rows:
+        rdict = dict(row)
+        locked_by_item.setdefault(int(rdict["item_id"]), []).append(rdict)
+
+    cur.execute(
+        """
+        SELECT di.item_id, COALESCE(SUM(di.qty), 0) AS pledged_qty
+        FROM donation_items di
+        JOIN donations d ON di.donation_id = d.donation_id
+        WHERE d.disaster_id = %s
+          AND d.destination_type = 'camp'
+          AND d.assigned_camp_id = %s
+          AND d.status IN ('pledged', 'hub_assigned')
+          AND (d.expires_at IS NULL OR d.expires_at > now())
+          AND di.item_id = ANY(%s)
+        GROUP BY di.item_id;
+        """,
+        (disaster_id, camp_id, item_ids),
+    )
+    pledged_by_item = {
+        int(row["item_id"]): int(row["pledged_qty"] or 0)
+        for row in (cur.fetchall() or [])
+    }
+
+    for li in sorted_items:
+        item_id = li["item_id"]
+        item_locked = locked_by_item.get(item_id, [])
+        ri_id = li["request_item_id"]
+
+        if ri_id is not None:
+            locked_ids = {int(r["request_item_id"]) for r in item_locked}
+            if int(ri_id) not in locked_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Request item #{ri_id} is not an open approved request for item #{item_id} at camp #{camp_id}.",
+                )
+        elif item_locked:
+            best = min(
+                item_locked,
+                key=lambda r: (
+                    0 if r.get("escalated") else 1,
+                    r.get("created_at") or "",
+                    int(r["request_item_id"]),
+                ),
+            )
+            li["request_item_id"] = int(best["request_item_id"])
+
+        if item_locked:
+            total_unallocated = sum(
+                max(0, int(r["qty_requested"]) - int(r["qty_allocated"]))
+                for r in item_locked
+            )
+            active_pledged = pledged_by_item.get(item_id, 0)
+            remaining = max(0, total_unallocated - active_pledged)
+            if int(li["qty"]) > remaining:
+                item_name = catalog[item_id]["name"]
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Pledge for '{item_name}' ({li['qty']}) exceeds remaining camp need ({remaining}).",
+                )
+
+
+def _validate_items_and_perishables(
+    cur,
+    disaster_id: int,
+    dest_type: str,
+    camp_id: Optional[int],
+    line_items: List[Dict[str, Any]],
+) -> None:
+    """Validate active items, perishable SAFE_PERISHABLE_MIN_DAYS expiry, and optional request_item links."""
+    catalog = _validate_catalog_and_perishables(cur, line_items)
+
+    if dest_type == "camp" and camp_id is not None:
+        _lock_and_validate_camp_pledge(cur, disaster_id, camp_id, line_items, catalog)
+        return
+
+    for li in line_items:
         ri_id = li["request_item_id"]
         if ri_id is not None:
             cur.execute(
@@ -405,38 +519,11 @@ def _validate_items_and_perishables(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Request item #{ri_id} does not match item #{li['item_id']}.",
                 )
-            if dest_type == "camp" and int(ri_row["camp_id"]) != int(camp_id or 0):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Request item #{ri_id} does not belong to camp #{camp_id}.",
-                )
             if ri_row["is_draft"] or ri_row["status"] not in ("pending", "partially_allocated"):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Request item #{ri_id} is no longer open for pledges.",
                 )
-        elif dest_type == "camp" and camp_id is not None:
-            # Link to oldest open approved request item on this camp when available
-            cur.execute(
-                """
-                SELECT ri.request_item_id
-                FROM request_items ri
-                JOIN requests r ON ri.request_id = r.request_id
-                WHERE r.disaster_id = %s
-                  AND r.camp_id = %s
-                  AND ri.item_id = %s
-                  AND r.is_draft = FALSE
-                  AND r.status IN ('pending', 'partially_allocated')
-                  AND ri.approval_status = 'approved'
-                  AND (ri.qty_requested - ri.qty_allocated) > 0
-                ORDER BY r.escalated DESC, r.created_at ASC, ri.request_item_id ASC
-                LIMIT 1;
-                """,
-                (disaster_id, camp_id, li["item_id"]),
-            )
-            matched = cur.fetchone()
-            if matched:
-                li["request_item_id"] = int(matched["request_item_id"])
 
 
 def _attach_donation_items(cur, donations: List[Dict[str, Any]]) -> None:
