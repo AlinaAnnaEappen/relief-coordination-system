@@ -16,6 +16,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
+from typing import Optional
 from decimal import Decimal
 from fastapi import HTTPException
 
@@ -3330,12 +3331,58 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
             real_conn.close()
 
 
+def _is_disposable_test_db_name(db_name: Optional[str]) -> bool:
+    """Allow only disposable test databases ending with '_test_db' or starting with 'relief_conc_test_'."""
+    cleaned = (db_name or "").strip()
+    return bool(cleaned) and (cleaned.endswith("_test_db") or cleaned.startswith("relief_conc_test_"))
+
+
+def _require_disposable_test_db_url(test_url: str) -> str:
+    """Validate TEST_DATABASE_URL points to a disposable test database before opening any connection."""
+    target_db = urlparse((test_url or "").strip()).path.lstrip("/")
+    if not _is_disposable_test_db_name(target_db):
+        raise AssertionError(
+            f"Refusing to run concurrency test against '{target_db}'; "
+            "database name must end with '_test_db' or start with 'relief_conc_test_'."
+        )
+    return target_db
+
+
+class TestConcurrencyDatabaseGuard(unittest.TestCase):
+    """Ensure scratch concurrency tests refuse non-disposable databases without opening connections."""
+
+    def test_refuses_non_disposable_databases_without_connecting(self):
+        self.assertTrue(_is_disposable_test_db_name("relief_test_db"))
+        self.assertTrue(_is_disposable_test_db_name("relief_conc_test_01"))
+
+        runner = TestDirectCampDonationConcurrencyScratchDB(
+            "test_concurrent_confirm_direct_donation_and_run_allocation_on_scratch_db"
+        )
+        runner2 = TestDirectCampDonationConcurrencyScratchDB(
+            "test_concurrent_two_different_donations_race_one_succeeds_one_409_on_scratch_db"
+        )
+        for bad_db in ("relief_db", "relief_phase2", "relief_demo"):
+            bad_url = f"postgresql://user:pass@localhost:5432/{bad_db}"
+            with self.subTest(bad_db=bad_db):
+                with self.assertRaises(AssertionError):
+                    _require_disposable_test_db_url(bad_url)
+                with (
+                    patch.dict(os.environ, {"TEST_DATABASE_URL": bad_url}),
+                    patch("psycopg2.connect") as mock_connect,
+                ):
+                    with self.assertRaises(AssertionError):
+                        runner.test_concurrent_confirm_direct_donation_and_run_allocation_on_scratch_db()
+                    with self.assertRaises(AssertionError):
+                        runner2.test_concurrent_two_different_donations_race_one_succeeds_one_409_on_scratch_db()
+                    mock_connect.assert_not_called()
+
+
 @unittest.skipUnless(
     bool(os.getenv("TEST_DATABASE_URL", "").strip()),
     "Scratch TEST_DATABASE_URL not set; skipping multi-connection concurrency test",
 )
 class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
-    """Two-connection PostgreSQL concurrency test against a dedicated scratch TEST_DATABASE_URL (never relief_db)."""
+    """Two-connection PostgreSQL concurrency test against a dedicated disposable TEST_DATABASE_URL."""
 
     def setUp(self):
         self.orig_bypass = config.DEV_BYPASS_LOGIN
@@ -3346,7 +3393,7 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
 
     def test_concurrent_confirm_direct_donation_and_run_allocation_on_scratch_db(self):
         """
-        Verify using two real committed connections on TEST_DATABASE_URL (refusing relief_db):
+        Verify using two real committed connections on TEST_DATABASE_URL (disposable DB only):
         1. confirm_direct_camp_donation (6 units) and run_allocation (10 hub units available) race safely
            on open need 10 -> total qty_allocated == 10 (never over-allocated, no deadlock).
         2. Two concurrent confirm_direct_camp_donation calls racing on the same pledged donation (4 units
@@ -3358,9 +3405,7 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
         from engines.allocation_engine import run_allocation
 
         test_url = os.environ["TEST_DATABASE_URL"].strip()
-        target_db = urlparse(test_url).path.lstrip("/")
-        if not target_db or target_db == "relief_db":
-            self.fail(f"Refusing to run concurrency test against '{target_db}'; must use a scratch database.")
+        _require_disposable_test_db_url(test_url)
 
         tag = f"CONC_DON_{uuid.uuid4().hex[:8]}"
         setup_conn = psycopg2.connect(test_url)
@@ -3379,7 +3424,11 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
             with setup_conn.cursor() as cur:
                 cur.execute("SELECT current_database();")
                 connected_db = cur.fetchone()[0]
-                self.assertNotEqual(connected_db, "relief_db")
+                if not _is_disposable_test_db_name(connected_db):
+                    self.fail(
+                        f"Refusing to run concurrency test against connected database '{connected_db}'; "
+                        "name must end with '_test_db' or start with 'relief_conc_test_'."
+                    )
 
                 cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
                 dist_row = cur.fetchone()
@@ -3652,7 +3701,7 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
 
     def test_concurrent_two_different_donations_race_one_succeeds_one_409_on_scratch_db(self):
         """
-        Verify using two real committed connections on TEST_DATABASE_URL (refusing relief_db):
+        Verify using two real committed connections on TEST_DATABASE_URL (disposable DB only):
         Two concurrent confirm_direct_camp_donation calls for two different donations (15 each) against
         need 20 serialize cleanly -> one succeeds (200), one rejects (409), final qty_allocated == 15.
         """
@@ -3660,9 +3709,7 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
         import uuid
 
         test_url = os.environ["TEST_DATABASE_URL"].strip()
-        target_db = urlparse(test_url).path.lstrip("/")
-        if not target_db or target_db == "relief_db":
-            self.fail(f"Refusing to run concurrency test against '{target_db}'; must use a scratch database.")
+        _require_disposable_test_db_url(test_url)
 
         tag = f"CONC_2DON_{uuid.uuid4().hex[:8]}"
         setup_conn = psycopg2.connect(test_url)
@@ -3678,7 +3725,12 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
         try:
             with setup_conn.cursor() as cur:
                 cur.execute("SELECT current_database();")
-                self.assertNotEqual(cur.fetchone()[0], "relief_db")
+                connected_db = cur.fetchone()[0]
+                if not _is_disposable_test_db_name(connected_db):
+                    self.fail(
+                        f"Refusing to run concurrency test against connected database '{connected_db}'; "
+                        "name must end with '_test_db' or start with 'relief_conc_test_'."
+                    )
 
                 cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
                 dist_row = cur.fetchone()
