@@ -71,7 +71,10 @@ DEFAULT_QRF_PARAMS: Dict[str, Any] = {
 
 _DEFAULT_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _BLENDED_MODEL_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_EVAL_METRICS_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_EVAL_METRICS_ERRORS: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _IN_FLIGHT_BLENDED_TRAINS: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_IN_FLIGHT_EVAL_METRICS: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 _MODEL_CACHE_VERSION: int = 0
 _MODEL_TRAIN_LOCK = threading.RLock()
 _RETRAIN_ROWS_TLS = threading.local()
@@ -860,6 +863,8 @@ def invalidate_model_cache() -> int:
         _MODEL_CACHE_VERSION += 1
         _DEFAULT_MODEL_CACHE.clear()
         _BLENDED_MODEL_CACHE.clear()
+        _EVAL_METRICS_CACHE.clear()
+        _EVAL_METRICS_ERRORS.clear()
         return _MODEL_CACHE_VERSION
 
 
@@ -1612,6 +1617,8 @@ def get_blended_model(
                     _MODEL_CACHE_VERSION += 1
                     _DEFAULT_MODEL_CACHE.clear()
                     _BLENDED_MODEL_CACHE.clear()
+                    _EVAL_METRICS_CACHE.clear()
+                    _EVAL_METRICS_ERRORS.clear()
                     bundle["model_version"] = _MODEL_CACHE_VERSION
                     store_key = (_MODEL_CACHE_VERSION, disaster_id, seed, n_days, n_camps)
                     _BLENDED_MODEL_CACHE[store_key] = bundle
@@ -1963,6 +1970,7 @@ def get_forecast_vs_actual(
     *,
     model_bundle: Optional[Dict[str, Any]] = None,
     max_camps: Optional[int] = None,
+    wait_for_model: bool = True,
 ) -> Dict[str, Any]:
     """
     Compare total forecasted demand across open disaster camps against actual
@@ -2151,10 +2159,16 @@ def get_forecast_vs_actual(
 
         bundle = model_bundle
         if bundle is None and qrf_usable() and forecast_items and camp_rows:
-            try:
-                bundle = get_blended_model(conn=conn, disaster_id=did)
-            except Exception:
-                bundle = None
+            if not wait_for_model:
+                with _MODEL_TRAIN_LOCK:
+                    bundle = _BLENDED_MODEL_CACHE.get((_MODEL_CACHE_VERSION, did, 42, 14, 50))
+                if bundle is None:
+                    warmup_model_async(disaster_id=did)
+            else:
+                try:
+                    bundle = get_blended_model(conn=conn, disaster_id=did)
+                except Exception:
+                    bundle = None
 
         if bundle is not None:
             model_meta = {
@@ -2402,6 +2416,324 @@ def interval_coverage(
 # ---------------------------------------------------------------------------
 
 
+def _build_forecast_metrics_dict(
+    *,
+    disaster_id: Optional[int],
+    qrf_usable_flag: bool,
+    model_version: int,
+    synthetic_rows: int,
+    real_pilot_rows: int,
+    eval_res: Optional[Dict[str, Any]] = None,
+    real_data_error: Optional[str] = None,
+    unavailable_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Assemble JSON-safe (no NaN/Inf) forecast evaluation metrics with explicit data disclosure."""
+    did = int(disaster_id) if disaster_id is not None else 0
+    n_synth = max(0, int(synthetic_rows))
+    n_real = max(0, int(real_pilot_rows))
+
+    qrf_mae = _finite_float_or_none(eval_res.get("qrf_mae")) if eval_res else None
+    baseline_mae = _finite_float_or_none(eval_res.get("baseline_mae")) if eval_res else None
+    coverage_80 = _finite_float_or_none(eval_res.get("interval_coverage_80")) if eval_res else None
+    metrics_ready = (
+        eval_res is not None
+        and qrf_mae is not None
+        and baseline_mae is not None
+        and coverage_80 is not None
+    )
+
+    if not metrics_ready:
+        evaluated_on = "unavailable"
+        if unavailable_reason:
+            disclosure = unavailable_reason
+            data_label = "Forecast metrics unavailable"
+        elif disaster_id is None:
+            data_label = "No active disaster — forecast metrics unavailable"
+            disclosure = "No active disaster selected; QRF MAE, baseline MAE, and 80% coverage are null."
+        elif not qrf_usable_flag:
+            data_label = "QRF unavailable (Sphere baseline mode)"
+            disclosure = (
+                "QRF dependencies are unavailable (Sphere baseline fallback active); "
+                "MAE and 80% coverage metrics are null."
+            )
+        else:
+            data_label = "Forecast evaluation unavailable"
+            disclosure = "Holdout evaluation did not produce finite metrics; MAE and 80% coverage are null."
+        is_synthetic = n_real == 0 or n_synth > 0
+        split_strategy = None
+        train_rows_cnt = None
+        holdout_rows_cnt = None
+    elif n_real == 0:
+        evaluated_on = "synthetic_only"
+        is_synthetic = True
+        data_label = "Synthetic holdout only (not real accuracy)"
+        disclosure = (
+            f"Measured on camp-wise holdout of {n_synth} synthetic rows only (0 real pilot rows). "
+            "Synthetic benchmark only — not real-world field accuracy."
+        )
+        split_strategy = str(eval_res.get("split_strategy") or "camp_wise_holdout")
+        train_rows_cnt = int(eval_res["train_rows"]) if eval_res.get("train_rows") is not None else None
+        holdout_rows_cnt = int(eval_res["holdout_rows"]) if eval_res.get("holdout_rows") is not None else None
+    else:
+        evaluated_on = "blended_synthetic_and_pilot"
+        is_synthetic = bool(eval_res.get("is_synthetic", n_synth > 0))
+        data_label = f"Blended holdout ({n_synth} synthetic + {n_real} real pilot rows)"
+        disclosure = (
+            f"Measured on camp-wise holdout combining {n_synth} synthetic rows and {n_real} real pilot rows "
+            "(camp_daily_updates + requests demand proxy)."
+        )
+        split_strategy = str(eval_res.get("split_strategy") or "camp_wise_holdout")
+        train_rows_cnt = int(eval_res["train_rows"]) if eval_res.get("train_rows") is not None else None
+        holdout_rows_cnt = int(eval_res["holdout_rows"]) if eval_res.get("holdout_rows") is not None else None
+
+    return {
+        "disaster_id": did,
+        "qrf_usable": bool(qrf_usable_flag),
+        "model_version": int(model_version),
+        "synthetic_rows": n_synth,
+        "real_pilot_rows": n_real,
+        "qrf_mae": qrf_mae,
+        "baseline_mae": baseline_mae,
+        "interval_coverage_80": coverage_80,
+        "is_synthetic": bool(is_synthetic),
+        "evaluated_on": evaluated_on,
+        "data_label": data_label,
+        "disclosure": disclosure,
+        "split_strategy": split_strategy,
+        "train_rows": train_rows_cnt,
+        "holdout_rows": holdout_rows_cnt,
+        "real_data_error": real_data_error,
+    }
+
+
+def empty_forecast_metrics(
+    disaster_id: Optional[int] = None,
+    *,
+    qrf_usable_flag: Optional[bool] = None,
+    synthetic_rows: int = 0,
+    real_pilot_rows: int = 0,
+    real_data_error: Optional[str] = None,
+    unavailable_reason: Optional[str] = None,
+    calculating: bool = False,
+) -> Dict[str, Any]:
+    """Return a clean empty/null or calculating forecast metrics object with zero NaN/Inf values."""
+    with _MODEL_TRAIN_LOCK:
+        cur_ver = _MODEL_CACHE_VERSION
+    usable = qrf_usable() if qrf_usable_flag is None else bool(qrf_usable_flag)
+    res = _build_forecast_metrics_dict(
+        disaster_id=disaster_id,
+        qrf_usable_flag=usable,
+        model_version=cur_ver,
+        synthetic_rows=synthetic_rows,
+        real_pilot_rows=real_pilot_rows,
+        eval_res=None,
+        real_data_error=real_data_error,
+        unavailable_reason=unavailable_reason,
+    )
+    if calculating:
+        res["evaluated_on"] = "calculating"
+        res["data_label"] = "Calculating forecast metrics..."
+        res["disclosure"] = (
+            "Holdout evaluation is calculating in the background; QRF MAE, baseline MAE, "
+            "and 80% coverage are temporarily unavailable (null) and will appear on a later request."
+        )
+    return res
+
+
+def _run_background_eval_worker(
+    did: int,
+    start_version: int,
+    count_sig: int,
+    seed: int,
+    n_days: int,
+    n_camps: int,
+    base_key: Tuple[Any, ...],
+    my_worker: Dict[str, Any],
+) -> None:
+    """Background daemon worker opening its own DB connection to compute forecast metrics."""
+    bg_conn = None
+    try:
+        try:
+            from database import get_conn as _db_get_conn
+
+            bg_conn = _db_get_conn()
+        except Exception as conn_exc:
+            bg_conn = None
+            raise RuntimeError(f"Failed to acquire DB connection: {conn_exc}") from conn_exc
+
+        data = load_training_data(
+            conn=bg_conn,
+            disaster_id=did,
+            seed=seed,
+            n_days=n_days,
+            n_camps=n_camps,
+        )
+        eval_rows = _offset_real_camp_ids_for_eval(data["rows"])
+        eval_res = evaluate_models(rows=eval_rows, seed=seed)
+        bg_count_sig = _get_real_data_count_signature(bg_conn, did)
+
+        with _MODEL_TRAIN_LOCK:
+            cur_version = _MODEL_CACHE_VERSION
+            if cur_version == start_version:
+                metrics_obj = _build_forecast_metrics_dict(
+                    disaster_id=did,
+                    qrf_usable_flag=True,
+                    model_version=cur_version,
+                    synthetic_rows=data["n_synthetic"],
+                    real_pilot_rows=data["n_real"],
+                    eval_res=eval_res,
+                    real_data_error=data.get("real_data_error"),
+                )
+                cache_key = (cur_version, did, seed, n_days, n_camps)
+                _EVAL_METRICS_CACHE[cache_key] = {
+                    "count_signature": bg_count_sig,
+                    "metrics": dict(metrics_obj),
+                }
+                _EVAL_METRICS_ERRORS.pop(cache_key, None)
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"[:240]
+        _logger.warning(
+            "Background forecast evaluation failed for disaster=%s: %s",
+            did,
+            err_msg,
+        )
+        with _MODEL_TRAIN_LOCK:
+            if _MODEL_CACHE_VERSION == start_version:
+                err_key = (start_version, did, seed, n_days, n_camps)
+                _EVAL_METRICS_ERRORS[err_key] = {
+                    "count_signature": count_sig,
+                    "error": err_msg,
+                }
+    finally:
+        if bg_conn is not None:
+            try:
+                bg_conn.close()
+            except Exception:
+                pass
+        with _MODEL_TRAIN_LOCK:
+            if _IN_FLIGHT_EVAL_METRICS.get(base_key) is my_worker:
+                _IN_FLIGHT_EVAL_METRICS.pop(base_key, None)
+        my_worker["event"].set()
+
+
+def wait_for_forecast_metrics(
+    disaster_id: Optional[int] = None,
+    *,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+    timeout: float = 15.0,
+) -> bool:
+    """Wait for any in-flight background evaluation worker (helper for tests/diagnostics)."""
+    workers: List[Dict[str, Any]] = []
+    with _MODEL_TRAIN_LOCK:
+        if disaster_id is None:
+            workers = list(_IN_FLIGHT_EVAL_METRICS.values())
+        else:
+            w = _IN_FLIGHT_EVAL_METRICS.get((int(disaster_id), seed, n_days, n_camps))
+            if w is not None:
+                workers.append(w)
+    if not workers:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    for w in workers:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not w["event"].wait(timeout=remaining):
+            return False
+    return True
+
+
+def get_forecast_metrics(
+    conn: Any = None,
+    disaster_id: Optional[int] = None,
+    *,
+    seed: int = 42,
+    n_days: int = 14,
+    n_camps: int = 50,
+) -> Dict[str, Any]:
+    """
+    Non-blocking lookup for per-disaster QRF vs baseline evaluation metrics.
+
+    Never trains or evaluates synchronously on ``/dashboard``:
+    - Cache hit -> returns cached metrics immediately.
+    - Cache miss -> starts at most one background daemon thread per disaster
+      (opening its own DB connection via ``database.get_conn()``) and immediately
+      returns unavailable (null) metrics with a ``"calculating"`` label.
+    - Background failure -> records error without hanging and returns unavailable (null)
+      metrics cleanly (never NaN or Inf).
+    """
+    if disaster_id is None:
+        return empty_forecast_metrics(disaster_id=None)
+
+    did = int(disaster_id)
+    usable = qrf_usable()
+    count_sig = _get_real_data_count_signature(conn, did)
+
+    if not usable:
+        data = load_training_data(
+            conn=conn,
+            disaster_id=did,
+            seed=seed,
+            n_days=n_days,
+            n_camps=n_camps,
+        )
+        return empty_forecast_metrics(
+            disaster_id=did,
+            qrf_usable_flag=False,
+            synthetic_rows=data["n_synthetic"],
+            real_pilot_rows=data["n_real"],
+            real_data_error=data.get("real_data_error"),
+        )
+
+    base_key = (did, seed, n_days, n_camps)
+    start_worker = False
+    my_worker: Optional[Dict[str, Any]] = None
+    start_version = 0
+
+    with _MODEL_TRAIN_LOCK:
+        start_version = _MODEL_CACHE_VERSION
+        cache_key = (start_version, did, seed, n_days, n_camps)
+        cached = _EVAL_METRICS_CACHE.get(cache_key)
+        if cached is not None and cached.get("count_signature") == count_sig:
+            return dict(cached["metrics"])
+
+        prior_err = _EVAL_METRICS_ERRORS.get(cache_key)
+        if (
+            prior_err is not None
+            and prior_err.get("count_signature") == count_sig
+            and base_key not in _IN_FLIGHT_EVAL_METRICS
+        ):
+            err_msg = str(prior_err["error"])
+            return empty_forecast_metrics(
+                disaster_id=did,
+                qrf_usable_flag=True,
+                real_data_error=err_msg,
+                unavailable_reason=f"Forecast evaluation failed: {err_msg}"[:240],
+                calculating=False,
+            )
+
+        if base_key not in _IN_FLIGHT_EVAL_METRICS:
+            my_worker = {"event": threading.Event(), "thread": None}
+            thread = threading.Thread(
+                target=_run_background_eval_worker,
+                args=(did, start_version, count_sig, seed, n_days, n_camps, base_key, my_worker),
+                name=f"qrf-eval-d{did}",
+                daemon=True,
+            )
+            my_worker["thread"] = thread
+            _IN_FLIGHT_EVAL_METRICS[base_key] = my_worker
+            start_worker = True
+
+    if start_worker and my_worker is not None:
+        my_worker["thread"].start()
+
+    return empty_forecast_metrics(
+        disaster_id=did,
+        qrf_usable_flag=True,
+        calculating=True,
+    )
+
+
 def retrain_forecast_model(
     conn: Any = None,
     disaster_id: Optional[int] = None,
@@ -2464,15 +2796,40 @@ def retrain_forecast_model(
 
     eval_rows = _offset_real_camp_ids_for_eval(raw_rows)
     eval_res = evaluate_models(rows=eval_rows, seed=seed)
+    model_ver = int(bundle.get("model_version", _MODEL_CACHE_VERSION))
+    n_synth = int(bundle.get("n_synthetic", 0))
+    n_real = int(bundle.get("n_real", 0))
+    real_err = bundle.get("real_data_error")
+
+    if disaster_id is not None:
+        did = int(disaster_id)
+        count_sig = bundle.get("count_signature")
+        if count_sig is None:
+            count_sig = _get_real_data_count_signature(conn, did)
+        cached_metrics_obj = _build_forecast_metrics_dict(
+            disaster_id=did,
+            qrf_usable_flag=True,
+            model_version=model_ver,
+            synthetic_rows=n_synth,
+            real_pilot_rows=n_real,
+            eval_res=eval_res,
+            real_data_error=real_err,
+        )
+        with _MODEL_TRAIN_LOCK:
+            if _MODEL_CACHE_VERSION == model_ver:
+                _EVAL_METRICS_CACHE[(model_ver, did, seed, n_days, n_camps)] = {
+                    "count_signature": int(count_sig),
+                    "metrics": cached_metrics_obj,
+                }
 
     return {
         "status": "retrained",
         "disaster_id": int(disaster_id) if disaster_id is not None else 0,
-        "model_version": int(bundle.get("model_version", _MODEL_CACHE_VERSION)),
+        "model_version": model_ver,
         "qrf_usable": True,
         "training_rows": {
-            "synthetic": int(bundle.get("n_synthetic", 0)),
-            "real": int(bundle.get("n_real", 0)),
+            "synthetic": n_synth,
+            "real": n_real,
         },
         "metrics": {
             "qrf_mae": _finite_float_or_none(eval_res.get("qrf_mae")),
@@ -2480,5 +2837,5 @@ def retrain_forecast_model(
             "interval_coverage_80": _finite_float_or_none(eval_res.get("interval_coverage_80")),
             "is_synthetic": bool(eval_res.get("is_synthetic", True)),
         },
-        "real_data_error": bundle.get("real_data_error"),
+        "real_data_error": real_err,
     }

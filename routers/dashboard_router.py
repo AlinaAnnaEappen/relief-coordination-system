@@ -27,6 +27,8 @@ from database import get_conn
 from deps import get_active_disaster_id, require_role
 from engines.forecast_engine import (
     COLD_START_MIN_UPDATES,
+    empty_forecast_metrics,
+    get_forecast_metrics,
     get_forecast_vs_actual,
     retrain_forecast_model,
 )
@@ -123,6 +125,7 @@ def _empty_dashboard_payload(
             "features": [],
         },
         "model": dict(empty_model),
+        "forecast_metrics": empty_forecast_metrics(disaster_id=None),
         "district": district,
         "districts": list(districts or []),
         "include_standby": bool(include_standby),
@@ -1106,9 +1109,15 @@ def get_dashboard(
             if dist_pred
             else conn
         )
-        fva = get_forecast_vs_actual(fva_conn, active_did, target_date=resolved_date)
+        fva = get_forecast_vs_actual(
+            fva_conn,
+            active_did,
+            target_date=resolved_date,
+            wait_for_model=False,
+        )
         payload["forecast_vs_actual"] = fva
         payload["model"] = fva.get("model", payload["model"])
+        payload["forecast_metrics"] = get_forecast_metrics(conn, active_did)
 
     finally:
         conn.close()
