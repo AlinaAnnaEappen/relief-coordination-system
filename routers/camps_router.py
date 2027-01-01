@@ -1060,6 +1060,35 @@ async def close_camp_for_disaster(
                 )
                 cur.fetchone()
 
+            batch_rows_by_alloc: dict[int, list[dict]] = {}
+            planned_alloc_ids = [int(a["allocation_id"]) for a in planned_allocs]
+            if planned_alloc_ids:
+                cur.execute(
+                    """
+                    SELECT allocation_id, batch_id, qty
+                    FROM allocation_batches
+                    WHERE allocation_id = ANY(%s)
+                    ORDER BY batch_id ASC, allocation_id ASC;
+                    """,
+                    (planned_alloc_ids,),
+                )
+                batch_rows = cur.fetchall() or []
+                batch_ids = sorted({int(b["batch_id"]) for b in batch_rows})
+                if batch_ids:
+                    cur.execute(
+                        """
+                        SELECT batch_id
+                        FROM stock_batches
+                        WHERE batch_id = ANY(%s)
+                        ORDER BY batch_id ASC
+                        FOR UPDATE;
+                        """,
+                        (batch_ids,),
+                    )
+                    cur.fetchall()
+                for b in batch_rows:
+                    batch_rows_by_alloc.setdefault(int(b["allocation_id"]), []).append(b)
+
             refunded_request_item_ids: list[int] = []
             for alloc in planned_allocs:
                 cur.execute(
@@ -1097,6 +1126,13 @@ async def close_camp_for_disaster(
                             """,
                             (alloc["hub_id"], alloc["item_id"], refund_qty, alloc["allocation_id"], user_id),
                         )
+                        for batch_row in batch_rows_by_alloc.get(int(alloc["allocation_id"]), ()):
+                            batch_qty = int(batch_row["qty"])
+                            if batch_qty > 0:
+                                cur.execute(
+                                    "UPDATE stock_batches SET qty_remaining = qty_remaining + %s WHERE batch_id = %s;",
+                                    (batch_qty, int(batch_row["batch_id"])),
+                                )
                 if alloc.get("request_item_id"):
                     refunded_request_item_ids.append(int(alloc["request_item_id"]))
                     cur.execute(
