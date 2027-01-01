@@ -1276,7 +1276,8 @@ async def confirm_direct_camp_donation(
             # Lock (2): all open approved non-draft request_items for this camp & items ordered by request_item_id ASC
             cur.execute(
                 """
-                SELECT ri.request_item_id, ri.request_id, ri.item_id, ri.qty_requested, ri.qty_allocated
+                SELECT ri.request_item_id, ri.request_id, ri.item_id, ri.qty_requested, ri.qty_allocated,
+                       r.escalated, r.created_at AS request_created_at
                 FROM requests r
                 JOIN request_items ri ON r.request_id = ri.request_id
                 WHERE r.disaster_id = %s
@@ -1292,7 +1293,7 @@ async def confirm_direct_camp_donation(
             )
             open_req_items = cur.fetchall() or []
 
-            # Lock (3): target donation + active camp pledges ordered by donation_id ASC
+            # Lock (3): target donation row FOR UPDATE
             cur.execute(
                 """
                 SELECT d.donation_id, d.disaster_id, d.destination_type, d.assigned_camp_id, d.status,
@@ -1300,16 +1301,9 @@ async def confirm_direct_camp_donation(
                        (d.expires_at IS NOT NULL AND d.expires_at <= now()) AS is_expired
                 FROM donations d
                 WHERE d.donation_id = %s
-                   OR (
-                        d.disaster_id = %s
-                    AND d.destination_type = 'camp'
-                    AND d.assigned_camp_id = %s
-                    AND d.status = 'pledged'
-                   )
-                ORDER BY d.donation_id ASC
                 FOR UPDATE OF d;
                 """,
-                (donation_id, disaster_id, camp_id),
+                (donation_id,),
             )
             locked_donations = cur.fetchall() or []
             locked_don = next((d for d in locked_donations if int(d["donation_id"]) == donation_id), None)
@@ -1353,37 +1347,6 @@ async def confirm_direct_camp_donation(
                     detail=f"Donation #{donation_id} has expired.",
                 )
 
-            # Active other pledges (exclude current donation_id so it never blocks itself)
-            active_other_pledge_ids = [
-                int(d["donation_id"])
-                for d in locked_donations
-                if int(d["donation_id"]) != donation_id
-                and d["status"] == "pledged"
-                and not d.get("is_expired")
-            ]
-
-            linked_pledged_by_ri: dict[int, int] = {}
-            unlinked_pledged_by_item: dict[int, int] = {}
-            if active_other_pledge_ids:
-                cur.execute(
-                    """
-                    SELECT di.item_id, di.request_item_id, SUM(di.qty) AS pledged_qty
-                    FROM donation_items di
-                    WHERE di.donation_id = ANY(%s)
-                      AND di.item_id = ANY(%s)
-                    GROUP BY di.item_id, di.request_item_id;
-                    """,
-                    (active_other_pledge_ids, item_ids),
-                )
-                for row in cur.fetchall() or []:
-                    p_qty = int(row["pledged_qty"] or 0)
-                    if row.get("request_item_id") is not None:
-                        rid = int(row["request_item_id"])
-                        linked_pledged_by_ri[rid] = linked_pledged_by_ri.get(rid, 0) + p_qty
-                    else:
-                        iid = int(row["item_id"])
-                        unlinked_pledged_by_item[iid] = unlinked_pledged_by_item.get(iid, 0) + p_qty
-
             open_ri_by_id: dict[int, dict] = {}
             open_ris_by_item: dict[int, list[dict]] = {}
             net_ri: dict[int, int] = {}
@@ -1392,13 +1355,24 @@ async def confirm_direct_camp_donation(
                 iid = int(ri["item_id"])
                 open_ri_by_id[rid] = ri
                 open_ris_by_item.setdefault(iid, []).append(ri)
-                raw_unmet = int(ri["qty_requested"]) - int(ri["qty_allocated"])
-                net_ri[rid] = max(0, raw_unmet - linked_pledged_by_ri.get(rid, 0))
+                net_ri[rid] = max(0, int(ri["qty_requested"]) - int(ri["qty_allocated"]))
+
+            for ris in open_ris_by_item.values():
+                ris.sort(
+                    key=lambda row: (
+                        not bool(row.get("escalated")),
+                        1 if row.get("request_created_at") is None else 0,
+                        row.get("request_created_at") if row.get("request_created_at") is not None else 0,
+                        int(row["request_id"]),
+                        int(row["request_item_id"]),
+                    )
+                )
 
             camp_item_remaining: dict[int, int] = {}
             for iid in item_ids:
-                sum_net_ri = sum(net_ri[int(ri["request_item_id"])] for ri in open_ris_by_item.get(iid, ()))
-                camp_item_remaining[iid] = max(0, sum_net_ri - unlinked_pledged_by_item.get(iid, 0))
+                camp_item_remaining[iid] = sum(
+                    net_ri[int(ri["request_item_id"])] for ri in open_ris_by_item.get(iid, ())
+                )
 
             ri_alloc_delta: dict[int, int] = {}
             affected_reqs = set()
