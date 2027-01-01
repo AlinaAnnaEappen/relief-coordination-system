@@ -927,10 +927,47 @@ async def create_unlisted_item_request(
     )
 
 
+def _parse_optional_camp_id(raw_camp_id: Any) -> Optional[int]:
+    """Parse optional camp_id query string; blank treats as None, non-integer returns 422."""
+    if raw_camp_id is None:
+        return None
+    if isinstance(raw_camp_id, bool):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[
+                {
+                    "type": "int_parsing",
+                    "loc": ["query", "camp_id"],
+                    "msg": "Input should be a valid integer, unable to parse string as an integer",
+                    "input": raw_camp_id,
+                }
+            ],
+        )
+    if isinstance(raw_camp_id, int):
+        return raw_camp_id
+    cleaned = str(raw_camp_id).strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[
+                {
+                    "type": "int_parsing",
+                    "loc": ["query", "camp_id"],
+                    "msg": "Input should be a valid integer, unable to parse string as an integer",
+                    "input": raw_camp_id,
+                }
+            ],
+        )
+
+
 @router.get("/requests", response_class=HTMLResponse)
 async def list_requests(
     request: Request,
-    camp_id: Optional[int] = Query(None),
+    camp_id: Optional[str] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
     district: Optional[str] = Query(None),
     page: int = Query(1),
@@ -940,15 +977,16 @@ async def list_requests(
 ):
     role = user.get("role")
     user_camp_id = user.get("camp_id")
+    parsed_camp_id = _parse_optional_camp_id(camp_id)
 
     if role == "camp_officer":
         if user_camp_id is None:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: Camp officer has no assigned camp.")
-        if camp_id is not None and int(camp_id) != int(user_camp_id):
+        if parsed_camp_id is not None and int(parsed_camp_id) != int(user_camp_id):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden: You can only view requests for your own camp.")
         effective_camp_id = int(user_camp_id)
     else:
-        effective_camp_id = camp_id
+        effective_camp_id = parsed_camp_id
 
     page = max(1, page)
     per_page = max(1, min(MAX_PAGE_SIZE, per_page))

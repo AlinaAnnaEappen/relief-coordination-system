@@ -1074,6 +1074,32 @@ class TestCampsPaginationAndFilters(unittest.TestCase):
         self.assertIn("LIMIT %s OFFSET %s", page_sql)
         self.assertEqual(page_params[-2:], (10, 10))
 
+    @patch("routers.camps_router.get_conn")
+    def test_camps_negative_page_and_non_positive_per_page_clamped(self, mock_get_conn):
+        """GET /camps clamps negative page and per_page <= 0 on both JSON and HTML without 500 or 422."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+        client.cookies.set("session_user", self.admin_cookie)
+
+        for query in ("page=-3&per_page=0", "page=-1&per_page=-10"):
+            with self.subTest(query=query):
+                mock_cur.fetchone.side_effect = [{"total_count": 12}]
+                mock_cur.fetchall.side_effect = [[self._sample_row(1)]]
+                r_json = client.get(f"/camps?format=json&status=all&{query}")
+                self.assertEqual(r_json.status_code, 200)
+                body = r_json.json()
+                self.assertEqual(body["page"], 1)
+                self.assertEqual(body["per_page"], 1)
+                page_sql, page_params = mock_cur.execute.call_args_list[-1][0]
+                self.assertIn("LIMIT %s OFFSET %s", page_sql)
+                self.assertEqual(page_params[-2:], (1, 0))
+
+                mock_cur.fetchone.side_effect = [{"total_count": 12}]
+                mock_cur.fetchall.side_effect = [[self._sample_row(1)]]
+                r_html = client.get(f"/camps?status=all&{query}")
+                self.assertEqual(r_html.status_code, 200)
+
 
 def _live_db_available() -> bool:
     try:
@@ -2380,6 +2406,236 @@ class TestCrossDisasterAndOfficerIsolationPostgres(unittest.TestCase):
             with real_conn.cursor() as cur:
                 cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (don_camp2_id,))
                 self.assertEqual(cur.fetchone()[0], "pledged")
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_camp_daily_updates_separate_rows_across_dates_and_disasters_postgres(self):
+        """camp_daily_updates keeps distinct rows per (disaster_id, camp_id, update_date); updating one preserves others."""
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for camp_daily_updates history test")
+                district_id = int(dist_row[0])
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"History Disaster 1 {uuid.uuid4().hex[:8]}",),
+                )
+                d1_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'cyclone', 'closed') RETURNING disaster_id;",
+                    (f"History Disaster 2 {uuid.uuid4().hex[:8]}",),
+                )
+                d2_id = int(cur.fetchone()[0])
+
+                admin_username = f"cdu_adm_{uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'CDU Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (admin_username, district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Daily History Camp', %s, 9.5200, 76.3600, 300) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp_id = int(cur.fetchone()[0])
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": admin_username, "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("routers.auth_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                # 1. Open camp in Disaster 1, seed yesterday's snapshot, and post today's update
+                self.assertEqual(
+                    client.post(f"/camps/{camp_id}/open", headers={"Accept": "application/json"}).status_code,
+                    200,
+                )
+                with real_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO camp_daily_updates (disaster_id, camp_id, update_date, occupancy, damage_level, access_difficulty, updated_by)
+                        VALUES (%s, %s, CURRENT_DATE - 1, 45, 2, 2, %s);
+                        """,
+                        (d1_id, camp_id, admin_uid),
+                    )
+                test_conn.commit()
+
+                r_d1_today = client.post(
+                    f"/camps/{camp_id}/update",
+                    json={"occupancy": 90, "children_count": 10, "damage_level": 3, "access_difficulty": 2},
+                )
+                self.assertEqual(r_d1_today.status_code, 200, msg=r_d1_today.text)
+
+                # 2. Close Disaster 1, activate Disaster 2, open camp in Disaster 2, seed yesterday, post today twice
+                self.assertEqual(client.post(f"/admin/disasters/{d1_id}/close").status_code, 200)
+                self.assertEqual(client.post(f"/admin/disasters/{d2_id}/activate").status_code, 200)
+                self.assertEqual(
+                    client.post(f"/camps/{camp_id}/open", headers={"Accept": "application/json"}).status_code,
+                    200,
+                )
+                with real_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO camp_daily_updates (disaster_id, camp_id, update_date, occupancy, damage_level, access_difficulty, updated_by)
+                        VALUES (%s, %s, CURRENT_DATE - 1, 15, 1, 1, %s);
+                        """,
+                        (d2_id, camp_id, admin_uid),
+                    )
+                test_conn.commit()
+
+                r_d2_first = client.post(
+                    f"/camps/{camp_id}/update",
+                    json={"occupancy": 60, "damage_level": 4, "access_difficulty": 3},
+                )
+                self.assertEqual(r_d2_first.status_code, 200, msg=r_d2_first.text)
+                r_d2_second = client.post(
+                    f"/camps/{camp_id}/update",
+                    json={"occupancy": 75, "damage_level": 5, "access_difficulty": 4},
+                )
+                self.assertEqual(r_d2_second.status_code, 200, msg=r_d2_second.text)
+
+            with real_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT disaster_id, (CURRENT_DATE - update_date) AS days_ago, occupancy, damage_level
+                    FROM camp_daily_updates
+                    WHERE camp_id = %s
+                    ORDER BY disaster_id ASC, update_date ASC;
+                    """,
+                    (camp_id,),
+                )
+                rows = cur.fetchall()
+            self.assertEqual(
+                rows,
+                [
+                    (d1_id, 1, 45, 2),
+                    (d1_id, 0, 90, 3),
+                    (d2_id, 1, 15, 1),
+                    (d2_id, 0, 75, 5),
+                ],
+            )
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_reopen_previously_closed_camp_in_new_disaster_postgres(self):
+        """Open a camp in Disaster 1, close the camp itself, activate Disaster 2, and open it again cleanly."""
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for closed-camp reopen test")
+                district_id = int(dist_row[0])
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Reopen Disaster 1 {uuid.uuid4().hex[:8]}",),
+                )
+                d1_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'landslide', 'closed') RETURNING disaster_id;",
+                    (f"Reopen Disaster 2 {uuid.uuid4().hex[:8]}",),
+                )
+                d2_id = int(cur.fetchone()[0])
+
+                admin_username = f"reopen_adm_{uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Reopen Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (admin_username, district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Previously Closed Camp', %s, 9.5300, 76.3700, 250) RETURNING camp_id;",
+                    (district_id,),
+                )
+                camp_id = int(cur.fetchone()[0])
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            admin_cookie = serializer.dumps(
+                make_session_payload({"user_id": admin_uid, "username": admin_username, "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", admin_cookie)
+
+            checklist = {"water_available": True, "toilets_functional": True}
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("routers.auth_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                # 1. Open and configure camp in Disaster 1
+                self.assertEqual(
+                    client.post(f"/camps/{camp_id}/open", headers={"Accept": "application/json"}).status_code,
+                    200,
+                )
+                r_setup = client.post(
+                    f"/camps/{camp_id}/setup",
+                    json={
+                        "occupancy": 110,
+                        "opening_checklist": checklist,
+                        "q1": 1, "q2": 1, "q3": 2, "q4": 1,
+                        "q5": 1, "q6": 1, "q7": 1, "q8": 1,
+                    },
+                )
+                self.assertEqual(r_setup.status_code, 200, msg=r_setup.text)
+
+                # 2. Explicitly close the camp itself in Disaster 1
+                r_close_camp = client.post(f"/camps/{camp_id}/close", headers={"Accept": "application/json"})
+                self.assertEqual(r_close_camp.status_code, 200, msg=r_close_camp.text)
+                self.assertEqual(r_close_camp.json()["status"], "closed")
+
+                # 3. Close Disaster 1, activate Disaster 2, and open the previously closed camp in Disaster 2
+                self.assertEqual(client.post(f"/admin/disasters/{d1_id}/close").status_code, 200)
+                self.assertEqual(client.post(f"/admin/disasters/{d2_id}/activate").status_code, 200)
+                r_open_d2 = client.post(f"/camps/{camp_id}/open", headers={"Accept": "application/json"})
+                self.assertEqual(r_open_d2.status_code, 200, msg=r_open_d2.text)
+                self.assertEqual(r_open_d2.json()["status"], "open")
+                self.assertEqual(r_open_d2.json()["disaster_id"], d2_id)
+
+                r_camp_d2 = client.get(f"/camps/{camp_id}?format=json")
+                self.assertEqual(r_camp_d2.status_code, 200)
+                d2_payload = r_camp_d2.json()
+                self.assertEqual(d2_payload["status"], "active")
+                self.assertEqual(int(d2_payload["occupancy"]), 0)
+                self.assertFalse(d2_payload["damage_assessment_json"])
+                self.assertFalse(d2_payload["opening_checklist_json"])
+
+            with real_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, occupancy, opening_checklist_json, damage_assessment_json FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                    (d2_id, camp_id),
+                )
+                self.assertEqual(cur.fetchone(), ("open", 0, None, None))
+
+                cur.execute(
+                    "SELECT status, occupancy, opening_checklist_json FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                    (d1_id, camp_id),
+                )
+                d1_status, d1_occ, d1_chk = cur.fetchone()
+                self.assertEqual(d1_status, "closed")
+                self.assertEqual(int(d1_occ), 110)
+                self.assertEqual(d1_chk, checklist)
         finally:
             real_conn.rollback()
             real_conn.close()

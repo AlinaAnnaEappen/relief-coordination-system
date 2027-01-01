@@ -1124,6 +1124,66 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
         self.assertEqual(r_off.status_code, 200)
         self.assertEqual(r_off.json()["camp_id"], 1)
 
+    @patch("routers.requests_router.get_conn")
+    def test_requests_blank_camp_id_and_page_zero_and_non_positive_per_page_clamping(self, mock_get_conn):
+        """Blank camp_id means no camp filter (while bad ints 422), and page=0 / per_page<=0 clamp cleanly."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+
+        # Admin: blank/whitespace camp_id works on both HTML filter submit and JSON without r.camp_id filter
+        client.cookies.set("session_user", self.admin_cookie)
+        for query in ("status=all&district=&camp_id=", "status=all&district=Ernakulam&camp_id=%20%20"):
+            with self.subTest(admin_blank_query=query):
+                mock_cur.fetchone.side_effect = [{"total_count": 2}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_html = client.get(f"/requests?{query}")
+                self.assertEqual(r_html.status_code, 200)
+                count_sql = mock_cur.execute.call_args_list[-2][0][0]
+                self.assertNotIn("r.camp_id = %s", count_sql)
+
+                mock_cur.fetchone.side_effect = [{"total_count": 2}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_json = client.get(f"/requests?format=json&{query}")
+                self.assertEqual(r_json.status_code, 200)
+                self.assertIsNone(r_json.json()["camp_id"])
+
+        # Officer: blank camp_id stays scoped to own camp (200), other camp still 403
+        client.cookies.set("session_user", self.officer_cookie)
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[{"request_id": 15, "camp_id": 1}]]
+        r_off_blank = client.get("/requests?format=json&camp_id=")
+        self.assertEqual(r_off_blank.status_code, 200)
+        self.assertEqual(r_off_blank.json()["camp_id"], 1)
+        off_sql, off_params = mock_cur.execute.call_args_list[-2][0]
+        self.assertIn("r.camp_id = %s", off_sql)
+        self.assertEqual(off_params, (1, 1))
+        self.assertEqual(client.get("/requests?camp_id=2&format=json").status_code, 403)
+
+        # Non-numeric camp_id still 422s for both admin and officer
+        for ck in (self.admin_cookie, self.officer_cookie):
+            client.cookies.set("session_user", ck)
+            self.assertEqual(client.get("/requests?camp_id=abc").status_code, 422)
+
+        # page=0 and per_page<=0 clamp cleanly on both JSON and HTML without 500
+        client.cookies.set("session_user", self.admin_cookie)
+        for query in ("page=0&per_page=0", "page=0&per_page=-5"):
+            with self.subTest(clamp_query=query):
+                mock_cur.fetchone.side_effect = [{"total_count": 4}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_j = client.get(f"/requests?format=json&{query}")
+                self.assertEqual(r_j.status_code, 200)
+                self.assertEqual(r_j.json()["page"], 1)
+                self.assertEqual(r_j.json()["per_page"], 1)
+                page_sql, page_params = mock_cur.execute.call_args_list[-1][0]
+                self.assertIn("LIMIT %s OFFSET %s", page_sql)
+                self.assertEqual(page_params[-2:], (1, 0))
+
+                mock_cur.fetchone.side_effect = [{"total_count": 4}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_h = client.get(f"/requests?{query}")
+                self.assertEqual(r_h.status_code, 200)
+
     @patch("routers.requests_router.forecast_camp_item")
     @patch("routers.requests_router.get_conn")
     def test_whitespace_anomaly_reason_without_ack_still_prompts_422(self, mock_get_conn, mock_forecast):
