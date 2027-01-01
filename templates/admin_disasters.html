@@ -261,8 +261,8 @@
           <tbody class="divide-y divide-slate-200">
             {% for a in camp_hub_assignments %}
               <tr>
-                <td class="px-4 py-3 font-medium text-slate-900">#{{ a.camp_id }} {{ a.camp_name }}</td>
-                <td class="px-4 py-3 text-slate-700">Hub #{{ a.hub_id }} — {{ a.hub_name }}</td>
+                <td class="px-4 py-3 font-medium text-slate-900 break-words">#{{ a.camp_id }} {{ a.camp_name }}</td>
+                <td class="px-4 py-3 text-slate-700 break-words">Hub #{{ a.hub_id }} — {{ a.hub_name }}</td>
                 <td class="px-4 py-3 text-xs text-slate-600">{{ a.assigned_from.strftime('%Y-%m-%d %H:%M') if a.assigned_from else '—' }}</td>
                 <td class="px-4 py-3">
                   {% if a.assigned_to is none %}
@@ -327,8 +327,8 @@
           <tbody class="divide-y divide-slate-200">
             {% for a in officer_assignments %}
               <tr>
-                <td class="px-4 py-3 font-medium text-slate-900">{{ a.full_name }} <span class="text-xs text-slate-500">(@{{ a.username }})</span></td>
-                <td class="px-4 py-3 text-slate-700">#{{ a.camp_id }} {{ a.camp_name }}</td>
+                <td class="px-4 py-3 font-medium text-slate-900 break-words">{{ a.full_name }} <span class="text-xs text-slate-500">(@{{ a.username }})</span></td>
+                <td class="px-4 py-3 text-slate-700 break-words">#{{ a.camp_id }} {{ a.camp_name }}</td>
                 <td class="px-4 py-3 text-xs text-slate-600">{{ a.assigned_from.strftime('%Y-%m-%d %H:%M') if a.assigned_from else '—' }}</td>
                 <td class="px-4 py-3">
                   {% if a.assigned_to is none %}
@@ -393,8 +393,8 @@
           <tbody class="divide-y divide-slate-200">
             {% for a in hub_coordinator_assignments %}
               <tr>
-                <td class="px-4 py-3 font-medium text-slate-900">{{ a.full_name }} <span class="text-xs text-slate-500">(@{{ a.username }})</span></td>
-                <td class="px-4 py-3 text-slate-700">Hub #{{ a.hub_id }} — {{ a.hub_name }}</td>
+                <td class="px-4 py-3 font-medium text-slate-900 break-words">{{ a.full_name }} <span class="text-xs text-slate-500">(@{{ a.username }})</span></td>
+                <td class="px-4 py-3 text-slate-700 break-words">Hub #{{ a.hub_id }} — {{ a.hub_name }}</td>
                 <td class="px-4 py-3 text-xs text-slate-600">{{ a.assigned_from.strftime('%Y-%m-%d %H:%M') if a.assigned_from else '—' }}</td>
                 <td class="px-4 py-3">
                   {% if a.assigned_to is none %}

@@ -55,7 +55,7 @@
                placeholder="123456"
                class="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 text-base tracking-widest font-mono focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-sky-500">
         <div id="invite-otp-expiry-box"
-             class="mt-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700 flex items-center justify-between gap-2"
+             class="mt-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2"
              role="status"
              aria-live="polite">
           <span id="invite-otp-expiry-label">Expires in about {{ otp_expiry_minutes | default(15) }} minutes</span>

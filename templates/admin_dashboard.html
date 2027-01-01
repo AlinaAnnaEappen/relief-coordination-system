@@ -746,7 +746,7 @@
                     <td class="px-4 py-2">
                       <span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">{{ row.get('status') or '—' }}</span>
                     </td>
-                    <td class="px-4 py-2 text-xs text-slate-700">{{ row.get('anomaly_reason') or 'No reason provided' }}</td>
+                    <td class="px-4 py-2 text-xs text-slate-700 break-words">{{ row.get('anomaly_reason') or 'No reason provided' }}</td>
                   </tr>
                 {% endfor %}
               </tbody>
@@ -831,7 +831,7 @@
                     </td>
                     <td class="px-4 py-2 font-medium text-slate-900">{{ row.get('item_name') or '—' }}</td>
                     <td class="px-4 py-2 text-right text-slate-800">{{ row.get('qty', 0) or 0 }} {{ row.get('unit') or '' }}</td>
-                    <td class="px-4 py-2 text-xs text-slate-700">{{ row.get('reason') or '—' }}</td>
+                    <td class="px-4 py-2 text-xs text-slate-700 break-words">{{ row.get('reason') or '—' }}</td>
                   </tr>
                 {% endfor %}
               </tbody>

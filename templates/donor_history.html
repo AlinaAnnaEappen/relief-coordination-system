@@ -60,7 +60,7 @@
                   <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800">Hub</span>
                 {% endif %}
               </div>
-              <div class="text-sm font-semibold text-slate-800 mt-1">
+              <div class="text-sm font-semibold text-slate-800 mt-1 break-words">
                 {{ d.camp_name if d.destination_type == 'camp' else d.hub_name }}
               </div>
             </div>
@@ -77,7 +77,7 @@
           <ul class="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs text-slate-700">
             {% for it in d['items'] %}
               <li class="flex flex-wrap items-center justify-between gap-1">
-                <span><strong>{{ it.qty }}</strong> {{ it.unit }} &times; {{ it.item_name }}</span>
+                <span class="break-words"><strong>{{ it.qty }}</strong> {{ it.unit }} &times; {{ it.item_name }}</span>
                 {% if it.expiry_date %}
                   <span class="text-amber-800 font-medium">Exp: {{ it.expiry_date }}</span>
                 {% endif %}

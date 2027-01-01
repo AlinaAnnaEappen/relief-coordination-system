@@ -127,8 +127,8 @@
             </div>
 
             <div class="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-semibold text-slate-900">{{ r.item_name }} ({{ r.item_code }})</span>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold text-slate-900 break-words">{{ r.item_name }} ({{ r.item_code }})</span>
                 {% if r.perishable in ('Yes', 'Semi') %}
                   <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-semibold">Perishable: {{ r.perishable }}</span>
                 {% endif %}
