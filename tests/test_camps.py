@@ -12,8 +12,10 @@ Validates:
 
 import sys
 import os
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 from decimal import Decimal
 from fastapi import HTTPException
 
@@ -348,18 +350,21 @@ class TestCampUpdates(unittest.TestCase):
 
     @patch("routers.camps_router.get_conn")
     def test_officer_confirms_direct_camp_donation(self, mock_get_conn):
-        """Camp officer confirms receipt of pledged direct-to-camp donation atomically."""
+        """Camp officer confirms receipt of pledged direct-to-camp donation atomically with lock order & no LEAST clamp."""
         mock_conn = MagicMock()
         mock_cur = MagicMock()
         mock_get_conn.return_value = mock_conn
         mock_conn.cursor.return_value.__enter__.return_value = mock_cur
         mock_cur.fetchone.side_effect = [
-            {"donation_id": 5, "disaster_id": 1, "destination_type": "camp", "assigned_camp_id": 1, "status": "pledged", "expires_at": None},
+            {"donation_id": 5, "disaster_id": 1, "destination_type": "camp", "assigned_camp_id": 1, "status": "pledged"},
+            {"status": "open"},
             {"request_id": 12},
         ]
         mock_cur.fetchall.side_effect = [
             [{"item_id": 2, "request_item_id": 10, "qty": 15}],
-            [{"qty_requested": 15, "qty_allocated": 15}],
+            [{"request_item_id": 10, "request_id": 12, "item_id": 2, "qty_requested": 15, "qty_allocated": 0}],
+            [{"donation_id": 5, "disaster_id": 1, "destination_type": "camp", "assigned_camp_id": 1, "status": "pledged", "expires_at": None, "is_expired": False}],
+            [{"qty_requested": 15, "qty_allocated": 15, "approval_status": "approved"}],
         ]
         officer_user = {"role": "camp_officer", "user_id": 2, "camp_id": 1, "disaster_id": 1}
         dummy_req = MagicMock()
@@ -367,6 +372,19 @@ class TestCampUpdates(unittest.TestCase):
         res = asyncio.run(confirm_direct_camp_donation(camp_id=1, donation_id=5, request=dummy_req, user=officer_user))
         self.assertEqual(res.status_code, 200)
         self.assertTrue(mock_conn.commit.called)
+
+        queries = [c[0][0] for c in mock_cur.execute.call_args_list]
+        adv_idx = next(i for i, q in enumerate(queries) if "pg_advisory_xact_lock" in q)
+        ri_lock_idx = next(i for i, q in enumerate(queries) if "FOR UPDATE OF ri" in q)
+        don_lock_idx = next(i for i, q in enumerate(queries) if "FOR UPDATE OF d" in q)
+        self.assertLess(adv_idx, ri_lock_idx)
+        self.assertLess(ri_lock_idx, don_lock_idx)
+
+        ri_updates = [q for q in queries if "UPDATE request_items" in q]
+        self.assertEqual(len(ri_updates), 1)
+        self.assertNotIn("LEAST", ri_updates[0].upper())
+        self.assertIn("qty_allocated = qty_allocated + %s", ri_updates[0])
+        self.assertTrue(any("UPDATE donations SET status = 'received'" in q for q in queries))
 
 
 class TestCampAllocations(unittest.TestCase):
@@ -2489,6 +2507,745 @@ class TestCampQrScanRoute(unittest.TestCase):
             client.cookies.set("session_user", self.cookies[1])
             r_new = client.get("/camps/new", headers={"Accept": "text/html"})
             self.assertEqual(r_new.status_code, 200)
+
+
+@unittest.skipUnless(_live_db_available(), "PostgreSQL Phase 2 tables not available")
+class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
+    """Rollback-isolated PostgreSQL tests for direct camp donation validation, pledge subtraction, and locking."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def _seed_donation_fixture(
+        self,
+        real_conn,
+        *,
+        req_lines: list[tuple[int, int]],
+        pledges: list[tuple[str, Optional[str], list[tuple[Optional[int], int]]]],
+        camp_status: str = "open",
+    ) -> dict:
+        """
+        Create isolated active disaster, open/closed camp, officer + donor, request + request_items,
+        and pledged donations inside an uncommitted rollback transaction.
+
+        ``req_lines``: list of ``(qty_requested, qty_allocated)`` for the same item_id.
+        ``pledges``: list of ``(status, expires_sql_or_none, [(req_line_index_or_none, qty), ...])``.
+        """
+        import uuid
+
+        with real_conn.cursor() as cur:
+            cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+            dist_row = cur.fetchone()
+            if not dist_row:
+                self.skipTest("No districts seeded for direct camp donation tests")
+            district_id = int(dist_row[0])
+
+            cur.execute(
+                "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(item_type, 'Consumable') <> 'Service' ORDER BY item_id LIMIT 1;"
+            )
+            item_row = cur.fetchone()
+            if not item_row:
+                self.skipTest("No active items seeded for direct camp donation tests")
+            item_id = int(item_row[0])
+
+            cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+            cur.execute(
+                "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                (f"Don Lock Disaster {uuid.uuid4().hex[:8]}",),
+            )
+            disaster_id = int(cur.fetchone()[0])
+
+            off_name = f"don_off_{uuid.uuid4().hex[:8]}"
+            don_name = f"don_usr_{uuid.uuid4().hex[:8]}"
+            cur.execute(
+                "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Don Officer', 'camp_officer', %s, TRUE) RETURNING user_id;",
+                (off_name, district_id),
+            )
+            off_uid = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Don Donor', 'donor', %s, TRUE) RETURNING user_id;",
+                (don_name, district_id),
+            )
+            donor_uid = int(cur.fetchone()[0])
+
+            cur.execute(
+                "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES ('Don Lock Camp', %s, 9.5000, 76.3400, 200) RETURNING camp_id;",
+                (district_id,),
+            )
+            camp_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, %s, 100);",
+                (disaster_id, camp_id, camp_status),
+            )
+            if camp_status == "open":
+                cur.execute(
+                    "INSERT INTO camp_officer_assignments (disaster_id, user_id, camp_id) VALUES (%s, %s, %s);",
+                    (disaster_id, off_uid, camp_id),
+                )
+
+            req_ids: list[int] = []
+            ri_ids: list[int] = []
+            for q_req, q_alloc in req_lines:
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, camp_id, off_uid),
+                )
+                req_id = int(cur.fetchone()[0])
+                req_ids.append(req_id)
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, %s, %s, 'approved') RETURNING request_item_id;",
+                    (req_id, item_id, q_req, q_alloc),
+                )
+                ri_ids.append(int(cur.fetchone()[0]))
+
+            donation_ids: list[int] = []
+            for p_status, expires_sql, lines in pledges:
+                exp_expr = expires_sql if expires_sql is not None else "NULL"
+                cur.execute(
+                    f"""
+                    INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id, expires_at)
+                    VALUES (%s, %s, 'camp', %s, %s, NULL, {exp_expr})
+                    RETURNING donation_id;
+                    """,
+                    (disaster_id, donor_uid, p_status, camp_id),
+                )
+                did = int(cur.fetchone()[0])
+                donation_ids.append(did)
+                for line_idx, line_qty in lines:
+                    linked_ri = ri_ids[line_idx] if line_idx is not None else None
+                    cur.execute(
+                        "INSERT INTO donation_items (donation_id, item_id, request_item_id, qty) VALUES (%s, %s, %s, %s);",
+                        (did, item_id, linked_ri, line_qty),
+                    )
+
+        return {
+            "disaster_id": disaster_id,
+            "camp_id": camp_id,
+            "item_id": item_id,
+            "off_uid": off_uid,
+            "off_name": off_name,
+            "req_ids": req_ids,
+            "ri_ids": ri_ids,
+            "donation_ids": donation_ids,
+        }
+
+    def _receive_client(self, real_conn, fixture: dict, role_override: str = "camp_officer") -> TestClient:
+        test_conn = _CampBlockSavepointConn(real_conn)
+        cookie = serializer.dumps(
+            make_session_payload({"user_id": fixture["off_uid"], "username": fixture["off_name"], "role": role_override})
+        )
+        client = TestClient(app)
+        client.cookies.set("session_user", cookie)
+        return test_conn, client
+
+    def test_expired_pledge_rejected_400_and_rolled_back_postgres(self):
+        """Expired direct camp pledge (expires_at <= now()) returns 400 and rolls back."""
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(20, 0)],
+                pledges=[("pledged", "now() - interval '1 hour'", [(0, 10)])],
+            )
+            test_conn, client = self._receive_client(real_conn, fx)
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                resp = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                )
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn("expired", resp.json()["detail"].lower())
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                self.assertEqual(cur.fetchone()[0], "pledged")
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_self_exclusion_allows_full_linked_and_unlinked_pledge_postgres(self):
+        """Receiving the sole active linked or unlinked pledge matching 100% of need succeeds without blocking itself."""
+        for label, req_lines, pledge_lines in (
+            ("linked_full", [(20, 0)], [(0, 20)]),
+            ("unlinked_full_across_two_ris", [(12, 0), (8, 0)], [(None, 20)]),
+        ):
+            with self.subTest(case=label):
+                real_conn = database.get_conn()
+                try:
+                    fx = self._seed_donation_fixture(
+                        real_conn,
+                        req_lines=req_lines,
+                        pledges=[("pledged", "now() + interval '12 hours'", pledge_lines)],
+                    )
+                    test_conn, client = self._receive_client(real_conn, fx)
+                    with (
+                        patch("routers.camps_router.get_conn", return_value=test_conn),
+                        patch("deps.get_conn", return_value=test_conn),
+                    ):
+                        resp = client.post(
+                            f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                            headers={"Accept": "application/json"},
+                        )
+                    self.assertEqual(resp.status_code, 200, msg=resp.text)
+                    self.assertEqual(resp.json()["status"], "received")
+                    with real_conn.cursor() as cur:
+                        cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                        self.assertEqual(cur.fetchone()[0], "received")
+                        cur.execute("SELECT status FROM requests WHERE request_id = ANY(%s);", (fx["req_ids"],))
+                        self.assertEqual([r[0] for r in cur.fetchall()], ["fulfilled"] * len(fx["req_ids"]))
+                        cur.execute(
+                            "SELECT qty_allocated FROM request_items WHERE request_item_id = ANY(%s) ORDER BY request_item_id ASC;",
+                            (fx["ri_ids"],),
+                        )
+                        allocs = [int(r[0]) for r in cur.fetchall()]
+                        self.assertEqual(allocs, [q for q, _ in req_lines])
+                finally:
+                    real_conn.rollback()
+                    real_conn.close()
+
+    def test_linked_pledge_over_remaining_need_returns_409_no_least_clamp_postgres(self):
+        """Over-need linked pledge returns 409 (instead of LEAST clamping) and leaves qty_allocated/status unchanged."""
+        for label, init_alloc, extra_pledges, expected_alloc in (
+            ("already_allocated", 15, [], 15),
+            ("blocked_by_other_linked_pledge", 0, [("pledged", "now() + interval '6 hours'", [(0, 12)])], 0),
+        ):
+            with self.subTest(case=label):
+                real_conn = database.get_conn()
+                try:
+                    fx = self._seed_donation_fixture(
+                        real_conn,
+                        req_lines=[(20, init_alloc)],
+                        pledges=[("pledged", "now() + interval '6 hours'", [(0, 10)])] + extra_pledges,
+                    )
+                    test_conn, client = self._receive_client(real_conn, fx)
+                    with (
+                        patch("routers.camps_router.get_conn", return_value=test_conn),
+                        patch("deps.get_conn", return_value=test_conn),
+                    ):
+                        resp = client.post(
+                            f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                            headers={"Accept": "application/json"},
+                        )
+                    self.assertEqual(resp.status_code, 409, msg=resp.text)
+                    with real_conn.cursor() as cur:
+                        cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                        self.assertEqual(cur.fetchone()[0], "pledged")
+                        cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                        self.assertEqual(int(cur.fetchone()[0]), expected_alloc)
+                finally:
+                    real_conn.rollback()
+                    real_conn.close()
+
+    def test_unlinked_pledge_subtraction_blocks_excess_and_accepts_fit_postgres(self):
+        """Active unlinked pledge reduces camp-item need: 10 > remaining 8 returns 409, while 8 returns 200."""
+        for target_lines, expected_status in (
+            ([(0, 10)], 409),
+            ([(None, 10)], 409),
+            ([(None, 8)], 200),
+        ):
+            with self.subTest(target_lines=target_lines, expected=expected_status):
+                real_conn = database.get_conn()
+                try:
+                    fx = self._seed_donation_fixture(
+                        real_conn,
+                        req_lines=[(20, 0)],
+                        pledges=[
+                            ("pledged", "now() + interval '6 hours'", target_lines),
+                            ("pledged", "now() + interval '6 hours'", [(None, 12)]),
+                        ],
+                    )
+                    test_conn, client = self._receive_client(real_conn, fx)
+                    with (
+                        patch("routers.camps_router.get_conn", return_value=test_conn),
+                        patch("deps.get_conn", return_value=test_conn),
+                    ):
+                        resp = client.post(
+                            f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                            headers={"Accept": "application/json"},
+                        )
+                    self.assertEqual(resp.status_code, expected_status, msg=resp.text)
+                    with real_conn.cursor() as cur:
+                        cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                        qty_after = int(cur.fetchone()[0])
+                        self.assertEqual(qty_after, 8 if expected_status == 200 else 0)
+                finally:
+                    real_conn.rollback()
+                    real_conn.close()
+
+    def test_two_lines_same_item_in_one_donation_cannot_exceed_need_returns_409_postgres(self):
+        """A single donation with two donation_items lines for the same item exceeding need (6+6 > 10) returns 409 and rolls back."""
+        for label, two_lines in (
+            ("two_linked_lines", [(0, 6), (0, 6)]),
+            ("two_unlinked_lines", [(None, 6), (None, 6)]),
+            ("mixed_linked_and_unlinked", [(0, 6), (None, 6)]),
+        ):
+            with self.subTest(case=label):
+                real_conn = database.get_conn()
+                try:
+                    fx = self._seed_donation_fixture(
+                        real_conn,
+                        req_lines=[(10, 0)],
+                        pledges=[("pledged", "now() + interval '6 hours'", two_lines)],
+                    )
+                    test_conn, client = self._receive_client(real_conn, fx)
+                    with (
+                        patch("routers.camps_router.get_conn", return_value=test_conn),
+                        patch("deps.get_conn", return_value=test_conn),
+                    ):
+                        resp = client.post(
+                            f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                            headers={"Accept": "application/json"},
+                        )
+                    self.assertEqual(resp.status_code, 409, msg=resp.text)
+                    with real_conn.cursor() as cur:
+                        cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                        self.assertEqual(cur.fetchone()[0], "pledged")
+                        cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                        self.assertEqual(int(cur.fetchone()[0]), 0)
+                finally:
+                    real_conn.rollback()
+                    real_conn.close()
+
+    def test_receiving_after_camp_closed_is_rejected_400_even_with_concurrent_close_postgres(self):
+        """Receiving against a closed camp (including camp closed between pre-read and post-lock check) rejects 400 cleanly."""
+        # Case 1: camp already closed in disaster_camps while donation still 'pledged'
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(15, 0)],
+                pledges=[("pledged", "now() + interval '6 hours'", [(0, 10)])],
+                camp_status="closed",
+            )
+            with real_conn.cursor() as cur:
+                # Simulate admin override or officer check passing into DB check
+                cur.execute("UPDATE users SET role = 'admin' WHERE user_id = %s;", (fx["off_uid"],))
+            test_conn = _CampBlockSavepointConn(real_conn)
+            adm_cookie = serializer.dumps(
+                make_session_payload({"user_id": fx["off_uid"], "username": fx["off_name"], "role": "admin"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", adm_cookie)
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                resp = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                )
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn("not open", resp.json()["detail"].lower())
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+        # Case 2: camp closes between unlocked pre-read and post-lock re-check
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(15, 0)],
+                pledges=[("pledged", "now() + interval '6 hours'", [(0, 10)])],
+                camp_status="open",
+            )
+            test_conn = _CampBlockSavepointConn(real_conn)
+
+            class _CloseMidwayConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self._closed_flipped = False
+
+                def cursor(self, *args, **kwargs):
+                    real_cur = self._inner.cursor(*args, **kwargs)
+                    parent = self
+
+                    class _CurWrap:
+                        def __enter__(self_c):
+                            real_cur.__enter__()
+                            return self_c
+
+                        def __exit__(self_c, *exc):
+                            return real_cur.__exit__(*exc)
+
+                        def execute(self_c, sql, params=None):
+                            res = real_cur.execute(sql, params)
+                            if "pg_advisory_xact_lock" in sql and not parent._closed_flipped:
+                                parent._closed_flipped = True
+                                real_cur.execute(
+                                    "UPDATE disaster_camps SET status = 'closed' WHERE disaster_id = %s AND camp_id = %s;",
+                                    (fx["disaster_id"], fx["camp_id"]),
+                                )
+                            return res
+
+                        def fetchone(self_c):
+                            return real_cur.fetchone()
+
+                        def fetchall(self_c):
+                            return real_cur.fetchall()
+
+                    return _CurWrap()
+
+                def commit(self):
+                    return self._inner.commit()
+
+                def rollback(self):
+                    return self._inner.rollback()
+
+                def close(self):
+                    pass
+
+            off_cookie = serializer.dumps(
+                make_session_payload({"user_id": fx["off_uid"], "username": fx["off_name"], "role": "camp_officer"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", off_cookie)
+            wrapped_conn = _CloseMidwayConn(test_conn)
+            with (
+                patch("routers.camps_router.get_conn", return_value=wrapped_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                resp = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                )
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn("not open", resp.json()["detail"].lower())
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+
+@unittest.skipUnless(
+    bool(os.getenv("TEST_DATABASE_URL", "").strip()),
+    "Scratch TEST_DATABASE_URL not set; skipping multi-connection concurrency test",
+)
+class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
+    """Two-connection PostgreSQL concurrency test against a dedicated scratch TEST_DATABASE_URL (never relief_db)."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def test_concurrent_confirm_direct_donation_and_run_allocation_on_scratch_db(self):
+        """
+        Verify using two real committed connections on TEST_DATABASE_URL (refusing relief_db):
+        1. confirm_direct_camp_donation (6 units) and run_allocation (10 hub units available) race safely
+           on open need 10 -> total qty_allocated == 10 (never over-allocated, no deadlock).
+        2. Two concurrent confirm_direct_camp_donation calls racing on the same pledged donation (4 units
+           against remaining need 4) never double-allocate -> final qty_allocated == 14 (on req limit 14),
+           one succeeds (200) and the second sees received (303) or 409, with full row cleanup in finally.
+        """
+        import psycopg2
+        import uuid
+        from engines.allocation_engine import run_allocation
+
+        test_url = os.environ["TEST_DATABASE_URL"].strip()
+        target_db = urlparse(test_url).path.lstrip("/")
+        if not target_db or target_db == "relief_db":
+            self.fail(f"Refusing to run concurrency test against '{target_db}'; must use a scratch database.")
+
+        tag = f"CONC_DON_{uuid.uuid4().hex[:8]}"
+        setup_conn = psycopg2.connect(test_url)
+        setup_conn.autocommit = False
+
+        disaster_id = None
+        prior_active_disaster_id = None
+        camp_id = None
+        office_id = None
+        hub_id = None
+        user_ids: list[int] = []
+        created_item_id = None
+        created_dist_id = None
+
+        try:
+            with setup_conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                connected_db = cur.fetchone()[0]
+                self.assertNotEqual(connected_db, "relief_db")
+
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if dist_row:
+                    district_id = int(dist_row[0])
+                else:
+                    cur.execute(
+                        "INSERT INTO districts (name) VALUES (%s) RETURNING district_id;",
+                        (f"{tag}_District",),
+                    )
+                    district_id = int(cur.fetchone()[0])
+                    created_dist_id = district_id
+
+                cur.execute(
+                    "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(item_type, 'Consumable') <> 'Service' ORDER BY item_id LIMIT 1;"
+                )
+                item_row = cur.fetchone()
+                if item_row:
+                    item_id = int(item_row[0])
+                else:
+                    cur.execute(
+                        "INSERT INTO item_groups (group_code, name, kind) VALUES ('ZZ', 'Scratch Group', 'core') ON CONFLICT (group_code) DO NOTHING;"
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO items (item_code, name, group_code, unit, item_type, perishable, requires_approval, emergency_eligible, active)
+                        VALUES (%s, 'Scratch Water', 'ZZ', 'litre', 'Consumable', 'No', 'No', 'Yes', TRUE)
+                        RETURNING item_id;
+                        """,
+                        (f"{tag[:12]}",),
+                    )
+                    item_id = int(cur.fetchone()[0])
+                    created_item_id = item_id
+
+                cur.execute("SELECT disaster_id FROM disasters WHERE status = 'active' LIMIT 1;")
+                prior_row = cur.fetchone()
+                if prior_row:
+                    prior_active_disaster_id = int(prior_row[0])
+                    cur.execute("UPDATE disasters SET status = 'closed' WHERE disaster_id = %s;", (prior_active_disaster_id,))
+
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"{tag}_disaster",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'h', 'Conc Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (f"{tag}_adm", district_id),
+                )
+                admin_uid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'h', 'Conc Officer', 'camp_officer', %s, TRUE) RETURNING user_id;",
+                    (f"{tag}_off", district_id),
+                )
+                off_uid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'h', 'Conc Donor', 'donor', %s, TRUE) RETURNING user_id;",
+                    (f"{tag}_don", district_id),
+                )
+                donor_uid = int(cur.fetchone()[0])
+                user_ids.extend([admin_uid, off_uid, donor_uid])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.49, 76.33, TRUE) RETURNING office_id;",
+                    (f"{tag}_office", district_id),
+                )
+                office_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (disaster_id, office_id),
+                )
+                hub_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camps (name, district_id, latitude, longitude, capacity) VALUES (%s, %s, 9.50, 76.34, 300) RETURNING camp_id;",
+                    (f"{tag}_camp", district_id),
+                )
+                camp_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, %s, 'open', 100);",
+                    (disaster_id, camp_id),
+                )
+                cur.execute(
+                    "INSERT INTO camp_officer_assignments (disaster_id, user_id, camp_id) VALUES (%s, %s, %s);",
+                    (disaster_id, off_uid, camp_id),
+                )
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (disaster_id, camp_id, hub_id),
+                )
+                cur.execute("INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 10);", (hub_id, item_id))
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 10, NULL);",
+                    (hub_id, item_id),
+                )
+
+                cur.execute(
+                    "INSERT INTO priority_runs (disaster_id, run_by, weights_json) VALUES (%s, %s, '{}'::jsonb) RETURNING run_id;",
+                    (disaster_id, admin_uid),
+                )
+                p_run_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO priority_scores (run_id, camp_id, score, rank, breakdown) VALUES (%s, %s, 90.00, 1, '{}'::jsonb);",
+                    (p_run_id, camp_id),
+                )
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, camp_id, off_uid),
+                )
+                req1_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 10, 0, 'approved') RETURNING request_item_id;",
+                    (req1_id, item_id),
+                )
+                ri1_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id, expires_at) VALUES (%s, %s, 'camp', 'pledged', %s, NULL, now() + interval '6 hours') RETURNING donation_id;",
+                    (disaster_id, donor_uid, camp_id),
+                )
+                don1_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO donation_items (donation_id, item_id, request_item_id, qty) VALUES (%s, %s, %s, 6);",
+                    (don1_id, item_id, ri1_id),
+                )
+            setup_conn.commit()
+
+            # Race 1: confirm_direct_camp_donation(don1=6) vs run_allocation(stock=10) on two separate real connections
+            conn_a = psycopg2.connect(test_url)
+            conn_b = psycopg2.connect(test_url)
+            barrier = threading.Barrier(2)
+            results_1: list[tuple[str, object]] = []
+            officer_user = {"role": "camp_officer", "user_id": off_uid, "camp_id": camp_id, "disaster_id": disaster_id}
+
+            def _make_req():
+                r = MagicMock()
+                r.headers = {"accept": "application/json"}
+                return r
+
+            def _worker_don():
+                try:
+                    barrier.wait(timeout=10)
+                    with patch("routers.camps_router.get_conn", return_value=conn_a):
+                        res = asyncio.run(confirm_direct_camp_donation(camp_id, don1_id, _make_req(), officer_user))
+                    results_1.append(("don", res.status_code))
+                except Exception as exc:
+                    results_1.append(("don_err", repr(exc)))
+
+            def _worker_alloc():
+                try:
+                    barrier.wait(timeout=10)
+                    summary = run_allocation(conn_b, priority_run_id=p_run_id, user_id=admin_uid, disaster_id=disaster_id)
+                    results_1.append(("alloc", summary["allocations_count"]))
+                except Exception as exc:
+                    results_1.append(("alloc_err", repr(exc)))
+
+            try:
+                t1 = threading.Thread(target=_worker_don)
+                t2 = threading.Thread(target=_worker_alloc)
+                t1.start()
+                t2.start()
+                t1.join(timeout=20)
+                t2.join(timeout=20)
+            finally:
+                conn_a.close()
+                conn_b.close()
+
+            self.assertEqual(dict(results_1), {"don": 200, "alloc": 1}, msg=f"Race 1 unexpected results: {results_1}")
+
+            with setup_conn.cursor() as cur:
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (ri1_id,))
+                self.assertEqual(int(cur.fetchone()[0]), 10)
+                cur.execute("SELECT qty_available FROM stock WHERE hub_id = %s AND item_id = %s;", (hub_id, item_id))
+                self.assertEqual(int(cur.fetchone()[0]), 6)
+
+                # Set up Race 2: two connections racing confirm_direct_camp_donation on the same 4-unit pledge
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, camp_id, off_uid),
+                )
+                req2_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 4, 0, 'approved') RETURNING request_item_id;",
+                    (req2_id, item_id),
+                )
+                ri2_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO donations (disaster_id, donor_id, destination_type, status, assigned_camp_id, assigned_hub_id, expires_at) VALUES (%s, %s, 'camp', 'pledged', %s, NULL, now() + interval '6 hours') RETURNING donation_id;",
+                    (disaster_id, donor_uid, camp_id),
+                )
+                don2_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO donation_items (donation_id, item_id, request_item_id, qty) VALUES (%s, %s, %s, 4);",
+                    (don2_id, item_id, ri2_id),
+                )
+            setup_conn.commit()
+
+            tls = threading.local()
+            conn_c = psycopg2.connect(test_url)
+            conn_d = psycopg2.connect(test_url)
+            barrier2 = threading.Barrier(2)
+            results_2: list[int] = []
+            errors_2: list[str] = []
+
+            def _worker_same_don(worker_conn):
+                tls.conn = worker_conn
+                try:
+                    barrier2.wait(timeout=10)
+                    res = asyncio.run(confirm_direct_camp_donation(camp_id, don2_id, _make_req(), officer_user))
+                    results_2.append(res.status_code)
+                except Exception as exc:
+                    errors_2.append(repr(exc))
+
+            try:
+                with patch("routers.camps_router.get_conn", side_effect=lambda: tls.conn):
+                    t3 = threading.Thread(target=_worker_same_don, args=(conn_c,))
+                    t4 = threading.Thread(target=_worker_same_don, args=(conn_d,))
+                    t3.start()
+                    t4.start()
+                    t3.join(timeout=20)
+                    t4.join(timeout=20)
+            finally:
+                conn_c.close()
+                conn_d.close()
+
+            self.assertEqual(errors_2, [])
+            self.assertEqual(sorted(results_2), [200, 303])
+            with setup_conn.cursor() as cur:
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (ri2_id,))
+                self.assertEqual(int(cur.fetchone()[0]), 4)
+        finally:
+            setup_conn.rollback()
+            try:
+                with setup_conn.cursor() as cur:
+                    if disaster_id is not None:
+                        cur.execute("DELETE FROM stock_movements WHERE hub_id = %s;", (hub_id,))
+                        cur.execute("DELETE FROM allocation_batches WHERE allocation_id IN (SELECT allocation_id FROM allocations WHERE run_id IN (SELECT run_id FROM allocation_runs WHERE disaster_id = %s));", (disaster_id,))
+                        cur.execute("DELETE FROM allocations WHERE run_id IN (SELECT run_id FROM allocation_runs WHERE disaster_id = %s);", (disaster_id,))
+                        cur.execute("DELETE FROM allocation_runs WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM priority_scores WHERE run_id IN (SELECT run_id FROM priority_runs WHERE disaster_id = %s);", (disaster_id,))
+                        cur.execute("DELETE FROM priority_runs WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM donation_items WHERE donation_id IN (SELECT donation_id FROM donations WHERE disaster_id = %s);", (disaster_id,))
+                        cur.execute("DELETE FROM donations WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM request_items WHERE request_id IN (SELECT request_id FROM requests WHERE disaster_id = %s);", (disaster_id,))
+                        cur.execute("DELETE FROM requests WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM stock_batches WHERE hub_id = %s;", (hub_id,))
+                        cur.execute("DELETE FROM stock WHERE hub_id = %s;", (hub_id,))
+                        cur.execute("DELETE FROM camp_hub_assignments WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM camp_officer_assignments WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM disaster_camps WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM disaster_hubs WHERE disaster_id = %s;", (disaster_id,))
+                        cur.execute("DELETE FROM disasters WHERE disaster_id = %s;", (disaster_id,))
+                    if camp_id is not None:
+                        cur.execute("DELETE FROM camps WHERE camp_id = %s;", (camp_id,))
+                    if office_id is not None:
+                        cur.execute("DELETE FROM offices WHERE office_id = %s;", (office_id,))
+                    if user_ids:
+                        cur.execute("DELETE FROM users WHERE user_id = ANY(%s);", (user_ids,))
+                    if created_item_id is not None:
+                        cur.execute("DELETE FROM items WHERE item_id = %s;", (created_item_id,))
+                    if created_dist_id is not None:
+                        cur.execute("DELETE FROM districts WHERE district_id = %s;", (created_dist_id,))
+                    if prior_active_disaster_id is not None:
+                        cur.execute("UPDATE disasters SET status = 'active' WHERE disaster_id = %s;", (prior_active_disaster_id,))
+                setup_conn.commit()
+            finally:
+                setup_conn.close()
 
 
 if __name__ == "__main__":

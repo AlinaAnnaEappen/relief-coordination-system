@@ -1213,7 +1213,10 @@ async def confirm_direct_camp_donation(
     request: Request,
     user: dict = Depends(require_role("admin", "camp_officer")),
 ):
-    """Camp officer confirms receipt of a direct-to-camp donor pledge."""
+    """
+    Camp officer confirms receipt of a direct-to-camp donor pledge atomically
+    without double-allocating against hub allocations or other active pledges.
+    """
     role = user.get("role")
     user_camp_id = user.get("camp_id")
     user_id = user.get("user_id")
@@ -1224,12 +1227,13 @@ async def confirm_direct_camp_donation(
     conn = get_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # Unlocked metadata lookup so disaster_id is known before acquiring locks in order:
+            # (1) pg_advisory_xact_lock -> (2) request_items FOR UPDATE -> (3) donations FOR UPDATE
             cur.execute(
                 """
-                SELECT donation_id, disaster_id, destination_type, assigned_camp_id, status, expires_at
+                SELECT donation_id, disaster_id, destination_type, assigned_camp_id, status
                 FROM donations
-                WHERE donation_id = %s
-                FOR UPDATE;
+                WHERE donation_id = %s;
                 """,
                 (donation_id,),
             )
@@ -1242,40 +1246,251 @@ async def confirm_direct_camp_donation(
                 conn.rollback()
                 return RedirectResponse(url=f"/camps/{camp_id}/allocations", status_code=status.HTTP_303_SEE_OTHER)
             if don["status"] != "pledged":
+                conn.rollback()
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot receive donation in status '{don['status']}'.")
+
+            disaster_id = int(don["disaster_id"])
 
             cur.execute(
                 """
                 SELECT item_id, request_item_id, qty
                 FROM donation_items
-                WHERE donation_id = %s;
+                WHERE donation_id = %s
+                ORDER BY donation_item_id ASC;
                 """,
                 (donation_id,),
             )
             items = cur.fetchall() or []
+            if not items:
+                conn.rollback()
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Donation #{donation_id} has no items to receive.")
+
+            item_ids = sorted({int(it["item_id"]) for it in items})
+
+            # Lock (1): per-disaster advisory lock (serializes with run_allocation)
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('run_allocation'), %s);",
+                (disaster_id,),
+            )
+
+            # Lock (2): all open approved non-draft request_items for this camp & items ordered by request_item_id ASC
+            cur.execute(
+                """
+                SELECT ri.request_item_id, ri.request_id, ri.item_id, ri.qty_requested, ri.qty_allocated
+                FROM requests r
+                JOIN request_items ri ON r.request_id = ri.request_id
+                WHERE r.disaster_id = %s
+                  AND r.camp_id = %s
+                  AND r.is_draft = FALSE
+                  AND r.status IN ('pending', 'partially_allocated')
+                  AND ri.approval_status = 'approved'
+                  AND ri.item_id = ANY(%s)
+                ORDER BY ri.request_item_id ASC
+                FOR UPDATE OF ri;
+                """,
+                (disaster_id, camp_id, item_ids),
+            )
+            open_req_items = cur.fetchall() or []
+
+            # Lock (3): target donation + active camp pledges ordered by donation_id ASC
+            cur.execute(
+                """
+                SELECT d.donation_id, d.disaster_id, d.destination_type, d.assigned_camp_id, d.status,
+                       d.expires_at,
+                       (d.expires_at IS NOT NULL AND d.expires_at <= now()) AS is_expired
+                FROM donations d
+                WHERE d.donation_id = %s
+                   OR (
+                        d.disaster_id = %s
+                    AND d.destination_type = 'camp'
+                    AND d.assigned_camp_id = %s
+                    AND d.status = 'pledged'
+                   )
+                ORDER BY d.donation_id ASC
+                FOR UPDATE OF d;
+                """,
+                (donation_id, disaster_id, camp_id),
+            )
+            locked_donations = cur.fetchall() or []
+            locked_don = next((d for d in locked_donations if int(d["donation_id"]) == donation_id), None)
+
+            # Fresh post-lock re-checks so a concurrent close_camp or status/expiry change is caught cleanly
+            cur.execute(
+                """
+                SELECT status
+                FROM disaster_camps
+                WHERE disaster_id = %s AND camp_id = %s;
+                """,
+                (disaster_id, camp_id),
+            )
+            dc_row = cur.fetchone()
+            if not dc_row or dc_row.get("status") != "open":
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Camp #{camp_id} is not open in disaster #{disaster_id}.",
+                )
+
+            if not locked_don:
+                conn.rollback()
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Donation #{donation_id} not found.")
+            if locked_don["destination_type"] != "camp" or locked_don["assigned_camp_id"] != camp_id:
+                conn.rollback()
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Donation does not belong to this camp.")
+            if locked_don["status"] == "received":
+                conn.rollback()
+                return RedirectResponse(url=f"/camps/{camp_id}/allocations", status_code=status.HTTP_303_SEE_OTHER)
+            if locked_don["status"] != "pledged":
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Cannot receive donation in status '{locked_don['status']}'.",
+                )
+            if locked_don.get("is_expired"):
+                conn.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Donation #{donation_id} has expired.",
+                )
+
+            # Active other pledges (exclude current donation_id so it never blocks itself)
+            active_other_pledge_ids = [
+                int(d["donation_id"])
+                for d in locked_donations
+                if int(d["donation_id"]) != donation_id
+                and d["status"] == "pledged"
+                and not d.get("is_expired")
+            ]
+
+            linked_pledged_by_ri: dict[int, int] = {}
+            unlinked_pledged_by_item: dict[int, int] = {}
+            if active_other_pledge_ids:
+                cur.execute(
+                    """
+                    SELECT di.item_id, di.request_item_id, SUM(di.qty) AS pledged_qty
+                    FROM donation_items di
+                    WHERE di.donation_id = ANY(%s)
+                      AND di.item_id = ANY(%s)
+                    GROUP BY di.item_id, di.request_item_id;
+                    """,
+                    (active_other_pledge_ids, item_ids),
+                )
+                for row in cur.fetchall() or []:
+                    p_qty = int(row["pledged_qty"] or 0)
+                    if row.get("request_item_id") is not None:
+                        rid = int(row["request_item_id"])
+                        linked_pledged_by_ri[rid] = linked_pledged_by_ri.get(rid, 0) + p_qty
+                    else:
+                        iid = int(row["item_id"])
+                        unlinked_pledged_by_item[iid] = unlinked_pledged_by_item.get(iid, 0) + p_qty
+
+            open_ri_by_id: dict[int, dict] = {}
+            open_ris_by_item: dict[int, list[dict]] = {}
+            net_ri: dict[int, int] = {}
+            for ri in open_req_items:
+                rid = int(ri["request_item_id"])
+                iid = int(ri["item_id"])
+                open_ri_by_id[rid] = ri
+                open_ris_by_item.setdefault(iid, []).append(ri)
+                raw_unmet = int(ri["qty_requested"]) - int(ri["qty_allocated"])
+                net_ri[rid] = max(0, raw_unmet - linked_pledged_by_ri.get(rid, 0))
+
+            camp_item_remaining: dict[int, int] = {}
+            for iid in item_ids:
+                sum_net_ri = sum(net_ri[int(ri["request_item_id"])] for ri in open_ris_by_item.get(iid, ()))
+                camp_item_remaining[iid] = max(0, sum_net_ri - unlinked_pledged_by_item.get(iid, 0))
+
+            ri_alloc_delta: dict[int, int] = {}
             affected_reqs = set()
 
             for it in items:
-                ri_id = it.get("request_item_id")
+                iid = int(it["item_id"])
                 qty = int(it["qty"])
-                if ri_id:
-                    cur.execute(
-                        """
-                        UPDATE request_items
-                        SET qty_allocated = LEAST(qty_requested, qty_allocated + %s)
-                        WHERE request_item_id = %s
-                        RETURNING request_id;
-                        """,
-                        (qty, ri_id),
+                ri_id = it.get("request_item_id")
+                if qty <= 0:
+                    conn.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Donation item quantity must be positive.",
                     )
-                    rrow = cur.fetchone()
-                    if rrow:
-                        affected_reqs.add(rrow["request_id"])
 
-            for req_id in affected_reqs:
-                cur.execute("SELECT qty_requested, qty_allocated FROM request_items WHERE request_id = %s;", (req_id,))
+                if ri_id is not None:
+                    rid = int(ri_id)
+                    ri_row = open_ri_by_id.get(rid)
+                    if not ri_row or int(ri_row["item_id"]) != iid:
+                        conn.rollback()
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Request item #{rid} has no remaining open need for item #{iid}.",
+                        )
+                    avail_ri = net_ri.get(rid, 0)
+                    avail_camp_item = camp_item_remaining.get(iid, 0)
+                    if qty > avail_ri or qty > avail_camp_item:
+                        conn.rollback()
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                f"Donation qty ({qty}) exceeds remaining need for request item #{rid} "
+                                f"(item remaining: {avail_ri}, camp-item remaining: {avail_camp_item})."
+                            ),
+                        )
+                    net_ri[rid] -= qty
+                    camp_item_remaining[iid] -= qty
+                    ri_alloc_delta[rid] = ri_alloc_delta.get(rid, 0) + qty
+                    affected_reqs.add(int(ri_row["request_id"]))
+                else:
+                    avail_camp_item = camp_item_remaining.get(iid, 0)
+                    if qty > avail_camp_item:
+                        conn.rollback()
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Donation qty ({qty}) exceeds remaining camp need ({avail_camp_item}) for item #{iid}.",
+                        )
+                    camp_item_remaining[iid] -= qty
+                    rem = qty
+                    for ri_row in open_ris_by_item.get(iid, ()):
+                        rid = int(ri_row["request_item_id"])
+                        take = min(rem, net_ri.get(rid, 0))
+                        if take <= 0:
+                            continue
+                        net_ri[rid] -= take
+                        ri_alloc_delta[rid] = ri_alloc_delta.get(rid, 0) + take
+                        affected_reqs.add(int(ri_row["request_id"]))
+                        rem -= take
+                        if rem <= 0:
+                            break
+                    if rem > 0:
+                        conn.rollback()
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Unable to allocate full quantity ({qty}) for item #{iid}.",
+                        )
+
+            for rid, add_qty in sorted(ri_alloc_delta.items()):
+                cur.execute(
+                    """
+                    UPDATE request_items
+                    SET qty_allocated = qty_allocated + %s
+                    WHERE request_item_id = %s
+                    RETURNING request_id;
+                    """,
+                    (add_qty, rid),
+                )
+                rrow = cur.fetchone()
+                if rrow:
+                    affected_reqs.add(int(rrow["request_id"]))
+
+            for req_id in sorted(affected_reqs):
+                cur.execute(
+                    "SELECT qty_requested, qty_allocated, approval_status FROM request_items WHERE request_id = %s;",
+                    (req_id,),
+                )
                 lines = cur.fetchall() or []
-                all_done = all(ln["qty_allocated"] >= ln["qty_requested"] for ln in lines)
+                all_done = all(
+                    ln["qty_allocated"] >= ln["qty_requested"]
+                    for ln in lines
+                    if ln.get("approval_status", "approved") != "rejected"
+                )
                 any_done = any(ln["qty_allocated"] > 0 for ln in lines)
                 new_status = "fulfilled" if all_done else ("partially_allocated" if any_done else "pending")
                 cur.execute("UPDATE requests SET status = %s WHERE request_id = %s;", (new_status, req_id))
@@ -1286,10 +1501,13 @@ async def confirm_direct_camp_donation(
             )
             cur.execute(
                 "UPDATE disaster_camps SET last_supply_at = now(), updated_at = now() WHERE disaster_id = %s AND camp_id = %s;",
-                (don["disaster_id"], camp_id),
+                (disaster_id, camp_id),
             )
         conn.commit()
     except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
         conn.rollback()
         raise
     finally:
