@@ -1,6 +1,10 @@
 /* style.css - Shared compatibility stylesheet for DisasterReliefMVP (Owner: Member A) */
 /* Base shell & auth pages use Tailwind CSS; these rules preserve styling for the 13 existing templates. */
 
+html {
+    overflow-x: clip;
+}
+
 .container {
     max-width: 1000px;
     margin: 0 auto;
@@ -207,4 +211,18 @@
     color: #64748b;
     padding: 2rem 1rem;
     text-align: center;
+}
+
+@media (max-width: 767px) {
+    .btn,
+    .btn-sm {
+        min-height: 44px;
+        justify-content: center;
+    }
+
+    .form-group input:not([type="checkbox"]):not([type="radio"]),
+    .form-group select,
+    .form-group textarea {
+        min-height: 44px;
+    }
 }
