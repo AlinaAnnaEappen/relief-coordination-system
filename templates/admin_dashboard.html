@@ -101,6 +101,10 @@
   {# ── Action Feedback Banner (Run 6 AM Drafts Now) ──────────────────────── #}
   <div id="automation-feedback" class="hidden rounded-2xl border px-4 py-3 text-sm" role="status" aria-live="polite"></div>
 
+  {% if dash_role == 'admin' %}
+    {% include "_admin_quick_actions.html" %}
+  {% endif %}
+
   {# ── KPI Strip (Null-safe) ─────────────────────────────────────────────── #}
   <section aria-label="Key performance indicators" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
     <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm">

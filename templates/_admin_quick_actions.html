@@ -1,0 +1,130 @@
+<section aria-label="Admin quick actions"
+         class="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3 min-w-0">
+  <div class="flex flex-wrap items-center gap-2 min-w-0">
+    <form id="run-priority-form" method="post" action="/priority/run" class="inline-flex">
+      <button type="submit"
+              id="run-priority-btn"
+              class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition">
+        Run Priority
+      </button>
+    </form>
+
+    <button type="button"
+            id="suggest-transfers-btn"
+            class="inline-flex items-center justify-center min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition">
+      Suggest Rebalancing Transfers
+    </button>
+
+    <a href="/admin/approvals"
+       id="admin-approvals-link"
+       class="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-800 shadow-sm transition">
+      <span>Approvals</span>
+      {% if approvals_pending is defined and approvals_pending and approvals_pending.total %}
+        <span id="approvals-pending-badge"
+              class="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900">
+          {{ approvals_pending.total }}
+        </span>
+      {% endif %}
+    </a>
+  </div>
+
+  <div id="transfer-suggest-feedback"
+       class="hidden w-full min-w-0 break-words rounded-xl border px-3.5 py-2.5 text-sm"
+       role="status"
+       aria-live="polite"></div>
+</section>
+
+<script>
+  (function () {
+    "use strict";
+
+    function escapeHtml(val) {
+      return String(val === null || val === undefined ? "" : val)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    const priorityForm = document.getElementById("run-priority-form");
+    const priorityBtn = document.getElementById("run-priority-btn");
+    if (priorityForm && priorityBtn) {
+      priorityForm.addEventListener("submit", function () {
+        priorityBtn.disabled = true;
+        priorityBtn.textContent = "Running Priority...";
+      });
+    }
+
+    const suggestBtn = document.getElementById("suggest-transfers-btn");
+    const suggestFeedback = document.getElementById("transfer-suggest-feedback");
+
+    function showTransferFeedback(html, tone) {
+      if (!suggestFeedback) return;
+      const styles = {
+        ok: "w-full min-w-0 break-words rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-950",
+        empty: "w-full min-w-0 break-words rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800",
+        err: "w-full min-w-0 break-words rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-950"
+      };
+      suggestFeedback.className = styles[tone] || styles.empty;
+      suggestFeedback.innerHTML = html;
+      suggestFeedback.classList.remove("hidden");
+    }
+
+    if (suggestBtn) {
+      suggestBtn.addEventListener("click", async function () {
+        if (!window.confirm("This creates suggested transfers that you can approve or cancel later. Continue?")) {
+          return;
+        }
+        const originalText = suggestBtn.textContent;
+        suggestBtn.disabled = true;
+        suggestBtn.textContent = "Suggesting...";
+        try {
+          const resp = await fetch("/transfers/suggest", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json" }
+          });
+          const data = await resp.json().catch(() => ({}));
+
+          if (resp.status === 401) {
+            const loginHref = "/login?next=" + encodeURIComponent(window.location.pathname + window.location.search) + "&expired=1";
+            showTransferFeedback(
+              "Session expired. <a href=\"" + escapeHtml(loginHref) + "\" class=\"inline-flex items-center min-h-[44px] underline font-semibold\">Log in again</a>",
+              "err"
+            );
+            return;
+          }
+
+          if (!resp.ok) {
+            const detail = data && data.detail ? data.detail : ("HTTP " + resp.status);
+            showTransferFeedback("Could not suggest transfers: " + escapeHtml(detail), "err");
+            return;
+          }
+
+          const rows = Array.isArray(data) ? data : [];
+          if (rows.length === 0) {
+            showTransferFeedback("No rebalancing needed", "empty");
+            return;
+          }
+
+          let listHtml = "<div class=\"font-semibold mb-1.5\">Suggested transfers created (" + escapeHtml(rows.length) + ")</div>";
+          listHtml += "<ul class=\"list-disc list-inside space-y-1\">";
+          rows.forEach((row) => {
+            const summary = "Hub #" + escapeHtml(row.from_hub_id) + " -> Hub #" + escapeHtml(row.to_hub_id) +
+              ", Item #" + escapeHtml(row.item_id) + " x " + escapeHtml(row.qty);
+            const reason = row.reason ? " — " + escapeHtml(row.reason) : "";
+            listHtml += "<li class=\"min-w-0 break-words\">" + summary + reason + "</li>";
+          });
+          listHtml += "</ul>";
+          showTransferFeedback(listHtml, "ok");
+        } catch (_err) {
+          showTransferFeedback("Network error while suggesting rebalancing transfers.", "err");
+        } finally {
+          suggestBtn.disabled = false;
+          suggestBtn.textContent = originalText;
+        }
+      });
+    }
+  })();
+</script>
