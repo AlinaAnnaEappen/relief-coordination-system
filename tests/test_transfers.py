@@ -1786,6 +1786,59 @@ class TestTransferRoutesMocked(unittest.TestCase):
             edge_row = self._sample_transfer_view_row(from_hub_id=None, to_hub_id=None, status=st)
             self.assertEqual(_compute_transfer_allowed_actions(edge_row, "hub_coordinator", None), [])
 
+    def test_route_get_transfers_pagination_bounds_page_beyond_range_and_422_bad_params(self):
+        app.dependency_overrides[get_current_user] = lambda: {
+            "user_id": 1,
+            "username": "admin1",
+            "role": "admin",
+            "hub_id": None,
+            "disaster_id": 1,
+        }
+        sample_row = self._sample_transfer_view_row()
+
+        # Explicit page/per_page slicing -> LIMIT 25 OFFSET 25
+        conn_slice, cur_slice = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": 75}],
+            fetchall_seq=[[sample_row]],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn_slice):
+            resp_slice = self.client.get("/transfers?format=json&page=2&per_page=25")
+        self.assertEqual(resp_slice.status_code, 200)
+        body_slice = resp_slice.json()
+        self.assertEqual(body_slice["total_count"], 75)
+        self.assertEqual(body_slice["total_pages"], 3)
+        self.assertEqual(body_slice["page"], 2)
+        self.assertEqual(body_slice["per_page"], 25)
+        self.assertEqual(len(body_slice["transfers"]), 1)
+        select_sql, select_params = cur_slice.execute.call_args_list[2].args
+        self.assertIn("LIMIT %s OFFSET %s", select_sql)
+        self.assertEqual(select_params, (1, 25, 25))
+        conn_slice.close.assert_called_once()
+
+        # Page beyond range -> 200 with empty list
+        conn_empty, cur_empty = self._mock_conn(
+            fetchone_seq=[{"disaster_id": 1}, {"total_count": 5}],
+            fetchall_seq=[[]],
+        )
+        with patch("routers.hubs_router.get_conn", return_value=conn_empty):
+            resp_empty = self.client.get("/transfers?format=json&page=9999")
+        self.assertEqual(resp_empty.status_code, 200)
+        body_empty = resp_empty.json()
+        self.assertEqual(body_empty["transfers"], [])
+        self.assertEqual(body_empty["total_count"], 5)
+        self.assertEqual(body_empty["total_pages"], 1)
+        self.assertEqual(body_empty["page"], 9999)
+        self.assertEqual(body_empty["per_page"], 50)
+        self.assertEqual(cur_empty.execute.call_args_list[2].args[1], (1, 50, 499900))
+        conn_empty.close.assert_called_once()
+
+        # Invalid pagination parameters -> 422
+        with patch("routers.hubs_router.get_conn") as mock_get_conn:
+            for bad_qs in ("page=0", "per_page=0", "per_page=51"):
+                bad_resp = self.client.get(f"/transfers?{bad_qs}")
+                self.assertEqual(bad_resp.status_code, 422)
+            mock_get_conn.assert_not_called()
+
 
 @unittest.skipUnless(_db_available(), "Phase 2 database schema not applied or PostgreSQL not reachable")
 class TestTransferRoutesLive(unittest.TestCase):
