@@ -651,6 +651,7 @@
                     {% if m.donation_id %}Donation #{{ m.donation_id }}
                     {% elif m.allocation_id %}Alloc #{{ m.allocation_id }}
                     {% elif m.transfer_id is defined and m.transfer_id %}Transfer #{{ m.transfer_id }}
+                    {% elif m.reason == 'manual_adjustment' %}Manual
                     {% else %}—{% endif %}
                   </td>
                   <td class="px-4 py-3 text-slate-700">{{ m.user_name or 'System' }}</td>
