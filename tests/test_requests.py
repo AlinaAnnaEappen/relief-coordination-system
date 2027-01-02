@@ -1124,6 +1124,66 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
         self.assertEqual(r_off.status_code, 200)
         self.assertEqual(r_off.json()["camp_id"], 1)
 
+    @patch("routers.requests_router.get_conn")
+    def test_requests_blank_camp_id_and_page_zero_and_non_positive_per_page_clamping(self, mock_get_conn):
+        """Blank camp_id means no camp filter (while bad ints 422), and page=0 / per_page<=0 clamp cleanly."""
+        mock_conn, mock_cur = self._mock_conn()
+        mock_get_conn.return_value = mock_conn
+        client = TestClient(app)
+
+        # Admin: blank/whitespace camp_id works on both HTML filter submit and JSON without r.camp_id filter
+        client.cookies.set("session_user", self.admin_cookie)
+        for query in ("status=all&district=&camp_id=", "status=all&district=Ernakulam&camp_id=%20%20"):
+            with self.subTest(admin_blank_query=query):
+                mock_cur.fetchone.side_effect = [{"total_count": 2}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_html = client.get(f"/requests?{query}")
+                self.assertEqual(r_html.status_code, 200)
+                count_sql = mock_cur.execute.call_args_list[-2][0][0]
+                self.assertNotIn("r.camp_id = %s", count_sql)
+
+                mock_cur.fetchone.side_effect = [{"total_count": 2}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_json = client.get(f"/requests?format=json&{query}")
+                self.assertEqual(r_json.status_code, 200)
+                self.assertIsNone(r_json.json()["camp_id"])
+
+        # Officer: blank camp_id stays scoped to own camp (200), other camp still 403
+        client.cookies.set("session_user", self.officer_cookie)
+        mock_cur.fetchone.side_effect = [{"total_count": 1}]
+        mock_cur.fetchall.side_effect = [[{"request_id": 15, "camp_id": 1}]]
+        r_off_blank = client.get("/requests?format=json&camp_id=")
+        self.assertEqual(r_off_blank.status_code, 200)
+        self.assertEqual(r_off_blank.json()["camp_id"], 1)
+        off_sql, off_params = mock_cur.execute.call_args_list[-2][0]
+        self.assertIn("r.camp_id = %s", off_sql)
+        self.assertEqual(off_params, (1, 1))
+        self.assertEqual(client.get("/requests?camp_id=2&format=json").status_code, 403)
+
+        # Non-numeric camp_id still 422s for both admin and officer
+        for ck in (self.admin_cookie, self.officer_cookie):
+            client.cookies.set("session_user", ck)
+            self.assertEqual(client.get("/requests?camp_id=abc").status_code, 422)
+
+        # page=0 and per_page<=0 clamp cleanly on both JSON and HTML without 500
+        client.cookies.set("session_user", self.admin_cookie)
+        for query in ("page=0&per_page=0", "page=0&per_page=-5"):
+            with self.subTest(clamp_query=query):
+                mock_cur.fetchone.side_effect = [{"total_count": 4}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_j = client.get(f"/requests?format=json&{query}")
+                self.assertEqual(r_j.status_code, 200)
+                self.assertEqual(r_j.json()["page"], 1)
+                self.assertEqual(r_j.json()["per_page"], 1)
+                page_sql, page_params = mock_cur.execute.call_args_list[-1][0]
+                self.assertIn("LIMIT %s OFFSET %s", page_sql)
+                self.assertEqual(page_params[-2:], (1, 0))
+
+                mock_cur.fetchone.side_effect = [{"total_count": 4}]
+                mock_cur.fetchall.side_effect = [[]]
+                r_h = client.get(f"/requests?{query}")
+                self.assertEqual(r_h.status_code, 200)
+
     @patch("routers.requests_router.forecast_camp_item")
     @patch("routers.requests_router.get_conn")
     def test_whitespace_anomaly_reason_without_ack_still_prompts_422(self, mock_get_conn, mock_forecast):
@@ -1655,6 +1715,192 @@ class TestAnomalyTriageAndPagination(unittest.TestCase):
         self.assertFalse(captured_results[0]["interval_available"])
         self.assertEqual(spy_warm.call_count, 1)
         self.assertTrue(mock_conn.commit.called)
+
+
+def _requests_live_db_available() -> bool:
+    if not hasattr(database, "get_conn"):
+        return False
+    try:
+        conn = database.get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.unlisted_item_requests');")
+                row = cur.fetchone()
+                return bool(row and row[0] is not None)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+class _RequestsSavepointConn:
+    """Intercepts router commit()/rollback()/close() via SAVEPOINT so nothing is persisted."""
+
+    def __init__(self, real_conn):
+        self._conn = real_conn
+        self._set_savepoint()
+
+    def _set_savepoint(self):
+        with self._conn.cursor() as cur:
+            cur.execute("SAVEPOINT sp_requests_iso_test;")
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        self._set_savepoint()
+
+    def rollback(self):
+        with self._conn.cursor() as cur:
+            cur.execute("ROLLBACK TO SAVEPOINT sp_requests_iso_test;")
+
+    def close(self):
+        pass
+
+
+@unittest.skipUnless(_requests_live_db_available(), "PostgreSQL requests tables not available")
+class TestOfficerCrossCampRequestIsolationPostgres(unittest.TestCase):
+    """Rollback-isolated PostgreSQL tests for Day 15 cross-officer request & unlisted isolation."""
+
+    def setUp(self):
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+        config.DEV_BYPASS_LOGIN = False
+
+    def tearDown(self):
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+
+    def test_officer1_gets_403_on_camp2_requests_and_unlisted_writes_camp1_only_postgres(self):
+        """
+        Through TestClient on rollback-isolated PostgreSQL data:
+        - officer1 (camp 1) gets 403 for camp 2 on create request, view request, escalate, and cancel.
+        - officer1 sending camp_id=2 to POST /requests/unlisted creates a row for camp 1 only and none for camp 2.
+        """
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM districts ORDER BY district_id LIMIT 1;")
+                dist_row = cur.fetchone()
+                if not dist_row:
+                    self.skipTest("No districts seeded for cross-officer request isolation test")
+                district_id = int(dist_row[0])
+
+                cur.execute(
+                    "SELECT item_id FROM items WHERE active = TRUE AND COALESCE(item_type, 'Consumable') <> 'Service' ORDER BY item_id LIMIT 1;"
+                )
+                item_row = cur.fetchone()
+                if not item_row:
+                    self.skipTest("No active non-service items seeded for cross-officer request isolation test")
+                item_id = int(item_row[0])
+
+                cur.execute("SELECT camp_id FROM camps WHERE camp_id IN (1, 2) ORDER BY camp_id;")
+                existing_ids = {int(r[0]) for r in cur.fetchall()}
+                for cid, cname in ((1, "Req Iso Camp 1"), (2, "Req Iso Camp 2")):
+                    if cid not in existing_ids:
+                        cur.execute(
+                            "INSERT INTO camps (camp_id, name, district_id, latitude, longitude, capacity) VALUES (%s, %s, %s, 9.50, 76.34, 300);",
+                            (cid, cname, district_id),
+                        )
+
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status) VALUES (%s, 'flood', 'active') RETURNING disaster_id;",
+                    (f"Req Iso Disaster {uuid.uuid4().hex[:8]}",),
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy) VALUES (%s, 1, 'open', 50), (%s, 2, 'open', 60);",
+                    (disaster_id, disaster_id),
+                )
+
+                off1_name = f"req_off1_{uuid.uuid4().hex[:8]}"
+                off2_name = f"req_off2_{uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Req Officer 1', 'camp_officer', %s, TRUE) RETURNING user_id;",
+                    (off1_name, district_id),
+                )
+                off1_uid = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Req Officer 2', 'camp_officer', %s, TRUE) RETURNING user_id;",
+                    (off2_name, district_id),
+                )
+                off2_uid = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO camp_officer_assignments (disaster_id, user_id, camp_id) VALUES (%s, %s, 1), (%s, %s, 2);",
+                    (disaster_id, off1_uid, disaster_id, off2_uid),
+                )
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, 2, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, off2_uid),
+                )
+                camp2_req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, qty_allocated, approval_status) VALUES (%s, %s, 10, 0, 'approved');",
+                    (camp2_req_id, item_id),
+                )
+
+            test_conn = _RequestsSavepointConn(real_conn)
+            off1_cookie = serializer.dumps(
+                make_session_payload({"user_id": off1_uid, "username": off1_name, "role": "camp_officer"})
+            )
+            client = TestClient(app)
+            client.cookies.set("session_user", off1_cookie)
+
+            with (
+                patch("routers.requests_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                # 1. Cross-camp request routes return 403 for officer1 targeting camp 2
+                checks = [
+                    ("create request", client.post("/requests", json={"camp_id": 2, "items": [{"item_id": item_id, "qty": 5}]})),
+                    ("view request html", client.get(f"/requests/{camp2_req_id}", headers={"Accept": "text/html"})),
+                    ("view request json", client.get(f"/requests/{camp2_req_id}", headers={"Accept": "application/json"})),
+                    ("escalate request", client.post(f"/requests/{camp2_req_id}/escalate", headers={"Accept": "application/json"})),
+                    ("cancel request", client.post(f"/requests/{camp2_req_id}/cancel", headers={"Accept": "application/json"})),
+                ]
+                for label, resp in checks:
+                    with self.subTest(route=label):
+                        self.assertEqual(resp.status_code, 403, f"Expected 403 for {label}, got {resp.status_code}: {resp.text}")
+
+                # 2. officer1 sending camp_id=2 to POST /requests/unlisted saves under camp 1 only and none for camp 2
+                r_unlisted = client.post(
+                    "/requests/unlisted",
+                    json={
+                        "camp_id": 2,
+                        "item_name": "Solar Lantern",
+                        "unit": "piece",
+                        "qty": 10,
+                        "reason": "Cross-camp spoofing check",
+                    },
+                )
+                self.assertEqual(r_unlisted.status_code, 201, msg=r_unlisted.text)
+                self.assertEqual(int(r_unlisted.json()["camp_id"]), 1)
+
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT status, escalated FROM requests WHERE request_id = %s;", (camp2_req_id,))
+                req2_status, req2_esc = cur.fetchone()
+                self.assertEqual(req2_status, "pending")
+                self.assertFalse(req2_esc)
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM requests WHERE disaster_id = %s AND camp_id = 1;",
+                    (disaster_id,),
+                )
+                self.assertEqual(int(cur.fetchone()[0]), 0)
+
+                cur.execute(
+                    "SELECT camp_id FROM unlisted_item_requests WHERE disaster_id = %s ORDER BY unlisted_id ASC;",
+                    (disaster_id,),
+                )
+                unlisted_camps = [int(r[0]) for r in cur.fetchall()]
+                self.assertEqual(unlisted_camps, [1])
+        finally:
+            real_conn.rollback()
+            real_conn.close()
 
 
 if __name__ == "__main__":

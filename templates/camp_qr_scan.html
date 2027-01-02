@@ -163,6 +163,7 @@
     function addMetaRow(label, value) {
       if (!bannerMeta) return;
       const cell = document.createElement("div");
+      cell.className = "break-words";
       const lbl = document.createElement("span");
       lbl.className = "font-semibold";
       lbl.textContent = `${label}: `;

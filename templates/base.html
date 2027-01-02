@@ -28,62 +28,80 @@
   {# ── Top Navigation Shell ────────────────────────────────────────────── #}
   <header class="bg-slate-900 text-white shadow-sm sticky top-0 z-40">
     <div class="max-w-7xl mx-auto px-4 sm:px-6">
-      <div class="flex items-center justify-between h-16 gap-3">
+      <div class="flex items-center justify-between min-h-[4rem] py-2 gap-3">
 
         {# Left: Brand + Active Disaster Pill #}
         <div class="flex items-center gap-3 min-w-0">
-          <a href="{{ home_url }}" class="flex items-center gap-2 font-bold text-base sm:text-lg tracking-tight text-white hover:text-sky-200 truncate">
+          <a href="{{ home_url }}" class="flex items-center gap-2 font-bold text-base sm:text-lg tracking-tight text-white hover:text-sky-200 shrink-0 whitespace-nowrap">
             <span class="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-sky-600 text-white text-sm font-extrabold shrink-0">KR</span>
-            <span class="truncate">Kerala Relief</span>
+            <span class="sm:hidden whitespace-nowrap">Relief</span>
+            <span class="hidden sm:inline whitespace-nowrap">Kerala Relief</span>
           </a>
           {% if nav_disaster %}
-            <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 shrink-0">
-              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-              {{ nav_disaster.name }}
+            <span class="hidden sm:inline-flex md:hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 shrink-0 max-w-[180px] truncate">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
+              <span class="truncate">{{ nav_disaster.name }}</span>
             </span>
           {% endif %}
         </div>
 
         {# Center: Desktop Role-Scoped Links #}
-        <nav class="hidden md:flex items-center gap-1 text-xs lg:text-sm font-medium flex-wrap" aria-label="Primary navigation">
+        <nav class="hidden md:flex items-center gap-1 text-xs lg:text-sm font-medium flex-nowrap whitespace-nowrap" aria-label="Primary navigation">
           {% if nav_role == 'admin' %}
-            <a href="/camps" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Camps</a>
-            <a href="/priority/latest" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/priority') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Priority</a>
-            <a href="/allocation/latest" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocation</a>
-            <a href="/requests" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/requests') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Requests</a>
-            <a href="/admin/approvals" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/approvals') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Approvals</a>
-            <a href="/hubs" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hubs</a>
-            <a href="/stock" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
-            <a href="/admin/disasters" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/disasters') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Disasters</a>
-            <a href="/admin/donations" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/donations') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Donations</a>
-            <a href="/admin/users" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/users') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Users</a>
-            <a href="/items" class="px-2.5 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+            {% set admin_more_active = req_path.startswith('/hubs') or req_path.startswith('/stock') or req_path.startswith('/admin/disasters') or req_path.startswith('/admin/donations') or req_path.startswith('/admin/users') or req_path.startswith('/items') %}
+            <a href="/camps" {% if req_path.startswith('/camps') %}aria-current="page"{% endif %} class="inline-flex items-center min-h-[44px] px-2 lg:px-2.5 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Camps</a>
+            <a href="/priority/latest" {% if req_path.startswith('/priority') %}aria-current="page"{% endif %} class="inline-flex items-center min-h-[44px] px-2 lg:px-2.5 py-2 rounded-md transition {% if req_path.startswith('/priority') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Priority</a>
+            <a href="/allocation/latest" {% if req_path.startswith('/allocation') %}aria-current="page"{% endif %} class="inline-flex items-center min-h-[44px] px-2 lg:px-2.5 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocation</a>
+            <a href="/requests" {% if req_path.startswith('/requests') %}aria-current="page"{% endif %} class="inline-flex items-center min-h-[44px] px-2 lg:px-2.5 py-2 rounded-md transition {% if req_path.startswith('/requests') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Requests</a>
+            <a href="/admin/approvals" {% if req_path.startswith('/admin/approvals') %}aria-current="page"{% endif %} class="inline-flex items-center min-h-[44px] px-2 lg:px-2.5 py-2 rounded-md transition {% if req_path.startswith('/admin/approvals') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Approvals</a>
+            <div class="relative" id="admin-more-wrapper">
+              <button type="button"
+                      id="admin-more-btn"
+                      aria-expanded="false"
+                      aria-controls="admin-more-menu"
+                      aria-haspopup="true"
+                      class="inline-flex items-center min-h-[44px] gap-1 px-2 lg:px-2.5 py-2 rounded-md transition {% if admin_more_active %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">
+                <span>More</span>
+                <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+                </svg>
+              </button>
+              <div id="admin-more-menu"
+                   class="hidden absolute right-0 mt-2 w-52 rounded-lg bg-slate-900 border border-slate-700 shadow-xl py-1 z-50">
+                <a href="/hubs" {% if req_path.startswith('/hubs') %}aria-current="page"{% endif %} class="flex items-center min-h-[44px] px-4 text-sm font-medium transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white font-semibold{% else %}text-slate-200 hover:bg-slate-800 hover:text-white{% endif %}">Hubs</a>
+                <a href="/stock" {% if req_path.startswith('/stock') %}aria-current="page"{% endif %} class="flex items-center min-h-[44px] px-4 text-sm font-medium transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white font-semibold{% else %}text-slate-200 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
+                <a href="/admin/disasters" {% if req_path.startswith('/admin/disasters') %}aria-current="page"{% endif %} class="flex items-center min-h-[44px] px-4 text-sm font-medium transition {% if req_path.startswith('/admin/disasters') %}bg-slate-800 text-white font-semibold{% else %}text-slate-200 hover:bg-slate-800 hover:text-white{% endif %}">Disasters</a>
+                <a href="/admin/donations" {% if req_path.startswith('/admin/donations') %}aria-current="page"{% endif %} class="flex items-center min-h-[44px] px-4 text-sm font-medium transition {% if req_path.startswith('/admin/donations') %}bg-slate-800 text-white font-semibold{% else %}text-slate-200 hover:bg-slate-800 hover:text-white{% endif %}">Donations</a>
+                <a href="/admin/users" {% if req_path.startswith('/admin/users') %}aria-current="page"{% endif %} class="flex items-center min-h-[44px] px-4 text-sm font-medium transition {% if req_path.startswith('/admin/users') %}bg-slate-800 text-white font-semibold{% else %}text-slate-200 hover:bg-slate-800 hover:text-white{% endif %}">Users</a>
+                <a href="/items" {% if req_path.startswith('/items') %}aria-current="page"{% endif %} class="flex items-center min-h-[44px] px-4 text-sm font-medium transition {% if req_path.startswith('/items') %}bg-slate-800 text-white font-semibold{% else %}text-slate-200 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+              </div>
+            </div>
           {% elif nav_role == 'camp_officer' %}
             {% if nav_user.camp_id %}
-              <a href="/camps/{{ nav_user.camp_id }}/update" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps/') and req_path.endswith('/update') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
-              <a href="/camps/{{ nav_user.camp_id }}/allocations" class="px-3 py-2 rounded-md transition {% if req_path.endswith('/allocations') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Supplies Coming</a>
+              <a href="/camps/{{ nav_user.camp_id }}/update" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/camps/') and req_path.endswith('/update') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
+              <a href="/camps/{{ nav_user.camp_id }}/allocations" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path.endswith('/allocations') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Supplies Coming</a>
             {% else %}
-              <a href="/camps" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
-              <a href="/allocation" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
+              <a href="/camps" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/camps') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Camp</a>
+              <a href="/allocation" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
             {% endif %}
-            <a href="/requests" class="px-3 py-2 rounded-md transition {% if req_path == '/requests' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Requests</a>
-            <a href="/requests/new" class="px-3 py-2 rounded-md transition {% if req_path == '/requests/new' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">New Request</a>
-            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+            <a href="/requests" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path == '/requests' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Requests</a>
+            <a href="/requests/new" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path == '/requests/new' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">New Request</a>
+            <a href="/items" class="inline-flex items-center min-h-[44px] px-2 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% elif nav_role == 'hub_coordinator' %}
-            <a href="/stock" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
-            <a href="/hubs" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Active Hubs</a>
-            <a href="/allocation" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
-            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+            <a href="/stock" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/stock') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Hub Cockpit</a>
+            <a href="/hubs" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/hubs') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Active Hubs</a>
+            <a href="/allocation" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/allocation') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Allocations</a>
+            <a href="/items" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% elif nav_role == 'donor' %}
-            <a href="/donor/requirements" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/donor/requirements') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Open Needs &amp; Hubs</a>
-            <a href="/donations" class="px-3 py-2 rounded-md transition {% if req_path == '/donations' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">New Pledge</a>
-            <a href="/donor/history" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/donor/history') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Pledges</a>
-            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+            <a href="/donor/requirements" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/donor/requirements') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Open Needs &amp; Hubs</a>
+            <a href="/donations" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path == '/donations' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">New Pledge</a>
+            <a href="/donor/history" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/donor/history') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">My Pledges</a>
+            <a href="/items" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% else %}
-            <a href="/login" class="px-3 py-2 rounded-md transition {% if req_path == '/login' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Sign In</a>
-            <a href="/auth/accept-invite" class="px-3 py-2 rounded-md transition {% if req_path == '/auth/accept-invite' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Activate Invite</a>
-            <a href="/auth/register-donor" class="px-3 py-2 rounded-md transition {% if req_path == '/auth/register-donor' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Donor Sign Up</a>
-            <a href="/items" class="px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
+            <a href="/login" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path == '/login' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Sign In</a>
+            <a href="/auth/accept-invite" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path == '/auth/accept-invite' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Activate Invite</a>
+            <a href="/auth/register-donor" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path == '/auth/register-donor' %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Donor Sign Up</a>
+            <a href="/items" class="inline-flex items-center min-h-[44px] px-2.5 lg:px-3 py-2 rounded-md transition {% if req_path.startswith('/items') %}bg-slate-800 text-white{% else %}text-slate-300 hover:bg-slate-800 hover:text-white{% endif %}">Catalog</a>
           {% endif %}
         </nav>
 
@@ -97,9 +115,9 @@
           {% endif %}
 
           {% if nav_user %}
-            <div class="hidden sm:flex items-center gap-2 bg-slate-800/90 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs">
-              <span class="font-semibold text-slate-100 max-w-[140px] truncate">{{ nav_user.full_name or nav_user.username }}</span>
-              <span class="px-2 py-0.5 rounded-full font-semibold bg-sky-500/20 text-sky-200">
+            <div class="hidden sm:flex {% if nav_role == 'camp_officer' %}md:hidden lg:flex{% endif %} items-center gap-2 bg-slate-800/90 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs">
+              <span class="hidden xl:inline font-semibold text-slate-100 max-w-[140px] truncate">{{ nav_user.full_name or nav_user.username }}</span>
+              <span class="px-2 py-0.5 rounded-full font-semibold bg-sky-500/20 text-sky-200 whitespace-nowrap">
                 {% if nav_role == 'camp_officer' %}
                   {% if nav_user.camp_id %}Camp #{{ nav_user.camp_id }}{% else %}Unassigned Camp{% endif %}
                 {% elif nav_role == 'hub_coordinator' %}
@@ -135,7 +153,7 @@
     </div>
 
     {# ── Mobile Navigation Drawer (375px safe, >=44px targets) ─────────── #}
-    <div id="mobile-nav" class="hidden md:hidden border-t border-slate-800 bg-slate-900 px-4 py-3 space-y-1.5">
+    <div id="mobile-nav" class="hidden md:hidden max-h-[calc(100vh-4rem)] overflow-y-auto border-t border-slate-800 bg-slate-900 px-4 py-3 space-y-1.5">
       {% if nav_disaster %}
         <div class="px-3 py-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 rounded-lg">
           Active Disaster: {{ nav_disaster.name }}
@@ -272,6 +290,47 @@
           const expanded = btn.getAttribute("aria-expanded") === "true";
           btn.setAttribute("aria-expanded", String(!expanded));
           menu.classList.toggle("hidden");
+        });
+      }
+
+      const moreWrapper = document.getElementById("admin-more-wrapper");
+      const moreBtn = document.getElementById("admin-more-btn");
+      const moreMenu = document.getElementById("admin-more-menu");
+      if (moreWrapper && moreBtn && moreMenu) {
+        const closeMoreMenu = function (returnFocus) {
+          if (moreMenu.classList.contains("hidden")) {
+            return;
+          }
+          moreMenu.classList.add("hidden");
+          moreBtn.setAttribute("aria-expanded", "false");
+          if (returnFocus) {
+            moreBtn.focus();
+          }
+        };
+
+        moreBtn.addEventListener("click", function () {
+          const expanded = moreBtn.getAttribute("aria-expanded") === "true";
+          moreBtn.setAttribute("aria-expanded", String(!expanded));
+          moreMenu.classList.toggle("hidden");
+        });
+
+        document.addEventListener("click", function (event) {
+          if (!moreWrapper.contains(event.target)) {
+            closeMoreMenu(false);
+          }
+        });
+
+        document.addEventListener("keydown", function (event) {
+          if (event.key === "Escape" && !moreMenu.classList.contains("hidden")) {
+            event.preventDefault();
+            closeMoreMenu(true);
+          }
+        });
+
+        moreWrapper.addEventListener("focusout", function (event) {
+          if (event.relatedTarget && !moreWrapper.contains(event.relatedTarget)) {
+            closeMoreMenu(false);
+          }
         });
       }
 

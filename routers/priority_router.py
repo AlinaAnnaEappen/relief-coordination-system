@@ -154,7 +154,7 @@ def run_priority_calculation(
 
     try:
         with conn.cursor() as cur:
-            disaster_id = int(user.get("disaster_id") or get_active_disaster_id(cur))
+            disaster_id = int(get_active_disaster_id(cur))
             cur.execute(
                 """
                 SELECT
@@ -305,7 +305,7 @@ def get_latest_priority(
                 str(drow[0]) for drow in (cur.fetchall() or []) if drow and drow[0] is not None
             ]
 
-            disaster_id = int(user.get("disaster_id") or get_active_disaster_id(cur))
+            disaster_id = int(get_active_disaster_id(cur))
             cur.execute(
                 """
                 SELECT pr.run_id, pr.run_at, pr.weights_json, u.full_name, u.username
@@ -374,6 +374,7 @@ def get_latest_priority(
                     LEFT JOIN requests r
                         ON r.camp_id = c.camp_id
                        AND r.disaster_id = %s
+                       AND r.is_draft = FALSE
                        AND r.status IN ('pending', 'partially_allocated')
                     WHERE ps.run_id = %s
                     {district_predicate}

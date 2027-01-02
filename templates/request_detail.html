@@ -17,7 +17,7 @@
 
 <div class="space-y-5">
   <div>
-    <a href="/requests" class="inline-flex items-center gap-1 text-sm font-semibold text-sky-700 hover:text-sky-900">
+    <a href="/requests" class="inline-flex items-center min-h-[44px] gap-1 text-sm font-semibold text-sky-700 hover:text-sky-900">
       &larr; Back to Requests
     </a>
   </div>
@@ -118,7 +118,7 @@
   {# ── Officer Remarks ───────────────────────────────────────────────────── #}
   <div class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-1">
     <div class="text-xs font-bold uppercase tracking-wide text-slate-500">Officer Remarks (Plain Text)</div>
-    <p class="text-sm text-slate-800 whitespace-pre-wrap">{{ req.comment if req.comment else 'No specific comments provided.' }}</p>
+    <p class="text-sm text-slate-800 whitespace-pre-wrap break-words">{{ req.comment if req.comment else 'No specific comments provided.' }}</p>
     <p class="text-xs text-slate-400">Plain text only — not scored by the SAW priority engine.</p>
   </div>
 

@@ -27,6 +27,8 @@ from database import get_conn
 from deps import get_active_disaster_id, require_role
 from engines.forecast_engine import (
     COLD_START_MIN_UPDATES,
+    empty_forecast_metrics,
+    get_forecast_metrics,
     get_forecast_vs_actual,
     retrain_forecast_model,
 )
@@ -123,6 +125,13 @@ def _empty_dashboard_payload(
             "features": [],
         },
         "model": dict(empty_model),
+        "forecast_metrics": empty_forecast_metrics(disaster_id=None),
+        "approvals_pending": {
+            "items": 0,
+            "overrides": 0,
+            "unlisted": 0,
+            "total": 0,
+        },
         "district": district,
         "districts": list(districts or []),
         "include_standby": bool(include_standby),
@@ -575,6 +584,54 @@ def get_dashboard(
                     "count": payload["triage"]["unlisted_requests"],
                     "items": [dict(r) for r in unlist_rows],
                 },
+            }
+
+            # 6b2. Approvals queue badge counts (disaster-wide, matching approvals_router.py; graceful on error)
+            ap_items_rows = _safe_preview_query(
+                cur,
+                "dash_ap_items",
+                """
+                SELECT COUNT(*) AS cnt
+                FROM request_items ri
+                JOIN requests r ON ri.request_id = r.request_id
+                WHERE r.disaster_id = %s
+                  AND ri.approval_status = 'pending_approval'
+                  AND r.status <> 'cancelled';
+                """,
+                (active_did,),
+            )
+            ap_overrides_rows = _safe_preview_query(
+                cur,
+                "dash_ap_overrides",
+                """
+                SELECT COUNT(*) AS cnt
+                FROM requests r
+                WHERE r.disaster_id = %s
+                  AND r.escalated = TRUE
+                  AND r.emergency_override_approved = FALSE
+                  AND r.status IN ('pending', 'partially_allocated');
+                """,
+                (active_did,),
+            )
+            ap_unlisted_rows = _safe_preview_query(
+                cur,
+                "dash_ap_unlisted",
+                """
+                SELECT COUNT(*) AS cnt
+                FROM unlisted_item_requests uir
+                WHERE uir.disaster_id = %s
+                  AND uir.status = 'pending';
+                """,
+                (active_did,),
+            )
+            ap_items = int(_get_val(ap_items_rows[0], "cnt", 0, 0) or 0) if ap_items_rows else 0
+            ap_overrides = int(_get_val(ap_overrides_rows[0], "cnt", 0, 0) or 0) if ap_overrides_rows else 0
+            ap_unlisted = int(_get_val(ap_unlisted_rows[0], "cnt", 0, 0) or 0) if ap_unlisted_rows else 0
+            payload["approvals_pending"] = {
+                "items": ap_items,
+                "overrides": ap_overrides,
+                "unlisted": ap_unlisted,
+                "total": ap_items + ap_overrides + ap_unlisted,
             }
 
             # 6c. Donations KPI breakdown (active disaster; destination-district filtered when set)
@@ -1106,9 +1163,15 @@ def get_dashboard(
             if dist_pred
             else conn
         )
-        fva = get_forecast_vs_actual(fva_conn, active_did, target_date=resolved_date)
+        fva = get_forecast_vs_actual(
+            fva_conn,
+            active_did,
+            target_date=resolved_date,
+            wait_for_model=False,
+        )
         payload["forecast_vs_actual"] = fva
         payload["model"] = fva.get("model", payload["model"])
+        payload["forecast_metrics"] = get_forecast_metrics(conn, active_did)
 
     finally:
         conn.close()

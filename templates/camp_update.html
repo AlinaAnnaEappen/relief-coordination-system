@@ -172,12 +172,12 @@
       {% if user and user.role == 'admin' %}
         {# Admin-Only Override Tier & Master Details Accordion #}
         <details class="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 space-y-4">
-          <summary class="cursor-pointer text-sm font-bold text-amber-950 select-none">
+          <summary class="cursor-pointer text-sm font-bold text-amber-950 select-none min-h-[44px] flex items-center">
             Override Tier &amp; Admin Details (Admin Only)
           </summary>
 
           <div class="pt-3 space-y-4">
-            <label class="flex items-start gap-3 p-3 rounded-xl border border-amber-200 bg-white cursor-pointer">
+            <label class="flex items-start gap-3 min-h-[44px] p-3 rounded-xl border border-amber-200 bg-white cursor-pointer">
               <input type="checkbox" id="damage_override" name="damage_override" value="true"
                      {% if camp.damage_override %}checked{% endif %}
                      class="mt-1 h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500">

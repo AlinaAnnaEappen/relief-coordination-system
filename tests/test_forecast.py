@@ -1604,5 +1604,714 @@ class TestDay14RetrainAndConcurrency(unittest.TestCase):
         self.assertIs(get_blended_model(conn=conn, disaster_id=1), new_bundle)
 
 
+class _RolledBackForecastConnProxy:
+    """Wrap a real DB connection so commit() is a no-op and close() guards against reuse."""
+
+    def __init__(self, real_conn, *, track_close=False):
+        self._real = real_conn
+        self._track_close = track_close
+        self.closed = False
+        self.cursor_after_close_calls = 0
+
+    def cursor(self, *args, **kwargs):
+        if self._track_close and self.closed:
+            self.cursor_after_close_calls += 1
+            raise AssertionError("Background thread illegally used closed request connection!")
+        return self._real.cursor(*args, **kwargs)
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return self._real.rollback()
+
+    def close(self):
+        if self._track_close:
+            self.closed = True
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class TestDay19DashboardForecastMetrics(unittest.TestCase):
+    """Day 19: non-blocking per-disaster QRF evaluation metrics on /dashboard (JSON + template context)."""
+
+    def setUp(self):
+        clear_model_cache()
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+
+    def tearDown(self):
+        from engines.forecast_engine import wait_for_forecast_metrics
+
+        wait_for_forecast_metrics(timeout=15.0)
+        warmup_t = getattr(forecast_engine, "_WARMUP_THREAD", None)
+        if warmup_t is not None and warmup_t.is_alive():
+            warmup_t.join(timeout=15.0)
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+        clear_model_cache()
+
+    @staticmethod
+    def _build_dashboard_app():
+        from routers import dashboard_router
+
+        app = FastAPI()
+        app.include_router(dashboard_router.router)
+        return app, dashboard_router
+
+    @staticmethod
+    def _guard_scratch_db(cur, test_case):
+        cur.execute("SELECT current_database();")
+        db_name = str(cur.fetchone()[0])
+        if db_name == "relief_phase2":
+            test_case.skipTest("Safety guard: Day 19 DB tests run on scratch DB only.")
+        return db_name
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_cold_dashboard_under_1s_calculating_then_populated_with_separate_db_conn(self):
+        import database
+        from engines.forecast_engine import get_forecast_metrics, wait_for_forecast_metrics
+
+        config.DEV_BYPASS_LOGIN = True
+        app, dashboard_router = self._build_dashboard_app()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                active_did = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM requests r
+                    JOIN request_items ri ON r.request_id = ri.request_id
+                    WHERE r.disaster_id = %s
+                      AND r.status <> 'cancelled'
+                      AND r.is_draft = FALSE
+                      AND ri.approval_status <> 'rejected';
+                    """,
+                    (active_did,),
+                )
+                if int(cur.fetchone()[0]) != 0:
+                    self.skipTest("Active disaster already has request rows; dedicated isolated M=0 checked separately.")
+
+            req_proxy_1 = _RolledBackForecastConnProxy(conn, track_close=True)
+            req_proxy_2 = _RolledBackForecastConnProxy(conn, track_close=True)
+            req_proxy_3 = _RolledBackForecastConnProxy(conn, track_close=True)
+            req_iter = iter([req_proxy_1, req_proxy_2, req_proxy_3])
+
+            captured_ctx = {}
+            orig_tmpl = dashboard_router.templates.TemplateResponse
+
+            def _capture_template(*args, **kwargs):
+                ctx = kwargs.get("context") or (args[2] if len(args) > 2 else {})
+                captured_ctx.update(ctx)
+                return orig_tmpl(*args, **kwargs)
+
+            class _TrackingBgConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.close_calls = 0
+
+                def cursor(self, *args, **kwargs):
+                    return self._inner.cursor(*args, **kwargs)
+
+                def close(self):
+                    self.close_calls += 1
+                    return self._inner.close()
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            bg_conns_seen = []
+            orig_db_get_conn = database.get_conn
+
+            def _spy_bg_get_conn():
+                wrapped = _TrackingBgConn(orig_db_get_conn())
+                bg_conns_seen.append(wrapped)
+                return wrapped
+
+            with (
+                patch.object(dashboard_router, "get_conn", side_effect=lambda: next(req_iter)),
+                patch.object(database, "get_conn", side_effect=_spy_bg_get_conn),
+                patch.object(dashboard_router.templates, "TemplateResponse", side_effect=_capture_template),
+            ):
+                client = TestClient(app)
+
+                # 1) Cold /dashboard must NEVER block (< 1 s) and returns "calculating" with null metrics
+                t_cold = time.perf_counter()
+                cold_resp = client.get("/dashboard?format=json")
+                cold_ms = (time.perf_counter() - t_cold) * 1000.0
+                self.assertEqual(cold_resp.status_code, 200, cold_resp.text)
+                self.assertTrue(req_proxy_1.closed)
+                self.assertLess(cold_ms, 1000.0, f"Cold /dashboard took {cold_ms:.2f} ms (>= 1000 ms)")
+                cold_body = cold_resp.json()
+                json.dumps(cold_body, allow_nan=False)
+
+                fm_cold = cold_body["forecast_metrics"]
+                self.assertEqual(fm_cold["disaster_id"], active_did)
+                self.assertEqual(fm_cold["evaluated_on"], "calculating")
+                self.assertIn("calculating", fm_cold["data_label"].lower())
+                self.assertIsNone(fm_cold["qrf_mae"])
+                self.assertIsNone(fm_cold["baseline_mae"])
+                self.assertIsNone(fm_cold["interval_coverage_80"])
+
+                # 2) Background worker finishes using its OWN DB connection (never req_proxy_1)
+                self.assertTrue(wait_for_forecast_metrics(active_did, timeout=15.0))
+                warmup_t = getattr(forecast_engine, "_WARMUP_THREAD", None)
+                if warmup_t is not None and warmup_t.is_alive():
+                    warmup_t.join(timeout=15.0)
+                self.assertEqual(req_proxy_1.cursor_after_close_calls, 0)
+                self.assertGreaterEqual(len(bg_conns_seen), 1)
+                for bg_c in bg_conns_seen:
+                    self.assertIsNot(bg_c._inner, req_proxy_1)
+                    self.assertIsNot(bg_c._inner, conn)
+                    self.assertGreaterEqual(bg_c.close_calls, 1)
+
+                # 3) Later /dashboard (JSON + template context) returns cached M=0 synthetic metrics < 1 s
+                with (
+                    patch.object(forecast_engine, "evaluate_models", wraps=forecast_engine.evaluate_models) as spy_eval,
+                    patch.object(forecast_engine, "train_qrf", wraps=forecast_engine.train_qrf) as spy_train,
+                ):
+                    t0 = time.perf_counter()
+                    warm_json = client.get("/dashboard?format=json")
+                    warm_json_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertEqual(warm_json.status_code, 200)
+                    fm = warm_json.json()["forecast_metrics"]
+                    json.dumps(warm_json.json(), allow_nan=False)
+
+                    self.assertEqual(fm["disaster_id"], active_did)
+                    self.assertTrue(fm["qrf_usable"])
+                    self.assertEqual(fm["synthetic_rows"], 9800)
+                    self.assertEqual(fm["real_pilot_rows"], 0)
+                    self.assertTrue(fm["is_synthetic"])
+                    self.assertEqual(fm["evaluated_on"], "synthetic_only")
+                    self.assertIn("synthetic", fm["data_label"].lower())
+                    self.assertIn("not real", fm["data_label"].lower())
+                    self.assertIn("synthetic", fm["disclosure"].lower())
+                    self.assertIn("not real", fm["disclosure"].lower())
+                    self.assertIsNotNone(fm["qrf_mae"])
+                    self.assertIsNotNone(fm["baseline_mae"])
+                    self.assertIsNotNone(fm["interval_coverage_80"])
+                    self.assertTrue(math.isfinite(fm["qrf_mae"]))
+                    self.assertTrue(math.isfinite(fm["baseline_mae"]))
+                    self.assertTrue(math.isfinite(fm["interval_coverage_80"]))
+
+                    t1 = time.perf_counter()
+                    warm_html = client.get("/dashboard", headers={"Accept": "text/html"})
+                    warm_html_ms = (time.perf_counter() - t1) * 1000.0
+                    self.assertEqual(warm_html.status_code, 200)
+                    self.assertEqual(captured_ctx.get("forecast_metrics"), fm)
+                    self.assertEqual(spy_eval.call_count, 0)
+                    self.assertEqual(spy_train.call_count, 0)
+                    self.assertLess(warm_json_ms, 1000.0, f"Warm JSON /dashboard took {warm_json_ms:.2f} ms")
+                    self.assertLess(warm_html_ms, 1000.0, f"Warm HTML /dashboard took {warm_html_ms:.2f} ms")
+                    print(
+                        f"[DAY19 TIMING] M=0 cold={cold_ms:.2f}ms "
+                        f"warm_json={warm_json_ms:.2f}ms warm_html={warm_html_ms:.2f}ms"
+                    )
+
+                req_proxy_4 = _RolledBackForecastConnProxy(conn, track_close=True)
+                self.assertEqual(get_forecast_metrics(req_proxy_4, active_did), fm)
+        finally:
+            conn.rollback()
+            conn.close()
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_background_eval_one_per_disaster_and_failure_handling_no_shared_conn(self):
+        import database
+        from engines.forecast_engine import get_forecast_metrics, wait_for_forecast_metrics
+
+        config.DEV_BYPASS_LOGIN = True
+        app, dashboard_router = self._build_dashboard_app()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                active_did = int(cur.fetchone()[0])
+
+            req_proxy = _RolledBackForecastConnProxy(conn, track_close=True)
+            bg_proxy = _RolledBackForecastConnProxy(conn, track_close=False)
+            started_evt = threading.Event()
+            release_evt = threading.Event()
+            real_eval = forecast_engine.evaluate_models
+            eval_calls = 0
+
+            def _slow_eval(*args, **kwargs):
+                nonlocal eval_calls
+                eval_calls += 1
+                started_evt.set()
+                release_evt.wait(timeout=10.0)
+                return real_eval(*args, **kwargs)
+
+            with (
+                patch.object(dashboard_router, "get_conn", side_effect=lambda: _RolledBackForecastConnProxy(conn, track_close=True)),
+                patch.object(database, "get_conn", return_value=bg_proxy),
+                patch.object(forecast_engine, "evaluate_models", side_effect=_slow_eval),
+            ):
+                client = TestClient(app)
+                results = []
+                for _ in range(5):
+                    r = client.get("/dashboard?format=json")
+                    self.assertEqual(r.status_code, 200)
+                    results.append(r.json()["forecast_metrics"]["evaluated_on"])
+
+                self.assertEqual(results, ["calculating"] * 5)
+                self.assertTrue(started_evt.wait(timeout=5.0))
+                # Wait briefly to verify no 2nd background evaluation starts for the same disaster
+                time.sleep(0.05)
+                self.assertEqual(eval_calls, 1)
+                self.assertIn((active_did, 42, 14, 50), forecast_engine._IN_FLIGHT_EVAL_METRICS)
+                release_evt.set()
+                self.assertTrue(wait_for_forecast_metrics(active_did, timeout=15.0))
+                self.assertEqual(eval_calls, 1)
+
+            # Next request sees cached results after 1 background run
+            with patch.object(forecast_engine, "evaluate_models", side_effect=AssertionError("Should hit cache")):
+                cached_fm = get_forecast_metrics(req_proxy, active_did)
+            self.assertEqual(cached_fm["evaluated_on"], "synthetic_only")
+
+            # Failure handling 1: background evaluate_models raises RuntimeError
+            clear_model_cache()
+            with (
+                patch.object(database, "get_conn", return_value=bg_proxy),
+                patch.object(forecast_engine, "evaluate_models", side_effect=RuntimeError("eval boom")),
+            ):
+                req_fail = _RolledBackForecastConnProxy(conn, track_close=True)
+                first = get_forecast_metrics(req_fail, active_did)
+                req_fail.close()
+                self.assertEqual(first["evaluated_on"], "calculating")
+                self.assertTrue(wait_for_forecast_metrics(active_did, timeout=15.0))
+                self.assertEqual(req_fail.cursor_after_close_calls, 0)
+                self.assertEqual(forecast_engine._IN_FLIGHT_EVAL_METRICS, {})
+
+                second = get_forecast_metrics(req_proxy, active_did)
+                json.dumps(second, allow_nan=False)
+                self.assertEqual(second["evaluated_on"], "unavailable")
+                self.assertIsNone(second["qrf_mae"])
+                self.assertIsNone(second["baseline_mae"])
+                self.assertIsNone(second["interval_coverage_80"])
+                self.assertIn("eval boom", second["real_data_error"])
+
+            # Failure handling 2: background DB connection failure does not crash or hang
+            clear_model_cache()
+            with patch.object(database, "get_conn", side_effect=OSError("pool down")):
+                first_db_err = get_forecast_metrics(req_proxy, active_did)
+                self.assertEqual(first_db_err["evaluated_on"], "calculating")
+                self.assertTrue(wait_for_forecast_metrics(active_did, timeout=15.0))
+                self.assertEqual(forecast_engine._IN_FLIGHT_EVAL_METRICS, {})
+
+                second_db_err = get_forecast_metrics(req_proxy, active_did)
+                json.dumps(second_db_err, allow_nan=False)
+                self.assertEqual(second_db_err["evaluated_on"], "unavailable")
+                self.assertIsNone(second_db_err["qrf_mae"])
+                self.assertIn("pool down", second_db_err["real_data_error"])
+        finally:
+            conn.rollback()
+            conn.close()
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_dashboard_metrics_m_gt_zero_and_refresh_on_retrain(self):
+        import database
+        from engines.forecast_engine import wait_for_forecast_metrics
+
+        config.DEV_BYPASS_LOGIN = True
+        app, dashboard_router = self._build_dashboard_app()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status, started_at) VALUES ('D19 Pilot Blend', 'flood', 'active', CURRENT_DATE - 3) RETURNING disaster_id;"
+                )
+                d_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT camp_id FROM camps ORDER BY camp_id ASC LIMIT 3;")
+                cids = [int(r[0]) for r in cur.fetchall()]
+                self.assertGreaterEqual(len(cids), 3)
+
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+
+                cur.execute("SELECT item_id FROM items WHERE item_code = 'FW01' AND active = TRUE LIMIT 1;")
+                item_id = int(cur.fetchone()[0])
+
+                for cid in cids:
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 120, 3);",
+                        (d_id, cid),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO camp_daily_updates (
+                            disaster_id, camp_id, updated_by, update_date, occupancy,
+                            children_count, elderly_count, pregnant_count, disabled_count,
+                            damage_level, access_difficulty
+                        )
+                        VALUES (%s, %s, %s, CURRENT_DATE - 1, 120, 20, 10, 2, 2, 3, 2);
+                        """,
+                        (d_id, cid, uid),
+                    )
+                    cur.execute(
+                        "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, created_at) VALUES (%s, %s, %s, 'pending', FALSE, now()) RETURNING request_id;",
+                        (d_id, cid, uid),
+                    )
+                    req_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO request_items (request_id, item_id, qty_requested, approval_status) VALUES (%s, %s, 360, 'approved');",
+                        (req_id, item_id),
+                    )
+
+            req_proxy = _RolledBackForecastConnProxy(conn, track_close=True)
+            bg_proxy = _RolledBackForecastConnProxy(conn, track_close=False)
+            with (
+                patch.object(dashboard_router, "get_conn", side_effect=lambda: _RolledBackForecastConnProxy(conn, track_close=True)),
+                patch.object(database, "get_conn", return_value=bg_proxy),
+            ):
+                client = TestClient(app)
+
+                # Non-blocking background evaluation also works cleanly for M > 0
+                cold_m_resp = client.get("/dashboard?format=json")
+                self.assertEqual(cold_m_resp.status_code, 200)
+                self.assertEqual(cold_m_resp.json()["forecast_metrics"]["evaluated_on"], "calculating")
+                self.assertTrue(wait_for_forecast_metrics(d_id, timeout=15.0))
+                warm_m_resp = client.get("/dashboard?format=json")
+                self.assertEqual(warm_m_resp.status_code, 200)
+                warm_fm = warm_m_resp.json()["forecast_metrics"]
+                self.assertGreater(warm_fm["real_pilot_rows"], 0)
+                self.assertEqual(warm_fm["evaluated_on"], "blended_synthetic_and_pilot")
+
+                # Add another item request and refresh via /admin/forecast/retrain
+                with conn.cursor() as cur:
+                    cur.execute("SELECT item_id FROM items WHERE item_code = 'FW02' AND active = TRUE LIMIT 1;")
+                    fw02_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, created_at) VALUES (%s, %s, %s, 'pending', FALSE, now()) RETURNING request_id;",
+                        (d_id, cids[0], uid),
+                    )
+                    req2_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO request_items (request_id, item_id, qty_requested, approval_status) VALUES (%s, %s, 60, 'approved');",
+                        (req2_id, fw02_id),
+                    )
+
+                retrain_resp = client.post("/admin/forecast/retrain")
+                self.assertEqual(retrain_resp.status_code, 200, retrain_resp.text)
+                rb = retrain_resp.json()
+                json.dumps(rb, allow_nan=False)
+                self.assertEqual(rb["status"], "retrained")
+                self.assertGreater(rb["training_rows"]["real"], warm_fm["real_pilot_rows"])
+
+                with patch.object(forecast_engine, "evaluate_models", wraps=forecast_engine.evaluate_models) as spy_eval:
+                    dash_resp = client.get("/dashboard?format=json")
+                    self.assertEqual(dash_resp.status_code, 200, dash_resp.text)
+                    self.assertEqual(spy_eval.call_count, 0)
+
+                fm = dash_resp.json()["forecast_metrics"]
+                json.dumps(dash_resp.json(), allow_nan=False)
+                self.assertEqual(fm["disaster_id"], d_id)
+                self.assertEqual(fm["model_version"], rb["model_version"])
+                self.assertEqual(fm["synthetic_rows"], 9800)
+                self.assertEqual(fm["real_pilot_rows"], rb["training_rows"]["real"])
+                self.assertEqual(fm["evaluated_on"], "blended_synthetic_and_pilot")
+                self.assertIn("real pilot", fm["data_label"].lower())
+                self.assertIn("camp_daily_updates", fm["disclosure"])
+                self.assertTrue(math.isfinite(fm["qrf_mae"]))
+                self.assertTrue(math.isfinite(fm["baseline_mae"]))
+                self.assertTrue(math.isfinite(fm["interval_coverage_80"]))
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_dashboard_metrics_qrf_unavailable_non_finite_and_no_active_disaster(self):
+        import database
+        from engines.forecast_engine import (
+            empty_forecast_metrics,
+            get_forecast_metrics,
+            wait_for_forecast_metrics,
+        )
+
+        config.DEV_BYPASS_LOGIN = True
+        app, dashboard_router = self._build_dashboard_app()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute("SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;")
+                did = int(cur.fetchone()[0])
+
+            proxy = _RolledBackForecastConnProxy(conn, track_close=True)
+            bg_proxy = _RolledBackForecastConnProxy(conn, track_close=False)
+            with (
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(forecast_engine, "qrf_usable", return_value=False),
+            ):
+                resp = TestClient(app).get("/dashboard?format=json")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            body = resp.json()
+            json.dumps(body, allow_nan=False)
+            fm = body["forecast_metrics"]
+            self.assertEqual(fm["disaster_id"], did)
+            self.assertFalse(fm["qrf_usable"])
+            self.assertIsNone(fm["qrf_mae"])
+            self.assertIsNone(fm["baseline_mae"])
+            self.assertIsNone(fm["interval_coverage_80"])
+            self.assertEqual(fm["evaluated_on"], "unavailable")
+            self.assertIn("unavailable", fm["disclosure"].lower())
+            self.assertEqual(forecast_engine._IN_FLIGHT_EVAL_METRICS, {})
+
+            # Non-finite NaN / Inf values from background evaluate_models must serialize to null
+            nan_eval = {
+                "is_synthetic": True,
+                "split_strategy": "camp_wise_holdout",
+                "train_rows": 100,
+                "holdout_rows": 20,
+                "qrf_mae": float("nan"),
+                "baseline_mae": float("inf"),
+                "interval_coverage_80": float("-inf"),
+            }
+            req_nan = _RolledBackForecastConnProxy(conn, track_close=False)
+            with (
+                patch.object(database, "get_conn", return_value=bg_proxy),
+                patch.object(forecast_engine, "evaluate_models", return_value=nan_eval),
+            ):
+                first = get_forecast_metrics(req_nan, did)
+                self.assertEqual(first["evaluated_on"], "calculating")
+                self.assertTrue(wait_for_forecast_metrics(did, timeout=15.0))
+                sanitized = get_forecast_metrics(req_nan, did)
+            json.dumps(sanitized, allow_nan=False)
+            self.assertIsNone(sanitized["qrf_mae"])
+            self.assertIsNone(sanitized["baseline_mae"])
+            self.assertIsNone(sanitized["interval_coverage_80"])
+            self.assertEqual(sanitized["evaluated_on"], "unavailable")
+
+            # Empty / no active disaster helper check
+            empty_obj = empty_forecast_metrics(None)
+            json.dumps(empty_obj, allow_nan=False)
+            self.assertIsNone(empty_obj["qrf_mae"])
+            self.assertIsNone(empty_obj["baseline_mae"])
+            self.assertIsNone(empty_obj["interval_coverage_80"])
+            self.assertEqual(empty_obj["synthetic_rows"], 0)
+            self.assertEqual(empty_obj["real_pilot_rows"], 0)
+            self.assertEqual(empty_obj["evaluated_on"], "unavailable")
+        finally:
+            conn.rollback()
+            conn.close()
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_dashboard_metrics_second_disaster_isolated_cache(self):
+        import database
+        from engines.forecast_engine import wait_for_forecast_metrics
+
+        config.DEV_BYPASS_LOGIN = True
+        app, dashboard_router = self._build_dashboard_app()
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute("UPDATE disasters SET status = 'closed' WHERE status = 'active';")
+                cur.execute(
+                    "INSERT INTO disasters (name, disaster_type, status, started_at) VALUES ('D19 D1 Clean', 'flood', 'active', CURRENT_DATE - 2) RETURNING disaster_id;"
+                )
+                d1_id = int(cur.fetchone()[0])
+
+                cur.execute("SELECT camp_id FROM camps ORDER BY camp_id ASC LIMIT 1;")
+                cid = int(cur.fetchone()[0])
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+                cur.execute("SELECT item_id FROM items WHERE item_code = 'FW01' AND active = TRUE LIMIT 1;")
+                item_id = int(cur.fetchone()[0])
+
+            bg_proxy = _RolledBackForecastConnProxy(conn, track_close=False)
+            with (
+                patch.object(dashboard_router, "get_conn", side_effect=lambda: _RolledBackForecastConnProxy(conn, track_close=True)),
+                patch.object(database, "get_conn", return_value=bg_proxy),
+            ):
+                client = TestClient(app)
+                r1_cold = client.get("/dashboard?format=json")
+                self.assertEqual(r1_cold.status_code, 200)
+                self.assertEqual(r1_cold.json()["forecast_metrics"]["evaluated_on"], "calculating")
+                self.assertTrue(wait_for_forecast_metrics(d1_id, timeout=15.0))
+                r1 = client.get("/dashboard?format=json")
+                self.assertEqual(r1.status_code, 200)
+                fm1 = r1.json()["forecast_metrics"]
+                self.assertEqual(fm1["disaster_id"], d1_id)
+                self.assertEqual(fm1["real_pilot_rows"], 0)
+                self.assertEqual(fm1["evaluated_on"], "synthetic_only")
+
+                # Switch active disaster to Disaster 2 with M > 0 real pilot rows
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE disasters SET status = 'closed' WHERE disaster_id = %s;", (d1_id,))
+                    cur.execute(
+                        "INSERT INTO disasters (name, disaster_type, status, started_at) VALUES ('D19 D2 Pilot', 'cyclone', 'active', CURRENT_DATE - 2) RETURNING disaster_id;"
+                    )
+                    d2_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level) VALUES (%s, %s, 'open', 100, 3);",
+                        (d2_id, cid),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO camp_daily_updates (
+                            disaster_id, camp_id, updated_by, update_date, occupancy,
+                            children_count, elderly_count, pregnant_count, disabled_count,
+                            damage_level, access_difficulty
+                        )
+                        VALUES (%s, %s, %s, CURRENT_DATE - 1, 100, 15, 5, 1, 1, 3, 2);
+                        """,
+                        (d2_id, cid, uid),
+                    )
+                    cur.execute(
+                        "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, created_at) VALUES (%s, %s, %s, 'pending', FALSE, now()) RETURNING request_id;",
+                        (d2_id, cid, uid),
+                    )
+                    req_id = int(cur.fetchone()[0])
+                    cur.execute(
+                        "INSERT INTO request_items (request_id, item_id, qty_requested, approval_status) VALUES (%s, %s, 250, 'approved');",
+                        (req_id, item_id),
+                    )
+
+                r2_cold = client.get("/dashboard?format=json")
+                self.assertEqual(r2_cold.status_code, 200)
+                self.assertEqual(r2_cold.json()["forecast_metrics"]["evaluated_on"], "calculating")
+                self.assertTrue(wait_for_forecast_metrics(d2_id, timeout=15.0))
+                r2 = client.get("/dashboard?format=json")
+                self.assertEqual(r2.status_code, 200)
+                fm2 = r2.json()["forecast_metrics"]
+                self.assertEqual(fm2["disaster_id"], d2_id)
+                self.assertGreater(fm2["real_pilot_rows"], 0)
+                self.assertEqual(fm2["evaluated_on"], "blended_synthetic_and_pilot")
+
+                # Switch back to Disaster 1 -> cached M = 0 metrics still served with zero extra evaluate_models calls
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE disasters SET status = 'closed' WHERE disaster_id = %s;", (d2_id,))
+                    cur.execute("UPDATE disasters SET status = 'active' WHERE disaster_id = %s;", (d1_id,))
+
+                with patch.object(forecast_engine, "evaluate_models", wraps=forecast_engine.evaluate_models) as spy_eval:
+                    r1_again = client.get("/dashboard?format=json")
+                    self.assertEqual(r1_again.status_code, 200)
+                    self.assertEqual(spy_eval.call_count, 0)
+                self.assertEqual(r1_again.json()["forecast_metrics"], fm1)
+        finally:
+            conn.rollback()
+            conn.close()
+
+
+class TestDay21QrfScaleAndReproducibility(unittest.TestCase):
+    """Day 21: 1,000-camp QRF cold/warm latency, pilot/synthetic separation, and reproducibility."""
+
+    def setUp(self):
+        clear_model_cache()
+
+    def tearDown(self):
+        clear_model_cache()
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_1000_camp_qrf_batch_cold_and_warm_reproducible_and_pilot_separation(self):
+        from engines.forecast_engine import get_forecast_vs_actual
+
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                db_name = str(cur.fetchone()[0])
+                if db_name == "relief_phase2":
+                    self.skipTest("Safety guard: Day 21 DB benchmark runs on scratch DB only.")
+
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                active_did = int(cur.fetchone()[0])
+
+                # Keep synthetic vs real pilot counts explicitly separate
+                pilot_info = load_training_data(conn=conn, disaster_id=active_did)
+                self.assertEqual(pilot_info["n_synthetic"], 9800)
+                self.assertGreaterEqual(pilot_info["n_real"], 0)
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE dc.camp_id IS NULL
+                    ORDER BY c.camp_id ASC
+                    LIMIT 1000;
+                    """,
+                    (active_did,),
+                )
+                cids = [int(r[0]) for r in cur.fetchall()]
+                self.assertEqual(len(cids), 1000)
+
+                for idx, cid in enumerate(cids):
+                    occ = 50 + (idx % 450)
+                    dmg = 1 + (idx % 5)
+                    acc = 1 + (idx % 5)
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, access_difficulty) VALUES (%s, %s, 'open', %s, %s, %s);",
+                        (active_did, cid, occ, dmg, acc),
+                    )
+                    for d_off in range(3):
+                        cur.execute(
+                            """
+                            INSERT INTO camp_daily_updates (
+                                disaster_id, camp_id, update_date, occupancy,
+                                children_count, elderly_count, pregnant_count, disabled_count,
+                                damage_level, access_difficulty
+                            )
+                            VALUES (%s, %s, CURRENT_DATE - %s, %s, %s, %s, 2, 2, %s, %s);
+                            """,
+                            (active_did, cid, 2 - d_off, occ, occ // 5, occ // 10, dmg, acc),
+                        )
+
+            proxy = _RolledBackForecastConnProxy(conn)
+            clear_model_cache()
+            t0 = time.perf_counter()
+            cold_res = get_forecast_vs_actual(proxy, active_did, wait_for_model=True)
+            cold_ms = (time.perf_counter() - t0) * 1000.0
+
+            t1 = time.perf_counter()
+            warm_res_1 = get_forecast_vs_actual(proxy, active_did, wait_for_model=True)
+            warm_1_ms = (time.perf_counter() - t1) * 1000.0
+
+            t2 = time.perf_counter()
+            warm_res_2 = get_forecast_vs_actual(proxy, active_did, wait_for_model=True)
+            warm_2_ms = (time.perf_counter() - t2) * 1000.0
+
+            print(
+                f"[DAY21 QRF 1000 BENCH] db={db_name} open_camps={warm_res_1['totals']['n_open_camps']} "
+                f"qrf_camps={warm_res_1['items'][0]['camps_by_source']['qrf']} "
+                f"cold={cold_ms:.2f}ms warm1={warm_1_ms:.2f}ms warm2={warm_2_ms:.2f}ms"
+            )
+
+            self.assertGreaterEqual(int(warm_res_1["totals"]["n_open_camps"]), 1000)
+            self.assertEqual(len(warm_res_1["items"]), 14)
+            self.assertGreaterEqual(int(warm_res_1["items"][0]["camps_by_source"]["qrf"]), 1000)
+            # Identical results across cold and repeated warm runs
+            self.assertEqual(cold_res["items"], warm_res_1["items"])
+            self.assertEqual(warm_res_1["items"], warm_res_2["items"])
+            self.assertEqual(warm_res_1["totals"], warm_res_2["totals"])
+            # Generous ceilings to avoid flakiness on slower laptops
+            self.assertLess(cold_ms, 30000.0)
+            self.assertLess(warm_1_ms, 10000.0)
+            self.assertLess(warm_2_ms, 10000.0)
+
+            # Reproducibility across two evaluate_models(seed=42) runs
+            e1 = evaluate_models(seed=42)
+            e2 = evaluate_models(seed=42)
+            self.assertEqual(e1["qrf_mae"], e2["qrf_mae"])
+            self.assertEqual(e1["baseline_mae"], e2["baseline_mae"])
+            self.assertEqual(e1["interval_coverage_80"], e2["interval_coverage_80"])
+            self.assertEqual(e1["qrf_pinball_loss"], e2["qrf_pinball_loss"])
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

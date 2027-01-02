@@ -40,7 +40,7 @@
       {% endfor %}
     </div>
 
-    <form method="get" action="/admin/donations" class="flex items-center gap-2">
+    <form method="get" action="/admin/donations" class="flex flex-wrap items-center gap-2">
       <input type="hidden" name="status" value="{{ selected_status }}">
       <label for="dest-filter" class="text-xs font-semibold text-slate-700 shrink-0">Destination:</label>
       <select id="dest-filter" name="destination_type" onchange="this.form.submit()"
@@ -71,7 +71,7 @@
               <div class="text-sm font-semibold text-slate-900 mt-1">
                 {{ d.camp_name if d.destination_type == 'camp' else d.hub_name }}
               </div>
-              <div class="text-xs text-slate-500">Donor: {{ d.donor_name }} (@{{ d.donor_username }})</div>
+              <div class="text-xs text-slate-500 break-words">Donor: {{ d.donor_name }} (@{{ d.donor_username }})</div>
             </div>
             <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0
               {% if d.status == 'received' %}bg-emerald-100 text-emerald-800

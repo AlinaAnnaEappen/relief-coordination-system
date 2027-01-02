@@ -2,21 +2,21 @@
 
 ## 1. Non-Destructive One-Command Reset
 
-Run this before starting the demo (keeps all `6,377` permanent shelters and `196` catalog items intact while resetting only `disaster_id = 1` operational tables inside a single transaction):
+> [!IMPORTANT]
+> **Target Database Guard (`relief_demo` only):** `seed/demo_scenario.py --reset` enforces `REQUIRED_DEMO_DB = "relief_demo"` (`_assert_demo_target`) and requires `--confirm-db relief_demo`. It refuses to run unless both `--confirm-db` and `SELECT current_database()` equal `'relief_demo'`. Do **not** edit `.env` to point `--reset` at any other database.
+
+1. **Back up `relief_demo` first** (into the git-ignored `backups/` folder):
 
 ```powershell
-python seed/demo_scenario.py --reset
+& "C:\Program Files\PostgreSQL\16\bin\pg_dump.exe" -U postgres -Fc -f backups\relief_demo_before_reset.dump relief_demo
 ```
 
-To target a scratch database for testing without modifying `.env`, override `DATABASE_URL` for that single shell session/process:
+2. **Verify `DATABASE_URL` points to `relief_demo` and run the guarded reset** (keeps all `6,377` permanent shelters and `196` catalog items intact while resetting only `disaster_id = 1` operational tables inside a single transaction):
 
 ```powershell
-$env:DATABASE_URL = "postgresql://postgres:<password>@localhost:5432/relief_demo_scratch"
-python seed/demo_scenario.py --reset
+$env:DATABASE_URL = "postgresql://postgres:<password>@localhost:5432/relief_demo"
+python seed/demo_scenario.py --reset --confirm-db relief_demo
 ```
-
-> [!WARNING]
-> **Reset Guard Pending (Member D):** `seed/demo_scenario.py --reset` does **not** yet restrict which database name can be reset. It wipes the `disaster_id = 1` operational tables in whichever database `DATABASE_URL` points to. Always verify `DATABASE_URL` before running `--reset` so you do not overwrite a shared/production database.
 
 ---
 

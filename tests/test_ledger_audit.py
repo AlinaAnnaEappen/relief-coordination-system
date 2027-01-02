@@ -553,10 +553,10 @@ class TestLedgerDeltaAuditPostgres(unittest.TestCase):
 
         self._run_with_rollback(_body)
 
-    def test_ledger_delta_close_camp_known_batch_divergence_finding(self):
+    def test_ledger_delta_close_camp_restores_batches(self):
         """
-        close_camp writes balanced stock + stock_movements refund deltas when cancelling
-        planned allocations, without restoring stock_batches (KNOWN FINDING: stock vs batches divergence).
+        close_camp writes balanced stock, stock_movements, and stock_batches refund
+        deltas when cancelling planned allocations linked via allocation_batches.
         """
 
         def _body(real_conn, test_conn, ctx):
@@ -617,19 +617,10 @@ class TestLedgerDeltaAuditPostgres(unittest.TestCase):
                     snap,
                     ["allocation_cancel_refund"],
                     "close_camp",
-                    check_batch_parity=False,
+                    check_batch_parity=True,
                 )
                 self.assertEqual(stock_delta, 20)
-                self.assertEqual(
-                    batch_delta,
-                    0,
-                    "KNOWN FINDING (close_camp): refunds stock.qty_available without restoring stock_batches.qty_remaining",
-                )
-                self.assertNotEqual(
-                    stock_delta,
-                    batch_delta,
-                    "KNOWN FINDING (close_camp): stock-versus-batches divergence expected",
-                )
+                self.assertEqual(batch_delta, 20)
 
         self._run_with_rollback(_body)
 

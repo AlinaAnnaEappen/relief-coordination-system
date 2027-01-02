@@ -141,29 +141,29 @@
       <section class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
         <h2 class="text-base font-bold text-slate-900 border-b border-slate-100 pb-2">Shelter Metadata</h2>
         <dl class="space-y-2 text-sm">
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">District</dt><dd class="font-medium text-slate-900 text-right">{{ camp.district }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">LSG / Village</dt><dd class="font-medium text-slate-900 text-right">{{ camp.lsg or '—' }} / {{ camp.village or '—' }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Camp Type</dt><dd class="font-medium text-slate-900 text-right">{{ camp.camp_type or '—' }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Disabled Friendly</dt><dd class="font-medium text-slate-900 text-right">{% if camp.disabled_friendly %}Yes{% elif camp.disabled_friendly is false %}No{% else %}—{% endif %}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Address</dt><dd class="font-medium text-slate-900 text-right">{{ camp.address or '—' }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Coordinates</dt><dd class="font-mono text-xs text-slate-800 text-right">{{ camp.latitude }}, {{ camp.longitude }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Capacity</dt><dd class="font-semibold text-slate-900 text-right">{{ camp.capacity if camp.capacity is not none else '—' }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">District</dt><dd class="font-medium text-slate-900 text-right break-words">{{ camp.district }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">LSG / Village</dt><dd class="font-medium text-slate-900 text-right break-words">{{ camp.lsg or '—' }} / {{ camp.village or '—' }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Camp Type</dt><dd class="font-medium text-slate-900 text-right break-words">{{ camp.camp_type or '—' }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Disabled Friendly</dt><dd class="font-medium text-slate-900 text-right break-words">{% if camp.disabled_friendly %}Yes{% elif camp.disabled_friendly is false %}No{% else %}—{% endif %}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Address</dt><dd class="font-medium text-slate-900 text-right break-words">{{ camp.address or '—' }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Coordinates</dt><dd class="font-mono text-xs text-slate-800 text-right break-words">{{ camp.latitude }}, {{ camp.longitude }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Capacity</dt><dd class="font-semibold text-slate-900 text-right break-words">{{ camp.capacity if camp.capacity is not none else '—' }}</dd></div>
         </dl>
       </section>
 
       <section class="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
         <h2 class="text-base font-bold text-slate-900 border-b border-slate-100 pb-2">Operational Snapshot</h2>
         <dl class="space-y-2 text-sm">
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Current Occupancy</dt><dd class="font-bold text-slate-900">{{ camp.occupancy }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Children</dt><dd class="font-medium text-slate-900">{{ camp.children_count }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Elderly</dt><dd class="font-medium text-slate-900">{{ camp.elderly_count }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Pregnant</dt><dd class="font-medium text-slate-900">{{ camp.pregnant_count }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Persons with Disabilities</dt><dd class="font-medium text-slate-900">{{ camp.disabled_count }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Damage Level</dt><dd class="font-semibold text-slate-900">{{ camp.damage_level }} / 5</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Access Difficulty</dt><dd class="font-semibold text-slate-900">{{ camp.access_difficulty }} / 5</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Damage Override</dt><dd class="font-medium text-slate-900">{{ 'Active (Admin)' if camp.damage_override else 'Auto' }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Last Supply At</dt><dd class="text-slate-700 text-right">{{ camp.last_supply_at or 'Never' }}</dd></div>
-          <div class="flex justify-between gap-4"><dt class="text-slate-500">Updated At</dt><dd class="text-slate-700 text-right">{{ camp.updated_at }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Current Occupancy</dt><dd class="font-bold text-slate-900 break-words">{{ camp.occupancy }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Children</dt><dd class="font-medium text-slate-900 break-words">{{ camp.children_count }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Elderly</dt><dd class="font-medium text-slate-900 break-words">{{ camp.elderly_count }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Pregnant</dt><dd class="font-medium text-slate-900 break-words">{{ camp.pregnant_count }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Persons with Disabilities</dt><dd class="font-medium text-slate-900 break-words">{{ camp.disabled_count }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Damage Level</dt><dd class="font-semibold text-slate-900 break-words">{{ camp.damage_level }} / 5</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Access Difficulty</dt><dd class="font-semibold text-slate-900 break-words">{{ camp.access_difficulty }} / 5</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Damage Override</dt><dd class="font-medium text-slate-900 break-words">{{ 'Active (Admin)' if camp.damage_override else 'Auto' }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Last Supply At</dt><dd class="text-slate-700 text-right break-words">{{ camp.last_supply_at or 'Never' }}</dd></div>
+          <div class="flex flex-wrap justify-between gap-4"><dt class="text-slate-500">Updated At</dt><dd class="text-slate-700 text-right break-words">{{ camp.updated_at }}</dd></div>
         </dl>
       </section>
     </div>

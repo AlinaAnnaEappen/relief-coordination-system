@@ -170,7 +170,7 @@
 
           <div class="text-xs text-slate-600 space-y-1">
             <div><span class="font-semibold text-slate-700">District:</span> {{ o.district if (o.district is defined and o.district) else '—' }}</div>
-            <div><span class="font-semibold text-slate-700">Address:</span> {{ o.address if (o.address is defined and o.address) else '—' }}</div>
+            <div class="break-words"><span class="font-semibold text-slate-700">Address:</span> {{ o.address if (o.address is defined and o.address) else '—' }}</div>
             {% if o.latitude is defined and o.longitude is defined and o.latitude is not none and o.longitude is not none %}
               <div><span class="font-semibold text-slate-700">GPS:</span> {{ o.latitude | round(4) }}° N, {{ o.longitude | round(4) }}° E</div>
             {% endif %}
