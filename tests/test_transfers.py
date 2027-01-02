@@ -627,6 +627,42 @@ class TestTransferLifecycleMocked(unittest.TestCase):
         self.assertIn("AND status = %s", str(can_update_calls[0].args[0]))
         self.assertEqual(can_update_calls[0].args[1], (10, "suggested"))
 
+    def test_approve_transfer_rejects_cross_disaster_hubs(self):
+        conn, cur = self._mock_conn(
+            fetchone_seq=[self._sample_transfer(status="suggested", to_hub_disaster_id=2)]
+        )
+        with self.assertRaises(TransferError) as ctx:
+            approve_transfer(conn, transfer_id=10, user_id=1, actor_role="admin")
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("disaster", str(ctx.exception).lower())
+        conn.rollback.assert_called_once()
+        conn.commit.assert_not_called()
+        self.assertTrue(any("FOR UPDATE OF ht" in str(c.args[0]) for c in cur.execute.call_args_list))
+
+    def test_cancel_transfer_rejects_cross_disaster_hubs(self):
+        conn, cur = self._mock_conn(
+            fetchone_seq=[self._sample_transfer(status="suggested", from_hub_disaster_id=2)]
+        )
+        with self.assertRaises(TransferError) as ctx:
+            cancel_transfer(conn, transfer_id=10, user_id=1, actor_role="admin")
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("disaster", str(ctx.exception).lower())
+        conn.rollback.assert_called_once()
+        conn.commit.assert_not_called()
+        self.assertTrue(any("FOR UPDATE OF ht" in str(c.args[0]) for c in cur.execute.call_args_list))
+
+    def test_confirm_transfer_rejects_cross_disaster_hubs(self):
+        conn, cur = self._mock_conn(
+            fetchone_seq=[self._sample_transfer(status="dispatched", to_hub_disaster_id=2)]
+        )
+        with self.assertRaises(TransferError) as ctx:
+            confirm_transfer(conn, transfer_id=10, user_id=4, actor_hub_id=2, actor_role="hub_coordinator")
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("disaster", str(ctx.exception).lower())
+        conn.rollback.assert_called_once()
+        conn.commit.assert_not_called()
+        self.assertTrue(any("FOR UPDATE OF ht" in str(c.args[0]) for c in cur.execute.call_args_list))
+
 
 @unittest.skipUnless(_db_available(), "Phase 2 database schema not applied or PostgreSQL not reachable")
 class TestTransferEnginePostgres(unittest.TestCase):

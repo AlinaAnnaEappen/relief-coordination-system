@@ -691,6 +691,39 @@ class TestAllocationEngine(unittest.TestCase):
         self.assertFalse(any("INSERT INTO allocations" in s for s in sqls))
         self.assertFalse(any("UPDATE stock" in s for s in sqls))
 
+    def test_run_allocation_hub_stock_sql_filters_by_disaster_id(self):
+        conn = MagicMock()
+        cur = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+        cur.fetchone.side_effect = [
+            {"disaster_id": 2},
+            {"qty_available": 30},
+            {"run_id": 90},
+            {"allocation_id": 901},
+        ]
+        cur.fetchall.side_effect = [
+            [{"camp_id": 1, "rank": 1, "score": 80.0}],
+            [{"camp_id": 1, "item_id": 5, "still_needed": 30, "has_emergency": False, "has_override": False}],
+            [{"hub_id": 1, "item_id": 5, "qty_usable": 30}],
+            [{"camp_id": 1, "hub_id": 1}],
+            [],
+            [{"camp_id": 1, "hub_id": 1, "metres": 100.0}],
+            [{"batch_id": 11, "donation_id": 1, "expiry_date": None, "qty_remaining": 30}],
+            [{"request_id": 50, "request_item_id": 500, "qty_requested": 30, "qty_allocated": 0, "net_ri": 30}],
+            [{"qty_requested": 30, "qty_allocated": 30, "approval_status": "approved"}],
+        ]
+
+        summary = run_allocation(conn, priority_run_id=10, user_id=1, disaster_id=2)
+        conn.commit.assert_called_once()
+        self.assertEqual(summary["disaster_id"], 2)
+
+        hub_stock_call = next(
+            c for c in cur.execute.call_args_list
+            if "FROM stock s" in str(c.args[0]) and "JOIN disaster_hubs dh" in str(c.args[0])
+        )
+        self.assertIn("dh.disaster_id = %s", str(hub_stock_call.args[0]))
+        self.assertEqual(hub_stock_call.args[1], (2,))
+
 
 class TestMemberDRouterPermissions(unittest.TestCase):
     """Verifies RBAC and endpoint routing for Member D endpoints."""
