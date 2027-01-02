@@ -2203,5 +2203,115 @@ class TestDay19DashboardForecastMetrics(unittest.TestCase):
             conn.close()
 
 
+class TestDay21QrfScaleAndReproducibility(unittest.TestCase):
+    """Day 21: 1,000-camp QRF cold/warm latency, pilot/synthetic separation, and reproducibility."""
+
+    def setUp(self):
+        clear_model_cache()
+
+    def tearDown(self):
+        clear_model_cache()
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_1000_camp_qrf_batch_cold_and_warm_reproducible_and_pilot_separation(self):
+        from engines.forecast_engine import get_forecast_vs_actual
+
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                db_name = str(cur.fetchone()[0])
+                if db_name == "relief_phase2":
+                    self.skipTest("Safety guard: Day 21 DB benchmark runs on scratch DB only.")
+
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                active_did = int(cur.fetchone()[0])
+
+                # Keep synthetic vs real pilot counts explicitly separate
+                pilot_info = load_training_data(conn=conn, disaster_id=active_did)
+                self.assertEqual(pilot_info["n_synthetic"], 9800)
+                self.assertGreaterEqual(pilot_info["n_real"], 0)
+
+                cur.execute(
+                    """
+                    SELECT c.camp_id
+                    FROM camps c
+                    LEFT JOIN disaster_camps dc ON dc.camp_id = c.camp_id AND dc.disaster_id = %s
+                    WHERE dc.camp_id IS NULL
+                    ORDER BY c.camp_id ASC
+                    LIMIT 1000;
+                    """,
+                    (active_did,),
+                )
+                cids = [int(r[0]) for r in cur.fetchall()]
+                self.assertEqual(len(cids), 1000)
+
+                for idx, cid in enumerate(cids):
+                    occ = 50 + (idx % 450)
+                    dmg = 1 + (idx % 5)
+                    acc = 1 + (idx % 5)
+                    cur.execute(
+                        "INSERT INTO disaster_camps (disaster_id, camp_id, status, occupancy, damage_level, access_difficulty) VALUES (%s, %s, 'open', %s, %s, %s);",
+                        (active_did, cid, occ, dmg, acc),
+                    )
+                    for d_off in range(3):
+                        cur.execute(
+                            """
+                            INSERT INTO camp_daily_updates (
+                                disaster_id, camp_id, update_date, occupancy,
+                                children_count, elderly_count, pregnant_count, disabled_count,
+                                damage_level, access_difficulty
+                            )
+                            VALUES (%s, %s, CURRENT_DATE - %s, %s, %s, %s, 2, 2, %s, %s);
+                            """,
+                            (active_did, cid, 2 - d_off, occ, occ // 5, occ // 10, dmg, acc),
+                        )
+
+            proxy = _RolledBackForecastConnProxy(conn)
+            clear_model_cache()
+            t0 = time.perf_counter()
+            cold_res = get_forecast_vs_actual(proxy, active_did, wait_for_model=True)
+            cold_ms = (time.perf_counter() - t0) * 1000.0
+
+            t1 = time.perf_counter()
+            warm_res_1 = get_forecast_vs_actual(proxy, active_did, wait_for_model=True)
+            warm_1_ms = (time.perf_counter() - t1) * 1000.0
+
+            t2 = time.perf_counter()
+            warm_res_2 = get_forecast_vs_actual(proxy, active_did, wait_for_model=True)
+            warm_2_ms = (time.perf_counter() - t2) * 1000.0
+
+            print(
+                f"[DAY21 QRF 1000 BENCH] db={db_name} open_camps={warm_res_1['totals']['n_open_camps']} "
+                f"qrf_camps={warm_res_1['items'][0]['camps_by_source']['qrf']} "
+                f"cold={cold_ms:.2f}ms warm1={warm_1_ms:.2f}ms warm2={warm_2_ms:.2f}ms"
+            )
+
+            self.assertGreaterEqual(int(warm_res_1["totals"]["n_open_camps"]), 1000)
+            self.assertEqual(len(warm_res_1["items"]), 14)
+            self.assertGreaterEqual(int(warm_res_1["items"][0]["camps_by_source"]["qrf"]), 1000)
+            # Identical results across cold and repeated warm runs
+            self.assertEqual(cold_res["items"], warm_res_1["items"])
+            self.assertEqual(warm_res_1["items"], warm_res_2["items"])
+            self.assertEqual(warm_res_1["totals"], warm_res_2["totals"])
+            # Generous ceilings to avoid flakiness on slower laptops
+            self.assertLess(cold_ms, 30000.0)
+            self.assertLess(warm_1_ms, 10000.0)
+            self.assertLess(warm_2_ms, 10000.0)
+
+            # Reproducibility across two evaluate_models(seed=42) runs
+            e1 = evaluate_models(seed=42)
+            e2 = evaluate_models(seed=42)
+            self.assertEqual(e1["qrf_mae"], e2["qrf_mae"])
+            self.assertEqual(e1["baseline_mae"], e2["baseline_mae"])
+            self.assertEqual(e1["interval_coverage_80"], e2["interval_coverage_80"])
+            self.assertEqual(e1["qrf_pinball_loss"], e2["qrf_pinball_loss"])
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
