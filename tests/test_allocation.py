@@ -737,6 +737,49 @@ class TestMemberDRouterPermissions(unittest.TestCase):
             self.assertEqual(client.post("/allocation/run").status_code, 403)
             self.assertEqual(client.get("/allocation/latest").status_code, 403)
 
+    def test_pool_100_sequential_cycles_do_not_exhaust_maxconn_10(self):
+        import database
+        from psycopg2.pool import PoolError
+
+        class _MaxConnFakePool:
+            def __init__(self, maxconn=10):
+                self.closed = False
+                self.maxconn = maxconn
+                self.checked_out = 0
+                self.get_calls = 0
+                self.put_calls = 0
+                self.raw_conn = MagicMock()
+                self.raw_conn.closed = 0
+
+            def getconn(self):
+                if self.checked_out >= self.maxconn:
+                    raise PoolError("connection pool exhausted")
+                self.get_calls += 1
+                self.checked_out += 1
+                return self.raw_conn
+
+            def putconn(self, conn, close=False):
+                self.put_calls += 1
+                self.checked_out -= 1
+
+        fake_pool = _MaxConnFakePool(maxconn=10)
+        with patch.object(database, "_pool", None), patch(
+            "database.ThreadedConnectionPool", return_value=fake_pool
+        ):
+            try:
+                for _ in range(100):
+                    conn = database.get_conn()
+                    self.assertLessEqual(fake_pool.checked_out, 10)
+                    conn.close()
+            finally:
+                database._pool = None
+
+        self.assertEqual(fake_pool.checked_out, 0)
+        self.assertEqual(fake_pool.get_calls, 100)
+        self.assertEqual(fake_pool.put_calls, 100)
+        self.assertEqual(fake_pool.raw_conn.rollback.call_count, 100)
+        fake_pool.raw_conn.close.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
