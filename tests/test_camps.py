@@ -2885,6 +2885,8 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
             "item_id": item_id,
             "off_uid": off_uid,
             "off_name": off_name,
+            "donor_uid": donor_uid,
+            "don_name": don_name,
             "req_ids": req_ids,
             "ri_ids": ri_ids,
             "donation_ids": donation_ids,
@@ -3438,6 +3440,210 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
         finally:
             real_conn.rollback()
             real_conn.close()
+
+    def test_successful_direct_receipt_sets_last_supply_at_postgres(self):
+        """Successful direct camp donation receipt sets disaster_camps.last_supply_at alongside qty_allocated and request status."""
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(20, 0)],
+                pledges=[("pledged", "now() + interval '6 hours'", [(0, 20)])],
+            )
+            with real_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT last_supply_at FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                    (fx["disaster_id"], fx["camp_id"]),
+                )
+                self.assertIsNone(cur.fetchone()[0])
+
+            test_conn, client = self._receive_client(real_conn, fx)
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                resp = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                )
+            self.assertEqual(resp.status_code, 200, msg=resp.text)
+
+            with real_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT last_supply_at FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                    (fx["disaster_id"], fx["camp_id"]),
+                )
+                self.assertIsNotNone(cur.fetchone()[0])
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                self.assertEqual(int(cur.fetchone()[0]), 20)
+                cur.execute("SELECT status FROM requests WHERE request_id = %s;", (fx["req_ids"][0],))
+                self.assertEqual(cur.fetchone()[0], "fulfilled")
+                cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                self.assertEqual(cur.fetchone()[0], "received")
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_closed_camp_donor_history_still_returns_cancelled_pledge_postgres(self):
+        """After closing a camp, GET /donor/history still returns the cancelled camp pledge cleanly."""
+        import uuid
+
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(20, 0)],
+                pledges=[("pledged", "now() + interval '6 hours'", [(0, 10)])],
+            )
+            with real_conn.cursor() as cur:
+                cur.execute("SELECT district_id FROM camps WHERE camp_id = %s;", (fx["camp_id"],))
+                dist_id = int(cur.fetchone()[0])
+                adm_name = f"don_hist_adm_{uuid.uuid4().hex[:8]}"
+                cur.execute(
+                    "INSERT INTO users (username, password_hash, full_name, role, district_id, active) VALUES (%s, 'hash', 'Hist Admin', 'admin', %s, TRUE) RETURNING user_id;",
+                    (adm_name, dist_id),
+                )
+                adm_uid = int(cur.fetchone()[0])
+
+            test_conn = _CampBlockSavepointConn(real_conn)
+            adm_cookie = serializer.dumps(make_session_payload({"user_id": adm_uid, "username": adm_name, "role": "admin"}))
+            donor_cookie = serializer.dumps(
+                make_session_payload({"user_id": fx["donor_uid"], "username": fx["don_name"], "role": "donor"})
+            )
+            client = TestClient(app)
+
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("routers.donors_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                client.cookies.set("session_user", adm_cookie)
+                close_resp = client.post(
+                    f"/camps/{fx['camp_id']}/close",
+                    headers={"Accept": "application/json"},
+                )
+                self.assertEqual(close_resp.status_code, 200, msg=close_resp.text)
+
+                client.cookies.set("session_user", donor_cookie)
+                hist_json = client.get("/donor/history", headers={"Accept": "application/json"})
+                self.assertEqual(hist_json.status_code, 200, msg=hist_json.text)
+                body = hist_json.json()
+                matched = [d for d in body["donations"] if int(d["donation_id"]) == fx["donation_ids"][0]]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["status"], "cancelled")
+                self.assertEqual(int(matched[0]["assigned_camp_id"]), fx["camp_id"])
+                self.assertEqual(matched[0]["camp_name"], "Don Lock Camp")
+                self.assertEqual(int(matched[0]["items"][0]["qty"]), 10)
+
+                hist_html = client.get("/donor/history?tab=cancelled", headers={"Accept": "text/html"})
+                self.assertEqual(hist_html.status_code, 200, msg=hist_html.text)
+                self.assertIn(f"Pledge #{fx['donation_ids'][0]}", hist_html.text)
+                self.assertIn("Cancelled", hist_html.text)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_double_receive_same_donation_returns_303_and_changes_nothing_postgres(self):
+        """Receiving the same donation a second time returns 303 and leaves qty_allocated, request, donation, and last_supply_at unchanged."""
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(20, 0)],
+                pledges=[("pledged", "now() + interval '6 hours'", [(0, 12)])],
+            )
+            test_conn, client = self._receive_client(real_conn, fx)
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                r1 = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r1.status_code, 200, msg=r1.text)
+
+                with real_conn.cursor() as cur:
+                    cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                    alloc_1 = int(cur.fetchone()[0])
+                    cur.execute("SELECT status FROM requests WHERE request_id = %s;", (fx["req_ids"][0],))
+                    req_status_1 = cur.fetchone()[0]
+                    cur.execute("SELECT status, received_at FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                    don_status_1, recv_at_1 = cur.fetchone()
+                    cur.execute(
+                        "SELECT last_supply_at FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                        (fx["disaster_id"], fx["camp_id"]),
+                    )
+                    last_supply_1 = cur.fetchone()[0]
+
+                self.assertEqual(alloc_1, 12)
+                self.assertEqual(req_status_1, "partially_allocated")
+                self.assertEqual(don_status_1, "received")
+                self.assertIsNotNone(last_supply_1)
+
+                r2 = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r2.status_code, 303, msg=r2.text)
+                self.assertEqual(r2.headers.get("location"), f"/camps/{fx['camp_id']}/allocations")
+
+                with real_conn.cursor() as cur:
+                    cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                    self.assertEqual(int(cur.fetchone()[0]), alloc_1)
+                    cur.execute("SELECT status FROM requests WHERE request_id = %s;", (fx["req_ids"][0],))
+                    self.assertEqual(cur.fetchone()[0], req_status_1)
+                    cur.execute("SELECT status, received_at FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                    self.assertEqual(cur.fetchone(), (don_status_1, recv_at_1))
+                    cur.execute(
+                        "SELECT last_supply_at FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                        (fx["disaster_id"], fx["camp_id"]),
+                    )
+                    self.assertEqual(cur.fetchone()[0], last_supply_1)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_cancelled_or_expired_status_donation_cannot_be_received_returns_400_postgres(self):
+        """Receiving a donation with status 'cancelled' or 'expired' returns 400 and changes nothing."""
+        for bad_status in ("cancelled", "expired"):
+            with self.subTest(bad_status=bad_status):
+                real_conn = database.get_conn()
+                try:
+                    fx = self._seed_donation_fixture(
+                        real_conn,
+                        req_lines=[(20, 0)],
+                        pledges=[(bad_status, "now() + interval '6 hours'", [(0, 10)])],
+                    )
+                    test_conn, client = self._receive_client(real_conn, fx)
+                    with (
+                        patch("routers.camps_router.get_conn", return_value=test_conn),
+                        patch("deps.get_conn", return_value=test_conn),
+                    ):
+                        resp = client.post(
+                            f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                            headers={"Accept": "application/json"},
+                        )
+                    self.assertEqual(resp.status_code, 400, msg=resp.text)
+                    self.assertIn(bad_status, resp.json()["detail"].lower())
+
+                    with real_conn.cursor() as cur:
+                        cur.execute("SELECT status, received_at FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                        self.assertEqual(cur.fetchone(), (bad_status, None))
+                        cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                        self.assertEqual(int(cur.fetchone()[0]), 0)
+                        cur.execute("SELECT status FROM requests WHERE request_id = %s;", (fx["req_ids"][0],))
+                        self.assertEqual(cur.fetchone()[0], "pending")
+                        cur.execute(
+                            "SELECT last_supply_at FROM disaster_camps WHERE disaster_id = %s AND camp_id = %s;",
+                            (fx["disaster_id"], fx["camp_id"]),
+                        )
+                        self.assertIsNone(cur.fetchone()[0])
+                finally:
+                    real_conn.rollback()
+                    real_conn.close()
 
 
 def _is_disposable_test_db_name(db_name: Optional[str]) -> bool:
