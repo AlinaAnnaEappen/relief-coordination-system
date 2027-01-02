@@ -4426,5 +4426,387 @@ class TestDay18MultiDisasterScoping(unittest.TestCase):
             conn.close()
 
 
+class TestDay20DashboardActionsAndApprovalsBadge(unittest.TestCase):
+    """Day 20: disaster-wide approvals_pending badge and admin dashboard action triggers."""
+
+    def setUp(self):
+        clear_model_cache()
+        self.original_bypass = config.DEV_BYPASS_LOGIN
+        from main import app as main_app
+
+        self._main_app = main_app
+        self._orig_overrides = dict(main_app.dependency_overrides)
+
+    def tearDown(self):
+        from engines.forecast_engine import wait_for_forecast_metrics
+
+        wait_for_forecast_metrics(timeout=15.0)
+        config.DEV_BYPASS_LOGIN = self.original_bypass
+        self._main_app.dependency_overrides.clear()
+        self._main_app.dependency_overrides.update(self._orig_overrides)
+        clear_model_cache()
+
+    @staticmethod
+    def _guard_scratch_db(cur, test_case):
+        cur.execute("SELECT current_database();")
+        db_name = str(cur.fetchone()[0])
+        if db_name != "relief_demo_scratch":
+            test_case.skipTest(f"Safety guard: expected relief_demo_scratch, got {db_name}")
+        return db_name
+
+    def test_approvals_pending_matches_admin_approvals_and_ignores_district_filter(self):
+        from routers import approvals_router
+
+        config.DEV_BYPASS_LOGIN = True
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute(
+                    "SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;"
+                )
+                disaster_id = int(cur.fetchone()[0])
+
+                # Ensure active disaster is 1 or align admin override to match active disaster in approvals_router
+                cur.execute(
+                    """
+                    SELECT c.camp_id, d.name
+                    FROM camps c
+                    JOIN districts d ON d.district_id = c.district_id
+                    ORDER BY c.camp_id ASC
+                    LIMIT 2;
+                    """
+                )
+                camp_rows = cur.fetchall()
+                camp_1, dist_1 = int(camp_rows[0][0]), str(camp_rows[0][1])
+
+                cur.execute("SELECT camp_id, d.name FROM camps c JOIN districts d ON d.district_id = c.district_id WHERE d.name <> %s ORDER BY c.camp_id ASC LIMIT 1;", (dist_1,))
+                other_row = cur.fetchone()
+                camp_2 = int(other_row[0]) if other_row else camp_1
+
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id ASC LIMIT 1;")
+                item_id = int(cur.fetchone()[0])
+
+                # Read baseline counts inside tx before inserting controlled fixtures
+                proxy = _RolledBackDay10ConnProxy(conn)
+                with (
+                    patch.object(dashboard_router, "get_conn", return_value=proxy),
+                    patch.object(approvals_router, "get_conn", return_value=proxy),
+                ):
+                    client = TestClient(self._main_app)
+                    base_ap = client.get("/admin/approvals?format=json").json()["counts"]
+
+                # 1) Pending restricted item (and 1 cancelled that must be excluded)
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, camp_1, uid),
+                )
+                req_pending = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, approval_status) VALUES (%s, %s, 10, 'pending_approval');",
+                    (req_pending, item_id),
+                )
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'cancelled', FALSE) RETURNING request_id;",
+                    (disaster_id, camp_1, uid),
+                )
+                req_cancelled = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, approval_status) VALUES (%s, %s, 10, 'pending_approval');",
+                    (req_cancelled, item_id),
+                )
+
+                # 2) Pending emergency overrides: 1 pending + 1 partially_allocated in different district; 1 approved excluded; 1 fulfilled excluded
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, emergency_override_approved) VALUES (%s, %s, %s, 'pending', FALSE, TRUE, FALSE);",
+                    (disaster_id, camp_1, uid),
+                )
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, emergency_override_approved) VALUES (%s, %s, %s, 'partially_allocated', FALSE, TRUE, FALSE);",
+                    (disaster_id, camp_2, uid),
+                )
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, emergency_override_approved) VALUES (%s, %s, %s, 'pending', FALSE, TRUE, TRUE);",
+                    (disaster_id, camp_1, uid),
+                )
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft, escalated, emergency_override_approved) VALUES (%s, %s, %s, 'fulfilled', FALSE, TRUE, FALSE);",
+                    (disaster_id, camp_1, uid),
+                )
+
+                # 3) Pending unlisted request (and 1 approved excluded)
+                cur.execute(
+                    "INSERT INTO unlisted_item_requests (disaster_id, camp_id, item_name, unit, qty, reason, requested_by, status) VALUES (%s, %s, 'DAY20_Unlisted_A', 'box', 5, 'test', %s, 'pending');",
+                    (disaster_id, camp_2, uid),
+                )
+                cur.execute(
+                    "INSERT INTO unlisted_item_requests (disaster_id, camp_id, item_name, unit, qty, reason, requested_by, status) VALUES (%s, %s, 'DAY20_Unlisted_B', 'box', 5, 'test', %s, 'approved');",
+                    (disaster_id, camp_1, uid),
+                )
+
+            captured_ctx = {}
+            orig_tmpl = dashboard_router.templates.TemplateResponse
+
+            def _capture_tmpl(*args, **kwargs):
+                ctx = kwargs.get("context") or (args[2] if len(args) > 2 else {})
+                captured_ctx.update(ctx)
+                return orig_tmpl(*args, **kwargs)
+
+            with (
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(approvals_router, "get_conn", return_value=proxy),
+                patch.object(dashboard_router.templates, "TemplateResponse", side_effect=_capture_tmpl),
+            ):
+                client = TestClient(self._main_app)
+                ap_resp = client.get("/admin/approvals?format=json")
+                self.assertEqual(ap_resp.status_code, 200, ap_resp.text)
+                ap_counts = ap_resp.json()["counts"]
+
+                expected_badge = {
+                    "items": int(ap_counts["items"]),
+                    "overrides": int(ap_counts["overrides"]),
+                    "unlisted": int(ap_counts["unlisted"]),
+                    "total": int(ap_counts["items"]) + int(ap_counts["overrides"]) + int(ap_counts["unlisted"]),
+                }
+                self.assertEqual(expected_badge["items"], int(base_ap["items"]) + 1)
+                self.assertEqual(expected_badge["overrides"], int(base_ap["overrides"]) + 2)
+                self.assertEqual(expected_badge["unlisted"], int(base_ap["unlisted"]) + 1)
+
+                dash_json = client.get("/dashboard?format=json")
+                self.assertEqual(dash_json.status_code, 200, dash_json.text)
+                self.assertEqual(dash_json.json()["approvals_pending"], expected_badge)
+
+                # District filter must NOT shrink disaster-wide approvals_pending
+                dash_dist = client.get(f"/dashboard?district={dist_1}&format=json")
+                self.assertEqual(dash_dist.status_code, 200, dash_dist.text)
+                self.assertEqual(dash_dist.json()["approvals_pending"], expected_badge)
+
+                # Template context receives identical approvals_pending
+                dash_html = client.get("/dashboard", headers={"Accept": "text/html"})
+                self.assertEqual(dash_html.status_code, 200)
+                self.assertEqual(captured_ctx.get("approvals_pending"), expected_badge)
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_approvals_pending_empty_no_disaster_and_failed_count_degrades_gracefully(self):
+        config.DEV_BYPASS_LOGIN = True
+        app = FastAPI()
+        app.include_router(dashboard_router.router)
+
+        empty_unit = TestDashboardRouterAndGeoJSON()
+        empty_fva = {
+            "disaster_id": 2,
+            "target_date": date.today().isoformat(),
+            "items": [],
+            "totals": {"forecast_low": 0.0, "forecast_median": 0.0, "forecast_high": 0.0, "actual_requested": 0, "n_open_camps": 0},
+            "model": {"is_synthetic_trained": False, "training_rows": {"synthetic": 0, "real": 0}, "has_real_data": False},
+        }
+        zero_badge = {"items": 0, "overrides": 0, "unlisted": 0, "total": 0}
+
+        # No active disaster -> zeros
+        with (
+            patch.object(dashboard_router, "get_conn", side_effect=lambda: empty_unit._make_empty_disaster_conn(with_disaster=False)),
+            patch.object(dashboard_router, "get_forecast_vs_actual", return_value=empty_fva),
+        ):
+            r_none = TestClient(app).get("/dashboard?format=json")
+        self.assertEqual(r_none.status_code, 200)
+        self.assertEqual(r_none.json()["approvals_pending"], zero_badge)
+
+        # Active disaster with empty tables -> zeros
+        with (
+            patch.object(dashboard_router, "get_conn", side_effect=lambda: empty_unit._make_empty_disaster_conn(with_disaster=True)),
+            patch.object(dashboard_router, "get_forecast_vs_actual", return_value=empty_fva),
+        ):
+            r_empty = TestClient(app).get("/dashboard?format=json")
+        self.assertEqual(r_empty.status_code, 200)
+        self.assertEqual(r_empty.json()["approvals_pending"], zero_badge)
+
+        # Failed count query must NOT break /dashboard (savepoint rollback degrades failed count to 0)
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+                cur.execute("SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;")
+                disaster_id = int(cur.fetchone()[0])
+                cur.execute("SELECT camp_id FROM camps ORDER BY camp_id ASC LIMIT 1;")
+                cid = int(cur.fetchone()[0])
+                cur.execute("SELECT user_id FROM users WHERE active = TRUE ORDER BY user_id ASC LIMIT 1;")
+                uid = int(cur.fetchone()[0])
+                cur.execute("SELECT item_id FROM items WHERE active = TRUE ORDER BY item_id ASC LIMIT 1;")
+                item_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO requests (disaster_id, camp_id, submitted_by, status, is_draft) VALUES (%s, %s, %s, 'pending', FALSE) RETURNING request_id;",
+                    (disaster_id, cid, uid),
+                )
+                req_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO request_items (request_id, item_id, qty_requested, approval_status) VALUES (%s, %s, 5, 'pending_approval');",
+                    (req_id, item_id),
+                )
+
+            real_cur_fn = conn.cursor
+
+            class _FailOverrideCountCursor:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
+                def execute(self, sql, params=None):
+                    if "emergency_override_approved = FALSE" in sql:
+                        raise RuntimeError("Simulated overrides count SQL failure")
+                    return self._inner.execute(sql, params)
+
+                def fetchall(self):
+                    return self._inner.fetchall()
+
+                def fetchone(self):
+                    return self._inner.fetchone()
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            class _FailOverrideProxy(_RolledBackDay10ConnProxy):
+                def cursor(self, *args, **kwargs):
+                    return _FailOverrideCountCursor(real_cur_fn(*args, **kwargs))
+
+            with patch.object(dashboard_router, "get_conn", return_value=_FailOverrideProxy(conn)):
+                r_fail = TestClient(self._main_app).get("/dashboard?format=json")
+            self.assertEqual(r_fail.status_code, 200, r_fail.text)
+            ap = r_fail.json()["approvals_pending"]
+            self.assertGreaterEqual(ap["items"], 1)
+            self.assertEqual(ap["overrides"], 0)
+            self.assertEqual(ap["total"], ap["items"] + ap["overrides"] + ap["unlisted"])
+        finally:
+            conn.rollback()
+            conn.close()
+
+    def test_admin_triggers_and_non_admin_403_rbac(self):
+        from routers import approvals_router, automation_router, hubs_router, priority_router
+
+        config.DEV_BYPASS_LOGIN = False
+        users_by_id = {
+            1: {"user_id": 1, "username": "admin1", "full_name": "Admin", "role": "admin", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": "Alappuzha"},
+            2: {"user_id": 2, "username": "officer1", "full_name": "Officer", "role": "camp_officer", "disaster_id": 1, "camp_id": 1, "hub_id": None, "district": "Alappuzha"},
+            3: {"user_id": 3, "username": "hub1", "full_name": "Hub Coord", "role": "hub_coordinator", "disaster_id": 1, "camp_id": None, "hub_id": 1, "district": "Alappuzha"},
+            4: {"user_id": 4, "username": "donor1", "full_name": "Donor", "role": "donor", "disaster_id": 1, "camp_id": None, "hub_id": None, "district": "Alappuzha"},
+        }
+
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                self._guard_scratch_db(cur, self)
+
+            proxy = _RolledBackDay10ConnProxy(conn)
+            with (
+                patch.object(deps, "_resolve_user_from_db", side_effect=lambda uid: users_by_id.get(uid)),
+                patch.object(dashboard_router, "get_conn", return_value=proxy),
+                patch.object(approvals_router, "get_conn", return_value=proxy),
+                patch.object(priority_router, "get_conn", return_value=proxy),
+                patch.object(hubs_router, "get_conn", return_value=proxy),
+                patch.object(
+                    hubs_router,
+                    "suggest_transfers",
+                    return_value=[{"transfer_id": 901, "status": "suggested", "qty": 10}],
+                ) as spy_suggest,
+                patch.object(
+                    automation_router,
+                    "run_daily_draft_job",
+                    return_value={"run_date": date.today().isoformat(), "drafts_created": 1, "errors": []},
+                ) as spy_draft_job,
+            ):
+                client = TestClient(self._main_app)
+
+                # Unauthenticated -> 401
+                for method, path in (
+                    ("GET", "/dashboard?format=json"),
+                    ("POST", "/transfers/suggest"),
+                    ("POST", "/priority/run"),
+                    ("POST", "/automation/run-now"),
+                    ("GET", "/admin/approvals?format=json"),
+                ):
+                    r_unauth = client.request(method, path)
+                    self.assertEqual(r_unauth.status_code, 401, f"{method} {path} returned {r_unauth.status_code}")
+
+                # Non-admin (camp_officer, hub_coordinator, donor) -> 403 on all triggers + dashboard
+                for uid in (2, 3, 4):
+                    tok = serializer.dumps(make_session_payload(users_by_id[uid]))
+                    client.cookies.set("session_user", tok)
+                    for method, path in (
+                        ("GET", "/dashboard?format=json"),
+                        ("POST", "/transfers/suggest"),
+                        ("POST", "/priority/run"),
+                        ("POST", "/automation/run-now"),
+                        ("GET", "/admin/approvals?format=json"),
+                    ):
+                        r_forbid = client.request(method, path)
+                        self.assertEqual(
+                            r_forbid.status_code,
+                            403,
+                            f"uid={uid} {method} {path} expected 403, got {r_forbid.status_code}",
+                        )
+                self.assertEqual(spy_suggest.call_count, 0)
+                self.assertEqual(spy_draft_job.call_count, 0)
+
+                # Admin -> all triggers work cleanly without committing DB writes
+                adm_tok = serializer.dumps(make_session_payload(users_by_id[1]))
+                client.cookies.set("session_user", adm_tok)
+
+                r_sug = client.post("/transfers/suggest")
+                self.assertEqual(r_sug.status_code, 200, r_sug.text)
+                self.assertEqual(r_sug.json(), [{"transfer_id": 901, "status": "suggested", "qty": 10}])
+                self.assertEqual(spy_suggest.call_count, 1)
+
+                # POST /priority/run: Accept text/html -> 303 to /priority/latest
+                r_prio_html = client.post(
+                    "/priority/run",
+                    headers={"Accept": "text/html,application/xhtml+xml"},
+                    follow_redirects=False,
+                )
+                self.assertEqual(r_prio_html.status_code, 303, r_prio_html.text)
+                self.assertEqual(r_prio_html.headers.get("location"), "/priority/latest")
+
+                # POST /priority/run: JSON otherwise (explicit Accept application/json and default)
+                r_prio_json = client.post(
+                    "/priority/run",
+                    headers={"Accept": "application/json"},
+                )
+                self.assertEqual(r_prio_json.status_code, 200, r_prio_json.text)
+                self.assertEqual(r_prio_json.json()["status"], "ok")
+                self.assertIn("run_id", r_prio_json.json())
+
+                r_prio_default = client.post("/priority/run")
+                self.assertEqual(r_prio_default.status_code, 200, r_prio_default.text)
+                self.assertEqual(r_prio_default.json()["status"], "ok")
+
+                # POST /automation/run-now
+                r_auto = client.post("/automation/run-now", headers={"Accept": "application/json"})
+                self.assertEqual(r_auto.status_code, 200, r_auto.text)
+                self.assertEqual(r_auto.json()["drafts_created"], 1)
+                self.assertEqual(spy_draft_job.call_count, 1)
+
+                # GET /admin/approvals (JSON and HTML)
+                r_ap_json = client.get("/admin/approvals?format=json")
+                self.assertEqual(r_ap_json.status_code, 200, r_ap_json.text)
+                self.assertIn("counts", r_ap_json.json())
+                self.assertIn("rows", r_ap_json.json())
+
+                r_ap_html = client.get("/admin/approvals", headers={"Accept": "text/html"})
+                self.assertEqual(r_ap_html.status_code, 200)
+                self.assertIn("text/html", r_ap_html.headers.get("content-type", ""))
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
