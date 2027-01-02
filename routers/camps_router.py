@@ -1195,6 +1195,8 @@ async def close_camp_for_disaster(
                 (disaster_id, camp_id),
             )
         conn.commit()
+    except _OverNeedDonationCancel as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.detail)
     except HTTPException:
         conn.rollback()
         raise
@@ -1204,6 +1206,23 @@ async def close_camp_for_disaster(
     if "application/json" in request.headers.get("accept", ""):
         return JSONResponse(content={"status": "closed", "camp_id": camp_id, "refunded_allocations": len(planned_allocs)})
     return RedirectResponse(url="/camps", status_code=status.HTTP_303_SEE_OTHER)
+
+
+class _OverNeedDonationCancel(Exception):
+    """Internal signal that an over-need pledge was cancelled and committed under held locks."""
+
+    def __init__(self, detail: str):
+        self.detail = detail
+
+
+def _cancel_over_need_donation(cur, conn, donation_id: int, reason: str) -> None:
+    """Set over-need donation status to cancelled, commit under held locks, and signal 409."""
+    cur.execute(
+        "UPDATE donations SET status = 'cancelled' WHERE donation_id = %s;",
+        (donation_id,),
+    )
+    conn.commit()
+    raise _OverNeedDonationCancel(f"{reason} Donation #{donation_id} has been cancelled.")
 
 
 @router.post("/camps/{camp_id}/donations/{donation_id}/receive")
@@ -1392,18 +1411,20 @@ async def confirm_direct_camp_donation(
                     rid = int(ri_id)
                     ri_row = open_ri_by_id.get(rid)
                     if not ri_row or int(ri_row["item_id"]) != iid:
-                        conn.rollback()
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail=f"Request item #{rid} has no remaining open need for item #{iid}.",
+                        _cancel_over_need_donation(
+                            cur,
+                            conn,
+                            donation_id,
+                            f"Request item #{rid} has no remaining open need for item #{iid}.",
                         )
                     avail_ri = net_ri.get(rid, 0)
                     avail_camp_item = camp_item_remaining.get(iid, 0)
                     if qty > avail_ri or qty > avail_camp_item:
-                        conn.rollback()
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail=(
+                        _cancel_over_need_donation(
+                            cur,
+                            conn,
+                            donation_id,
+                            (
                                 f"Donation qty ({qty}) exceeds remaining need for request item #{rid} "
                                 f"(item remaining: {avail_ri}, camp-item remaining: {avail_camp_item})."
                             ),
@@ -1415,10 +1436,11 @@ async def confirm_direct_camp_donation(
                 else:
                     avail_camp_item = camp_item_remaining.get(iid, 0)
                     if qty > avail_camp_item:
-                        conn.rollback()
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail=f"Donation qty ({qty}) exceeds remaining camp need ({avail_camp_item}) for item #{iid}.",
+                        _cancel_over_need_donation(
+                            cur,
+                            conn,
+                            donation_id,
+                            f"Donation qty ({qty}) exceeds remaining camp need ({avail_camp_item}) for item #{iid}.",
                         )
                     camp_item_remaining[iid] -= qty
                     rem = qty
@@ -1434,10 +1456,11 @@ async def confirm_direct_camp_donation(
                         if rem <= 0:
                             break
                     if rem > 0:
-                        conn.rollback()
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail=f"Unable to allocate full quantity ({qty}) for item #{iid}.",
+                        _cancel_over_need_donation(
+                            cur,
+                            conn,
+                            donation_id,
+                            f"Unable to allocate full quantity ({qty}) for item #{iid}.",
                         )
 
             for rid, add_qty in sorted(ri_alloc_delta.items()):
@@ -1478,6 +1501,8 @@ async def confirm_direct_camp_donation(
                 (disaster_id, camp_id),
             )
         conn.commit()
+    except _OverNeedDonationCancel as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.detail)
     except HTTPException:
         conn.rollback()
         raise
@@ -1962,6 +1987,8 @@ async def _toggle_camp_hub_block(
                 }
 
         conn.commit()
+    except _OverNeedDonationCancel as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.detail)
     except HTTPException:
         conn.rollback()
         raise

@@ -2969,9 +2969,9 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                     real_conn.close()
 
     def test_linked_pledge_over_remaining_need_returns_409_no_least_clamp_postgres(self):
-        """Over-need linked pledge returns 409 (no LEAST clamp), while other pending linked pledges do not block receipt."""
+        """Over-need linked pledge returns 409 and cancels the excess donation, while other pending pledges do not block receipt."""
         for label, init_alloc, extra_pledges, expected_status, expected_don_status, expected_alloc in (
-            ("already_allocated", 15, [], 409, "pledged", 15),
+            ("already_allocated", 15, [], 409, "cancelled", 15),
             ("not_blocked_by_other_pending_linked_pledge", 0, [("pledged", "now() + interval '6 hours'", [(0, 12)])], 200, "received", 10),
         ):
             with self.subTest(case=label):
@@ -2992,6 +2992,8 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                             headers={"Accept": "application/json"},
                         )
                     self.assertEqual(resp.status_code, expected_status, msg=resp.text)
+                    if expected_status == 409:
+                        self.assertIn("cancelled", resp.json()["detail"].lower())
                     with real_conn.cursor() as cur:
                         cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
                         self.assertEqual(cur.fetchone()[0], expected_don_status)
@@ -3002,12 +3004,12 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                     real_conn.close()
 
     def test_unlinked_pledge_ignores_pending_pledges_and_checks_allocated_need_postgres(self):
-        """Other active unlinked pledges do not reduce remaining need on receipt: <= 20 succeeds (200), > 20 fails (409)."""
-        for target_lines, expected_status, expected_alloc in (
-            ([(0, 10)], 200, 10),
-            ([(None, 10)], 200, 10),
-            ([(None, 8)], 200, 8),
-            ([(None, 21)], 409, 0),
+        """Other active unlinked pledges do not reduce remaining need on receipt: <= 20 succeeds (200), > 20 cancels donation (409)."""
+        for target_lines, expected_status, expected_alloc, expected_don_status in (
+            ([(0, 10)], 200, 10, "received"),
+            ([(None, 10)], 200, 10, "received"),
+            ([(None, 8)], 200, 8, "received"),
+            ([(None, 21)], 409, 0, "cancelled"),
         ):
             with self.subTest(target_lines=target_lines, expected=expected_status):
                 real_conn = database.get_conn()
@@ -3030,7 +3032,11 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                             headers={"Accept": "application/json"},
                         )
                     self.assertEqual(resp.status_code, expected_status, msg=resp.text)
+                    if expected_status == 409:
+                        self.assertIn("cancelled", resp.json()["detail"].lower())
                     with real_conn.cursor() as cur:
+                        cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
+                        self.assertEqual(cur.fetchone()[0], expected_don_status)
                         cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
                         self.assertEqual(int(cur.fetchone()[0]), expected_alloc)
                 finally:
@@ -3038,7 +3044,7 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                     real_conn.close()
 
     def test_two_pledges_of_15_against_need_20_first_succeeds_second_409_postgres(self):
-        """Need 20 with two active pledges of 15: P1 succeeds (200, qty_allocated=15), P2 gets 409 (still pledged, qty_allocated=15)."""
+        """Need 20 with two active pledges of 15: P1 succeeds (200, qty_allocated=15), P2 gets 409 (cancelled, qty_allocated=15)."""
         real_conn = database.get_conn()
         try:
             fx = self._seed_donation_fixture(
@@ -3065,15 +3071,117 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                     headers={"Accept": "application/json"},
                 )
                 self.assertEqual(r2.status_code, 409, msg=r2.text)
+                self.assertIn("cancelled", r2.json()["detail"].lower())
 
             with real_conn.cursor() as cur:
                 cur.execute(
                     "SELECT status FROM donations WHERE donation_id = ANY(%s) ORDER BY donation_id ASC;",
                     (fx["donation_ids"],),
                 )
-                self.assertEqual([r[0] for r in cur.fetchall()], ["received", "pledged"])
+                self.assertEqual([r[0] for r in cur.fetchall()], ["received", "cancelled"])
                 cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
                 self.assertEqual(int(cur.fetchone()[0]), 15)
+        finally:
+            real_conn.rollback()
+            real_conn.close()
+
+    def test_cancelled_409_pledge_unblocks_hub_run_allocation_for_remaining_5_postgres(self):
+        """Need 20, two pledges of 15, hub stock >= 5: receive P1 (200), receive P2 (409, cancelled) -> run_allocation allocates 5, total=20."""
+        import uuid
+        from engines.allocation_engine import run_allocation
+
+        real_conn = database.get_conn()
+        try:
+            fx = self._seed_donation_fixture(
+                real_conn,
+                req_lines=[(20, 0)],
+                pledges=[
+                    ("pledged", "now() + interval '6 hours'", [(0, 15)]),
+                    ("pledged", "now() + interval '6 hours'", [(0, 15)]),
+                ],
+            )
+            with real_conn.cursor() as cur:
+                did = fx["disaster_id"]
+                cid = fx["camp_id"]
+                iid = fx["item_id"]
+                uid = fx["off_uid"]
+
+                cur.execute("SELECT district_id FROM camps WHERE camp_id = %s;", (cid,))
+                dist_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    "INSERT INTO offices (name, office_type, district_id, latitude, longitude, active) VALUES (%s, 'Depot', %s, 9.49, 76.33, TRUE) RETURNING office_id;",
+                    (f"HubFallback_{uuid.uuid4().hex[:8]}", dist_id),
+                )
+                office_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO disaster_hubs (disaster_id, office_id, status) VALUES (%s, %s, 'active') RETURNING hub_id;",
+                    (did, office_id),
+                )
+                hub_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO camp_hub_assignments (disaster_id, camp_id, hub_id) VALUES (%s, %s, %s);",
+                    (did, cid, hub_id),
+                )
+                cur.execute("INSERT INTO stock (hub_id, item_id, qty_available) VALUES (%s, %s, 10);", (hub_id, iid))
+                cur.execute(
+                    "INSERT INTO stock_batches (hub_id, item_id, donation_id, qty_remaining, expiry_date) VALUES (%s, %s, NULL, 10, NULL);",
+                    (hub_id, iid),
+                )
+                cur.execute(
+                    "INSERT INTO priority_runs (disaster_id, run_by, weights_json) VALUES (%s, %s, '{}'::jsonb) RETURNING run_id;",
+                    (did, uid),
+                )
+                p_run_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO priority_scores (run_id, camp_id, score, rank, breakdown) VALUES (%s, %s, 90.00, 1, '{}'::jsonb);",
+                    (p_run_id, cid),
+                )
+
+            test_conn, client = self._receive_client(real_conn, fx)
+            with (
+                patch("routers.camps_router.get_conn", return_value=test_conn),
+                patch("deps.get_conn", return_value=test_conn),
+            ):
+                r1 = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][0]}/receive",
+                    headers={"Accept": "application/json"},
+                )
+                self.assertEqual(r1.status_code, 200, msg=r1.text)
+
+                r2 = client.post(
+                    f"/camps/{fx['camp_id']}/donations/{fx['donation_ids'][1]}/receive",
+                    headers={"Accept": "application/json"},
+                )
+                self.assertEqual(r2.status_code, 409, msg=r2.text)
+                self.assertIn("cancelled", r2.json()["detail"].lower())
+
+                alloc_summary = run_allocation(
+                    test_conn,
+                    priority_run_id=p_run_id,
+                    user_id=uid,
+                    disaster_id=did,
+                )
+                self.assertEqual(alloc_summary["allocations_count"], 1)
+
+            with real_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status FROM donations WHERE donation_id = ANY(%s) ORDER BY donation_id ASC;",
+                    (fx["donation_ids"],),
+                )
+                self.assertEqual([r[0] for r in cur.fetchall()], ["received", "cancelled"])
+
+                cur.execute(
+                    "SELECT a.qty, a.status FROM allocations a JOIN allocation_runs ar ON a.run_id = ar.run_id WHERE ar.disaster_id = %s AND a.camp_id = %s;",
+                    (did, cid),
+                )
+                alloc_rows = cur.fetchall()
+                self.assertEqual(len(alloc_rows), 1)
+                self.assertEqual(int(alloc_rows[0][0]), 5)
+                self.assertEqual(alloc_rows[0][1], "planned")
+
+                cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
+                self.assertEqual(int(cur.fetchone()[0]), 20)
         finally:
             real_conn.rollback()
             real_conn.close()
@@ -3209,9 +3317,10 @@ class TestDirectCampDonationDoubleAllocPostgres(unittest.TestCase):
                             headers={"Accept": "application/json"},
                         )
                     self.assertEqual(resp.status_code, 409, msg=resp.text)
+                    self.assertIn("cancelled", resp.json()["detail"].lower())
                     with real_conn.cursor() as cur:
                         cur.execute("SELECT status FROM donations WHERE donation_id = %s;", (fx["donation_ids"][0],))
-                        self.assertEqual(cur.fetchone()[0], "pledged")
+                        self.assertEqual(cur.fetchone()[0], "cancelled")
                         cur.execute("SELECT qty_allocated FROM request_items WHERE request_item_id = %s;", (fx["ri_ids"][0],))
                         self.assertEqual(int(cur.fetchone()[0]), 0)
                 finally:
@@ -3853,6 +3962,7 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
                     statuses.append(res.status_code)
                 except HTTPException as http_exc:
                     statuses.append(http_exc.status_code)
+                    self.assertIn("cancelled", str(http_exc.detail).lower())
                 except Exception as exc:
                     unexpected_errors.append(repr(exc))
 
@@ -3879,7 +3989,7 @@ class TestDirectCampDonationConcurrencyScratchDB(unittest.TestCase):
                     ([don_a_id, don_b_id],),
                 )
                 don_statuses = [r[0] for r in cur.fetchall()]
-                self.assertEqual(sorted(don_statuses), ["pledged", "received"])
+                self.assertEqual(sorted(don_statuses), ["cancelled", "received"])
         finally:
             setup_conn.rollback()
             try:
