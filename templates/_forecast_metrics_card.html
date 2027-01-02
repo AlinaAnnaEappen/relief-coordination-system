@@ -1,0 +1,115 @@
+{% set fm = forecast_metrics if forecast_metrics is defined and forecast_metrics else {} %}
+{% set eval_state = fm.get('evaluated_on') or 'unavailable' %}
+{% set synth_rows = fm.get('synthetic_rows', 0) if fm.get('synthetic_rows') is not none else 0 %}
+{% set real_rows = fm.get('real_pilot_rows', 0) if fm.get('real_pilot_rows') is not none else 0 %}
+{% set qrf_mae = fm.get('qrf_mae') %}
+{% set base_mae = fm.get('baseline_mae') %}
+{% set cov_80 = fm.get('interval_coverage_80') %}
+{% set is_calculating = (eval_state == 'calculating') %}
+{% set is_unavailable = (eval_state == 'unavailable' or (not is_calculating and (qrf_mae is none or base_mae is none or cov_80 is none))) %}
+{% set is_ready = (not is_calculating and not is_unavailable) %}
+
+<section id="forecast-metrics-card"
+         aria-label="Forecast evaluation metrics"
+         class="rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:p-4 space-y-3 min-w-0">
+  <div class="flex flex-wrap items-start justify-between gap-2 min-w-0">
+    <div class="min-w-0 space-y-0.5">
+      <h4 class="text-sm font-bold text-slate-900 break-words">Model Evaluation Metrics</h4>
+      <p class="text-xs text-slate-600 break-words">
+        {% if is_calculating %}
+          {{ fm.get('data_label') or 'Calculating forecast metrics...' }}
+        {% elif is_unavailable %}
+          {{ fm.get('data_label') or 'Forecast evaluation unavailable' }}
+        {% else %}
+          {{ fm.get('data_label') or ('Synthetic holdout only (not real accuracy)' if (real_rows|int) == 0 else 'Blended synthetic + real pilot holdout') }}
+        {% endif %}
+      </p>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5 text-xs max-w-full">
+      {% if is_calculating %}
+        <span class="px-2.5 py-1 rounded-full font-semibold bg-sky-100 text-sky-800 break-words">
+          Calculating
+        </span>
+        <a href="/dashboard"
+           class="inline-flex items-center justify-center min-h-[44px] px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+          Refresh
+        </a>
+      {% elif is_unavailable %}
+        <span class="px-2.5 py-1 rounded-full font-semibold bg-slate-200 text-slate-700 break-words">
+          Unavailable
+        </span>
+      {% elif (real_rows|int) > 0 %}
+        <span class="px-2.5 py-1 rounded-full font-semibold bg-emerald-100 text-emerald-800 break-words">
+          Synthetic {{ synth_rows }} &middot; Real Pilot {{ real_rows }}
+        </span>
+      {% else %}
+        <span class="px-2.5 py-1 rounded-full font-semibold bg-amber-100 text-amber-900 break-words">
+          Synthetic {{ synth_rows }} &middot; Real Pilot 0 (Synthetic Only)
+        </span>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+    <div class="rounded-xl border border-slate-200 bg-white p-3 min-w-0">
+      <div class="text-xs font-semibold text-slate-500">QRF MAE</div>
+      <div class="text-lg font-bold text-slate-900 mt-0.5 break-words">
+        {% if qrf_mae is not none %}
+          {{ '%.2f'|format(qrf_mae|float) }}
+        {% elif is_calculating %}
+          Calculating...
+        {% else %}
+          N/A
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-slate-200 bg-white p-3 min-w-0">
+      <div class="text-xs font-semibold text-slate-500">Baseline MAE</div>
+      <div class="text-lg font-bold text-slate-900 mt-0.5 break-words">
+        {% if base_mae is not none %}
+          {{ '%.2f'|format(base_mae|float) }}
+        {% elif is_calculating %}
+          Calculating...
+        {% else %}
+          N/A
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="rounded-xl border border-slate-200 bg-white p-3 min-w-0">
+      <div class="text-xs font-semibold text-slate-500">80% Coverage</div>
+      <div class="text-lg font-bold text-sky-700 mt-0.5 break-words">
+        {% if cov_80 is not none %}
+          {{ '%.1f%%'|format((cov_80|float) * 100.0) }}
+        {% elif is_calculating %}
+          Calculating...
+        {% else %}
+          N/A
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="text-xs rounded-xl border px-3 py-2.5 space-y-1 min-w-0 {% if is_ready and (real_rows|int) == 0 %}border-amber-200 bg-amber-50 text-amber-950{% else %}border-slate-200 bg-white text-slate-600{% endif %}">
+    <p class="break-words">
+      {% if is_calculating %}
+        {{ fm.get('disclosure') or 'Holdout evaluation is calculating in the background; QRF MAE, baseline MAE, and 80% coverage are temporarily unavailable (null) and will appear on a later request.' }}
+      {% elif is_unavailable %}
+        {{ fm.get('disclosure') or 'Forecast evaluation metrics are currently unavailable.' }}
+      {% elif (real_rows|int) == 0 %}
+        {{ fm.get('disclosure') or ('Measured on camp-wise holdout of ' ~ synth_rows ~ ' synthetic rows (0 real pilot rows). Synthetic benchmark only — not real-world accuracy.') }}
+      {% else %}
+        {{ fm.get('disclosure') or ('Measured on camp-wise holdout combining ' ~ synth_rows ~ ' synthetic rows and ' ~ real_rows ~ ' real pilot rows.') }}
+      {% endif %}
+    </p>
+    <p class="text-[11px] text-slate-500 break-words">
+      Synthetic rows: <strong class="text-slate-700">{{ synth_rows }}</strong>
+      &middot; Real pilot rows: <strong class="text-slate-700">{{ real_rows }}</strong>
+    </p>
+    {% if fm.get('real_data_error') %}
+      <p class="text-[11px] text-red-700 break-words">Note: {{ fm.get('real_data_error') }}</p>
+    {% endif %}
+  </div>
+</section>

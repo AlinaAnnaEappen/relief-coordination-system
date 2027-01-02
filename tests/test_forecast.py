@@ -2313,5 +2313,201 @@ class TestDay21QrfScaleAndReproducibility(unittest.TestCase):
             conn.close()
 
 
+class TestDay19ForecastMetricsCardTemplate(unittest.TestCase):
+    """Day 19 UI card: render calculating, unavailable, and ready states in _forecast_metrics_card.html."""
+
+    def setUp(self):
+        clear_model_cache()
+        self.orig_bypass = config.DEV_BYPASS_LOGIN
+
+    def tearDown(self):
+        from engines.forecast_engine import wait_for_forecast_metrics
+
+        wait_for_forecast_metrics(timeout=15.0)
+        warmup_t = getattr(forecast_engine, "_WARMUP_THREAD", None)
+        if warmup_t is not None and warmup_t.is_alive():
+            warmup_t.join(timeout=15.0)
+        config.DEV_BYPASS_LOGIN = self.orig_bypass
+        clear_model_cache()
+
+    def _render_dashboard_html_with_metrics(self, fm_dict):
+        from routers import dashboard_router
+
+        config.DEV_BYPASS_LOGIN = True
+        app = FastAPI()
+        app.include_router(dashboard_router.router)
+
+        class _MockCur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                self._last = (sql or "").upper()
+
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                if "FROM DISASTERS" in getattr(self, "_last", ""):
+                    return {
+                        "disaster_id": 1,
+                        "name": "Test Disaster",
+                        "status": "active",
+                        "started_at": "2026-12-01T06:00:00",
+                    }
+                return None
+
+        class _MockConn:
+            def cursor(self, *a, **kw):
+                return _MockCur()
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        with (
+            patch.object(dashboard_router, "get_conn", return_value=_MockConn()),
+            patch.object(dashboard_router, "get_forecast_metrics", return_value=fm_dict),
+        ):
+            resp = TestClient(app).get("/dashboard", headers={"Accept": "text/html"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        return resp.text
+
+    def test_card_template_calculating_unavailable_and_ready_states_and_375px_classes(self):
+        from engines.forecast_engine import empty_forecast_metrics
+
+        # Verify mobile 375px constraints directly on the partial template
+        card_path = os.path.join(PROJECT_ROOT, "templates", "_forecast_metrics_card.html")
+        with open(card_path, encoding="utf-8") as fh:
+            card_src = fh.read()
+        self.assertIn("grid-cols-1", card_src)
+        self.assertIn("flex-wrap", card_src)
+        self.assertIn("break-words", card_src)
+        self.assertIn("min-h-[44px]", card_src)
+        self.assertIn("min-w-0", card_src)
+
+        admin_path = os.path.join(PROJECT_ROOT, "templates", "admin_dashboard.html")
+        with open(admin_path, encoding="utf-8") as fh:
+            admin_src = fh.read()
+        self.assertIn('{% include "_forecast_metrics_card.html" %}', admin_src)
+
+        # 1) Calculating state
+        calc_fm = empty_forecast_metrics(disaster_id=1, qrf_usable_flag=True, calculating=True)
+        html_calc = self._render_dashboard_html_with_metrics(calc_fm)
+        self.assertIn('id="forecast-metrics-card"', html_calc)
+        self.assertIn("Calculating forecast metrics...", html_calc)
+        self.assertIn("Calculating...", html_calc)
+        self.assertIn('href="/dashboard"', html_calc)
+        self.assertIn("min-h-[44px]", html_calc)
+
+        # 2) Unavailable state (null metrics + error message)
+        unavail_fm = empty_forecast_metrics(
+            disaster_id=1,
+            qrf_usable_flag=False,
+            real_data_error="RuntimeError: sample error",
+        )
+        html_unavail = self._render_dashboard_html_with_metrics(unavail_fm)
+        self.assertIn('id="forecast-metrics-card"', html_unavail)
+        self.assertIn("Unavailable", html_unavail)
+        self.assertIn("N/A", html_unavail)
+        self.assertIn("RuntimeError: sample error", html_unavail)
+
+        # 3a) Ready state with M = 0 -> explicit synthetic / not real accuracy wording
+        ready_synth = {
+            "disaster_id": 1,
+            "qrf_usable": True,
+            "model_version": 1,
+            "synthetic_rows": 9800,
+            "real_pilot_rows": 0,
+            "qrf_mae": 8.751,
+            "baseline_mae": 16.3813,
+            "interval_coverage_80": 0.8934,
+            "is_synthetic": True,
+            "evaluated_on": "synthetic_only",
+            "data_label": "Synthetic holdout only (not real accuracy)",
+            "disclosure": (
+                "Measured on camp-wise holdout of 9800 synthetic rows only (0 real pilot rows). "
+                "Synthetic benchmark only — not real-world field accuracy."
+            ),
+            "real_data_error": None,
+        }
+        html_ready_0 = self._render_dashboard_html_with_metrics(ready_synth)
+        self.assertIn("8.75", html_ready_0)
+        self.assertIn("16.38", html_ready_0)
+        self.assertIn("89.3%", html_ready_0)
+        self.assertIn("Synthetic rows:", html_ready_0)
+        self.assertIn("9800", html_ready_0)
+        self.assertIn("Real pilot rows:", html_ready_0)
+        self.assertIn("Synthetic holdout only (not real accuracy)", html_ready_0)
+        self.assertIn("not real-world field accuracy", html_ready_0)
+
+        # 3b) Ready state with M > 0 -> displays real pilot count cleanly
+        ready_pilot = {
+            "disaster_id": 1,
+            "qrf_usable": True,
+            "model_version": 2,
+            "synthetic_rows": 9800,
+            "real_pilot_rows": 14,
+            "qrf_mae": 7.42,
+            "baseline_mae": 15.10,
+            "interval_coverage_80": 0.862,
+            "is_synthetic": True,
+            "evaluated_on": "blended_synthetic_and_pilot",
+            "data_label": "Blended holdout (9800 synthetic + 14 real pilot rows)",
+            "disclosure": "Measured on camp-wise holdout combining 9800 synthetic rows and 14 real pilot rows.",
+            "real_data_error": None,
+        }
+        html_ready_pilot = self._render_dashboard_html_with_metrics(ready_pilot)
+        self.assertIn("7.42", html_ready_pilot)
+        self.assertIn("15.10", html_ready_pilot)
+        self.assertIn("86.2%", html_ready_pilot)
+        self.assertIn("Real Pilot 14", html_ready_pilot)
+        self.assertIn("Blended holdout (9800 synthetic + 14 real pilot rows)", html_ready_pilot)
+
+    @unittest.skipUnless(qrf_usable(), "QRF dependencies unavailable or blocked")
+    def test_live_scratch_html_card_transitions_calculating_to_ready(self):
+        from engines.forecast_engine import wait_for_forecast_metrics
+        from routers import dashboard_router
+
+        config.DEV_BYPASS_LOGIN = True
+        app = FastAPI()
+        app.include_router(dashboard_router.router)
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_database();")
+                db_name = str(cur.fetchone()[0])
+                if db_name == "relief_phase2":
+                    self.skipTest("Safety guard: live HTML card test runs on scratch DB only.")
+                cur.execute("SELECT disaster_id FROM disasters ORDER BY (status = 'active') DESC, disaster_id DESC LIMIT 1;")
+                did = int(cur.fetchone()[0])
+
+            client = TestClient(app)
+            with patch.object(dashboard_router, "get_conn", side_effect=[_RolledBackForecastConnProxy(conn)]):
+                cold_html = client.get("/dashboard", headers={"Accept": "text/html"})
+            self.assertEqual(cold_html.status_code, 200)
+            self.assertIn('id="forecast-metrics-card"', cold_html.text)
+            self.assertIn("Calculating...", cold_html.text)
+
+            self.assertTrue(wait_for_forecast_metrics(did, timeout=15.0))
+            with patch.object(dashboard_router, "get_conn", side_effect=[_RolledBackForecastConnProxy(conn)]):
+                warm_html = client.get("/dashboard", headers={"Accept": "text/html"})
+            self.assertEqual(warm_html.status_code, 200)
+            self.assertIn('id="forecast-metrics-card"', warm_html.text)
+            self.assertNotIn("Calculating...", warm_html.text)
+            self.assertIn("9800", warm_html.text)
+        finally:
+            conn.rollback()
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
